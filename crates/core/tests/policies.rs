@@ -464,3 +464,14 @@ async fn an_old_lease_does_not_release_the_redeployed_entry() {
     assert_eq!(st(&r).state, State::Ready);
     drop(new);
 }
+
+#[tokio::test]
+async fn adopt_records_an_always_on_deployment_and_launches_nothing() {
+    let r = rig();
+    r.mgr
+        .adopt(&file(&[("qwen", 8300, "always_on")]))
+        .await
+        .unwrap();
+    assert_eq!(starts(&r), 0);
+    assert_eq!(st(&r).state, State::Pending);
+}

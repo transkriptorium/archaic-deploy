@@ -399,7 +399,8 @@ async fn host_launch_failure_is_reported_to_every_caller_at_once() {
     let (a, b) = tokio::join!(r.mgr.ensure(&want, WAIT), r.mgr.ensure(&want, WAIT));
     for e in [a.unwrap_err(), b.unwrap_err()] {
         assert!(
-            matches!(&e, NeedError::Failed { reason, .. } if reason.contains("down")),
+            matches!(&e, NeedError::Failed { reason, .. } if reason.contains("down"))
+                || matches!(&e, NeedError::Host(HostError::Unreachable(m)) if m == "down"),
             "{e:?}"
         );
     }

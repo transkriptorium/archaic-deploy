@@ -215,6 +215,15 @@ async fn stop_remote_posts_stop() {
 }
 
 #[tokio::test]
+async fn a_malformed_name_is_refused_before_any_request() {
+    let (url, m) = serve().await;
+    let (code, out) = cli(&url, &["stop", "Bad/Name"]).await;
+    assert_eq!(code, 1);
+    assert!(out.contains("deployment name"), "{out}");
+    assert!(m.log.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn need_remote_prints_the_url() {
     let (url, m) = serve().await;
     let (code, out) = cli(

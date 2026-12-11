@@ -242,6 +242,16 @@ impl Manager {
     /// Records the declared deployments, adopts running labelled containers instead of starting
     /// a second one, and starts the `always_on` deployments that were not adopted.
     pub async fn apply(&self, file: &DeploymentsFile) -> Result<(), ManagerError> {
+        self.apply_with(file, true).await
+    }
+
+    /// `apply` that launches nothing: declarations are recorded and running containers adopted.
+    /// For commands that only look at, stop or read a deployment.
+    pub async fn adopt(&self, file: &DeploymentsFile) -> Result<(), ManagerError> {
+        self.apply_with(file, false).await
+    }
+
+    async fn apply_with(&self, file: &DeploymentsFile, launch: bool) -> Result<(), ManagerError> {
         let mut errors = Vec::new();
         // Validate the whole new set first: an invalid declaration leaves the old one running.
         // Collisions are checked against the other declarations and the API-created entries.
@@ -334,6 +344,7 @@ impl Manager {
             let g = self.lock();
             valid
                 .iter()
+                .filter(|_| launch)
                 .filter(|d| d.policy.kind == PolicyKind::AlwaysOn)
                 .filter(|d| {
                     g.entries
@@ -887,9 +898,12 @@ impl Manager {
                         State::Pending | State::Starting | State::Loading,
                     )) => {}
                     Err(e) => {
-                        return Err(match self.pending_failure(&n) {
-                            Some(reason) => NeedError::Failed { name: n, reason },
-                            None => NeedError::Manager(e.to_string()),
+                        return Err(match e {
+                            ManagerError::Host(h) => NeedError::Host(h),
+                            e => match self.pending_failure(&n) {
+                                Some(reason) => NeedError::Failed { name: n, reason },
+                                None => NeedError::Manager(e.to_string()),
+                            },
                         });
                     }
                 }

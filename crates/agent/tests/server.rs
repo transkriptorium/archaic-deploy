@@ -60,7 +60,7 @@ async fn call(
 }
 
 fn spec() -> Value {
-    json!({"name": "n", "image": "registry.example/vllm:1", "args": [], "env": {}, "labels": {LABEL_DEPLOYMENT: "dep"},
+    json!({"name": "archaic-deploy-dep", "image": "registry.example/vllm:1", "args": [], "env": {}, "labels": {LABEL_DEPLOYMENT: "dep"},
            "publish": null, "gpu": 0, "mounts": []})
 }
 
@@ -141,7 +141,7 @@ async fn start_then_state_then_stop_round_trips() {
             .0,
         StatusCode::NOT_FOUND
     );
-    assert_eq!(host.calls(), ["start n", "stop c-dep"]);
+    assert_eq!(host.calls(), ["start archaic-deploy-dep", "stop c-dep"]);
 }
 
 #[tokio::test]
@@ -215,6 +215,7 @@ async fn start_with(edit: impl FnOnce(&mut Value)) -> (StatusCode, Vec<String>) 
 #[tokio::test]
 async fn policy_refuses_dangerous_specs_before_the_host() {
     let mount = |p: &str| json!([{"host_path": p, "container_path": "/m", "read_only": false}]);
+    let cpath = |c: &str| json!({"mounts": [{"host_path": root().join("m1").to_str().unwrap(), "container_path": c, "read_only": true}]});
     let cases = [
         ("image", json!({"image": "evil/x"})),
         ("socket", json!({"mounts": mount("/var/run/docker.sock")})),
@@ -242,6 +243,13 @@ async fn policy_refuses_dangerous_specs_before_the_host() {
             json!({"publish": ["0.0.0.0", 8300, 8000]}),
         ),
         ("no label", json!({"labels": {}})),
+        ("low port", json!({"publish": ["10.0.0.5", 80, 8000]})),
+        ("foreign name", json!({"name": "other"})),
+        ("bad name", json!({"name": "archaic-deploy-Bad_Name"})),
+        ("rel cpath", cpath("m")),
+        ("colon cpath", cpath("/m:/etc")),
+        ("comma cpath", cpath("/m,bind")),
+        ("dotdot cpath", cpath("/m/../etc")),
     ];
     for (name, patch) in cases {
         let (st, calls) = start_with(|s| {
@@ -263,7 +271,10 @@ async fn policy_allows_a_good_spec() {
             json!([{"host_path": root().join("m1").to_str().unwrap(), "container_path": "/m", "read_only": true}]);
     })
     .await;
-    assert_eq!((st, calls), (StatusCode::OK, vec!["start n".to_string()]));
+    assert_eq!(
+        (st, calls),
+        (StatusCode::OK, vec!["start archaic-deploy-dep".to_string()])
+    );
 }
 
 #[tokio::test]
@@ -384,4 +395,14 @@ async fn host_receives_the_canonical_mount_path() {
         host.started()[0].mounts[0].host_path,
         real.to_str().unwrap()
     );
+}
+
+#[tokio::test]
+async fn bearer_scheme_is_case_insensitive() {
+    let (app, _) = app();
+    let req = Request::get("/v1/containers")
+        .header("authorization", "bEaReR k")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(app.oneshot(req).await.unwrap().status(), StatusCode::OK);
 }

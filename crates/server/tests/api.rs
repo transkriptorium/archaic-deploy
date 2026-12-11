@@ -308,10 +308,10 @@ async fn build_manager_names_the_missing_key_variable() {
         "hosts:\n  far: {kind: agent, url: \"http://10.0.0.5:7070\", key_env: ARCHAIC_DEPLOY_KEY_FAR}\ndeployments: []\n",
     )
     .unwrap();
-    let e = build_manager(&file, &|_| None).await.err().unwrap();
+    let e = build_manager(&file, &|_| None, true).await.err().unwrap();
     assert!(matches!(e, BuildError::MissingKey { .. }));
     assert!(e.to_string().contains("ARCHAIC_DEPLOY_KEY_FAR"), "{e}");
-    let e = build_manager(&file, &|_| Some("  ".into()))
+    let e = build_manager(&file, &|_| Some("  ".into()), true)
         .await
         .err()
         .unwrap();
@@ -327,7 +327,9 @@ async fn dead_agent_host_does_not_stop_the_server() {
          gpu_memory_utilization: 0.5}}, placement: {{host: far, gpu: 0, port: 8300, bind: 10.0.0.5}}, policy: always_on}}\n"
     ))
     .unwrap();
-    let (m, applied) = build_manager(&file, &|_| Some("k".into())).await.unwrap();
+    let (m, applied) = build_manager(&file, &|_| Some("k".into()), true)
+        .await
+        .unwrap();
     assert!(applied.is_some());
     let app = router(m, KEY.into());
     let (s, body) = call(&app, "GET", "/v1/deployments", None).await;
@@ -348,4 +350,22 @@ async fn bearer_scheme_is_case_insensitive() {
         r.app.clone().oneshot(req).await.unwrap().status(),
         StatusCode::OK
     );
+}
+
+#[tokio::test]
+async fn resolve_maps_a_host_start_failure_like_start() {
+    let r = rig();
+    call(
+        &r.app,
+        "POST",
+        "/v1/deployments",
+        Some(dep("qwen", 8300, 0.5)),
+    )
+    .await;
+    call(&r.app, "POST", "/v1/deployments/qwen/stop", None).await;
+    r.host.set_down(true);
+    let need = json!({"service": "vllm", "model": MODEL, "wait_secs": 0});
+    let (s, body) = call(&r.app, "POST", "/v1/needs/resolve", Some(need)).await;
+    assert_eq!(s, StatusCode::BAD_GATEWAY, "{body}");
+    assert_eq!(j(&body)["code"], "host_unreachable");
 }

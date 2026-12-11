@@ -4,6 +4,10 @@
 
 First release. The Rust crates are not published to crates.io; depend on them by git tag.
 
+### Known limits
+
+See the README: adoption matches by label only (a file change made while the server was down needs a manual stop and start for non-vLLM services), and the HTTP resolve takes no lease, so `idle_stop` can race it (use `ensure_leased` in-process).
+
 ### archaic-deploy-core
 
 - Deployments file: hosts (`local`, `agent`) and deployments (vLLM and service settings, placement, `always_on` or `on_demand` with `idle_stop_minutes`), validated in one place for the file and for API-created deployments (names, host and port collisions, private binds, per-GPU vLLM fractions summing to at most 1.0).

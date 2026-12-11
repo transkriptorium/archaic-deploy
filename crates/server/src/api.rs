@@ -64,6 +64,7 @@ impl From<NeedError> for ApiError {
             NeedError::NotReady { .. } => (StatusCode::CONFLICT, "not_ready"),
             NeedError::Failed { .. } => (StatusCode::CONFLICT, "failed"),
             NeedError::Timeout { .. } => (StatusCode::GATEWAY_TIMEOUT, "timeout"),
+            NeedError::Host(h) => return ManagerError::Host(h.clone()).into(),
             NeedError::Manager(_) => (StatusCode::INTERNAL_SERVER_ERROR, "manager"),
         };
         Self(s, c, e.to_string())
@@ -90,13 +91,7 @@ fn name(raw: String) -> Result<DeploymentName, ApiError> {
 }
 
 async fn auth(State(app): State<App>, req: Request, next: Next) -> Response {
-    let given = req
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split_once(' '))
-        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
-        .map_or("", |(_, key)| key);
+    let given = archaic_deploy_agent::bearer(req.headers());
     // Unequal lengths compare false without looking at the bytes; only the length leaks.
     if bool::from(given.as_bytes().ct_eq(app.key.as_bytes())) {
         next.run(req).await

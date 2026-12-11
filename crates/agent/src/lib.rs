@@ -6,4 +6,4 @@ pub mod server;
 pub mod wire;
 
 pub use client::{AgentClient, HttpProbe};
-pub use server::{AgentPolicy, read_key_file, router, serve};
+pub use server::{AgentPolicy, bearer, read_key_file, router, serve};

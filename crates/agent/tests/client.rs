@@ -17,7 +17,7 @@ async fn spawn(app: Router) -> Url {
 
 fn spec(image: &str) -> ContainerSpec {
     serde_json::from_value(serde_json::json!({
-        "name": "n", "image": image, "args": [], "env": {},
+        "name": "archaic-deploy-dep", "image": image, "args": [], "env": {},
         "labels": {LABEL_DEPLOYMENT: "dep"}, "publish": null, "gpu": 0, "mounts": []
     }))
     .unwrap()

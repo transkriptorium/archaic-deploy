@@ -36,7 +36,7 @@ async fn run(a: Args) -> Result<(), String> {
     let text = std::fs::read_to_string(&a.deployments)
         .map_err(|e| format!("{}: {e}", a.deployments.display()))?;
     let file = DeploymentsFile::from_yaml(&text).map_err(|e| e.to_string())?;
-    let (manager, applied) = build_manager(&file, &|k| std::env::var(k).ok())
+    let (manager, applied) = build_manager(&file, &|k| std::env::var(k).ok(), true)
         .await
         .map_err(|e| e.to_string())?;
     if let Some(e) = applied {

@@ -53,6 +53,9 @@ pub enum NeedError {
         name: DeploymentName,
         reason: String,
     },
+    /// Starting the deployment failed on its host; same kinds as `/start`.
+    #[error(transparent)]
+    Host(HostError),
     #[error("{0}")]
     Manager(String),
 }

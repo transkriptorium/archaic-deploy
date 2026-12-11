@@ -151,6 +151,7 @@ impl Backend {
                 .status(&dep_name(n)?)
                 .ok_or(format!("unknown deployment {n}")),
             Self::Remote(r) => {
+                dep_name(n)?;
                 r.json(reqwest::Method::GET, &format!("/v1/deployments/{n}"), None)
                     .await
             }
@@ -163,6 +164,7 @@ impl Backend {
             }
             Self::Local(m) => m.stop(&dep_name(n)?).await.map_err(|e| e.to_string()),
             Self::Remote(r) => {
+                dep_name(n)?;
                 r.json(
                     reqwest::Method::POST,
                     &format!("/v1/deployments/{n}/{verb}"),
@@ -179,8 +181,9 @@ impl Backend {
                 .await
                 .map_err(|e| e.to_string())?
                 .join("\n")),
-            Self::Remote(r) => r
-                .call(
+            Self::Remote(r) => {
+                dep_name(n)?;
+                r.call(
                     reqwest::Method::GET,
                     &format!("/v1/deployments/{n}/logs?tail={tail}"),
                     None,
@@ -189,7 +192,8 @@ impl Backend {
                 .await?
                 .text()
                 .await
-                .map_err(|e| e.without_url().to_string()),
+                .map_err(|e| e.without_url().to_string())
+            }
         }
     }
     /// Locally nothing runs the manager's loop for us; a server does it for itself.
@@ -249,7 +253,8 @@ fn load(path: &PathBuf) -> R<DeploymentsFile> {
     })
 }
 
-async fn backend(cli: &Cli, file: Option<&DeploymentsFile>) -> R<Backend> {
+/// `launch` is true only for `up`: every other local command adopts what runs and starts nothing.
+async fn backend(cli: &Cli, file: Option<&DeploymentsFile>, launch: bool) -> R<Backend> {
     if let Some(url) = &cli.server {
         let key = match &cli.key_file {
             Some(p) => archaic_deploy_agent::read_key_file(p)?,
@@ -268,9 +273,10 @@ async fn backend(cli: &Cli, file: Option<&DeploymentsFile>) -> R<Backend> {
         }));
     }
     let file = file.ok_or("a file is needed")?;
-    let (m, applied) = archaic_deploy_server::build_manager(file, &|k| std::env::var(k).ok())
-        .await
-        .map_err(|e| e.to_string())?;
+    let (m, applied) =
+        archaic_deploy_server::build_manager(file, &|k| std::env::var(k).ok(), launch)
+            .await
+            .map_err(|e| e.to_string())?;
     if let Some(e) = applied {
         eprintln!("archaic-deploy: warning: {e}");
     }
@@ -365,7 +371,7 @@ async fn exec(cli: &Cli, out: &mut dyn Write) -> R<i32> {
                 }
                 names.clone()
             };
-            let b = backend(cli, Some(&f)).await?;
+            let b = backend(cli, Some(&f), true).await?;
             for n in &targets {
                 if matches!(
                     b.status(n).await?.state,
@@ -383,7 +389,7 @@ async fn exec(cli: &Cli, out: &mut dyn Write) -> R<i32> {
             );
         }
         Cmd::Ls => {
-            let rows = backend(cli, file.as_ref()).await?.list().await?;
+            let rows = backend(cli, file.as_ref(), false).await?.list().await?;
             writeln!(
                 out,
                 "{:<20} {:<9} {:<28} {:>8}  LAST FAILURE",
@@ -406,7 +412,10 @@ async fn exec(cli: &Cli, out: &mut dyn Write) -> R<i32> {
             }
         }
         Cmd::Status { name } => {
-            let s = backend(cli, file.as_ref()).await?.status(name).await?;
+            let s = backend(cli, file.as_ref(), false)
+                .await?
+                .status(name)
+                .await?;
             writeln!(
                 out,
                 "{}",
@@ -415,15 +424,21 @@ async fn exec(cli: &Cli, out: &mut dyn Write) -> R<i32> {
             .map_err(w)?;
         }
         Cmd::Stop { name } => {
-            let s = backend(cli, file.as_ref()).await?.act(name, "stop").await?;
+            let s = backend(cli, file.as_ref(), false)
+                .await?
+                .act(name, "stop")
+                .await?;
             writeln!(out, "{}: {}", s.name, state_str(s.state)).map_err(w)?;
         }
         Cmd::Logs { name, tail } => {
-            let l = backend(cli, file.as_ref()).await?.logs(name, *tail).await?;
+            let l = backend(cli, file.as_ref(), false)
+                .await?
+                .logs(name, *tail)
+                .await?;
             writeln!(out, "{l}").map_err(w)?;
         }
         Cmd::Url { name, wait_secs } => {
-            let b = backend(cli, file.as_ref()).await?;
+            let b = backend(cli, file.as_ref(), false).await?;
             let deadline = tokio::time::Instant::now() + Duration::from_secs(*wait_secs);
             loop {
                 b.tick().await;
@@ -447,7 +462,7 @@ async fn exec(cli: &Cli, out: &mut dyn Write) -> R<i32> {
             wait_secs,
         } => {
             let need = json!({"service": service, "model": model, "min_context": min_context});
-            let url = backend(cli, file.as_ref())
+            let url = backend(cli, file.as_ref(), false)
                 .await?
                 .need(need, *wait_secs)
                 .await?;

@@ -82,6 +82,14 @@ States: `pending`, `starting` (container up, no health yet), `loading` (health u
 - **The agent key is root-equivalent within the policy.** Whoever holds it can run any image the policy allows, with any mount the policy allows, on that host, and those mounts can be writable. The policy limits what that can be (below); it does not make the key harmless. Treat it like root on the host: mode 600, one key per agent, private network only, rotate it by restarting the agent with a new file.
 - **Images are never pulled.** Pull them on the host first. Containers named like a deployment but not created by archaic-deploy are never replaced or stopped.
 
+## Known limits
+
+- Readiness treats a missing `max_model_len` in `/v1/models` as ready (older vLLM versions do not report it).
+- `local` hosts need NVML and Docker on the machine running the command or server; v1 targets GPU hosts.
+- Adoption of a running container matches by label only. If the file changed while the server was down, a non-vLLM service keeps running with its old settings until you `stop` and start it by hand.
+- The HTTP resolve (`POST /v1/needs/resolve`) takes no lease, so `idle_stop` can stop the deployment right after the answer. In-process callers should use `Manager::ensure_leased`.
+- Commands other than `up` and the server only adopt running containers; they never start one.
+
 ## Agent
 
 `archaic-deploy-agent --bind <private ip> --key-file <file> --allow-image-prefix <prefix>... [--allow-mount-root <dir>...] [--port 7070]`
@@ -92,7 +100,9 @@ States: `pending`, `starting` (container up, no health yet), `loading` (health u
 - `--allow-mount-root` (repeatable, none by default): host directories a container may mount. `/`, paths with `..` and any `docker.sock` are always refused.
 - Published ports must bind a private address, and containers must carry the archaic-deploy label. Stop, state and logs only reach containers archaic-deploy created; others answer 404.
 
-A deployment whose image is absent on the host fails to start with "No such image". Threat model: the key is root-equivalent within this policy and no further. Anyone holding it can run any allowed image with any allowed mount on the host, so keep it in a mode 600 file, give each agent its own key, and keep the listening address on a private network. The policy, not the key, is what stops a leaked key from becoming arbitrary root on the host.
+A deployment whose image is absent on the host fails to start with "No such image". Threat model: the key is root-equivalent within this policy and no further. Anyone holding it can run any allowed image with any allowed mount on the host, so keep it in a mode 600 file, give each agent its own key, and keep the listening address on a private network. The policy bounds a leaked key, with two limits. First, the check pins the final path of a mount, not the directories above it: swapping an intermediate directory between the check and Docker's mount is an accepted race. Second, the docker socket is refused by file name, so never make a directory that contains it (for example `/run` or `/var/run`) a mount root.
+
+The operator key is root-equivalent too: `POST /v1/deployments` can name any image, mounts, env and args. Through an agent that is bounded by the agent's policy; on a `kind: local` host there is no agent policy, so it is root on the manager host. Both the agent and the server speak plain HTTP with no TLS: run them only on a trusted private network or behind a TLS proxy. The server and the CLI also accept their key from `ARCHAIC_DEPLOY_SERVER_KEY` without any mode check, so prefer a mode 600 key file.
 
 ## Server
 

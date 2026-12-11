@@ -5,7 +5,7 @@ use std::{
 };
 
 use archaic_deploy_core::{
-    BindAddr, ContainerId, ContainerSpec, Host, HostError, LABEL_DEPLOYMENT, Port,
+    BindAddr, ContainerId, ContainerSpec, DeploymentName, Host, HostError, LABEL_DEPLOYMENT, Port,
 };
 use axum::{
     Json, Router,
@@ -53,13 +53,19 @@ fn host_fail(e: HostError) -> (StatusCode, Json<ErrorBody>) {
     fail(status, e.to_string())
 }
 
-async fn auth(State(app): State<App>, req: Request, next: Next) -> Response {
-    let given = req
-        .headers()
+/// The token of an `Authorization: Bearer <token>` header (scheme case-insensitive), or `""`.
+/// Shared by the agent and the server.
+pub fn bearer(headers: &axum::http::HeaderMap) -> &str {
+    headers
         .get(AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .unwrap_or("");
+        .and_then(|v| v.split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+        .map_or("", |(_, key)| key)
+}
+
+async fn auth(State(app): State<App>, req: Request, next: Next) -> Response {
+    let given = bearer(req.headers());
     // Unequal lengths compare false without looking at the bytes; only the length leaks.
     if bool::from(given.as_bytes().ct_eq(app.key.as_bytes())) {
         next.run(req).await
@@ -148,10 +154,20 @@ impl AgentPolicy {
         if !spec.labels.contains_key(LABEL_DEPLOYMENT) {
             return Err("the deployment label is required".into());
         }
-        if let Some((ip, _, _)) = spec.publish
-            && BindAddr::new(ip).is_err()
-        {
-            return Err(format!("publishing on {ip} is not allowed"));
+        let name_ok = spec
+            .name
+            .strip_prefix("archaic-deploy-")
+            .is_some_and(|n| DeploymentName::try_new(n).is_ok());
+        if !name_ok {
+            return Err(format!("container name {} is not allowed", spec.name));
+        }
+        if let Some((ip, host_port, _)) = spec.publish {
+            if BindAddr::new(ip).is_err() {
+                return Err(format!("publishing on {ip} is not allowed"));
+            }
+            if Port::try_new(host_port).is_err() {
+                return Err(format!("publishing port {host_port} is not allowed"));
+            }
         }
         for m in &mut spec.mounts {
             let p = FsPath::new(&m.host_path);
@@ -169,6 +185,16 @@ impl AgentPolicy {
             });
             if !ok {
                 return Err(format!("mount of {} is not allowed", m.host_path));
+            }
+            let c = FsPath::new(&m.container_path);
+            if !c.is_absolute()
+                || m.container_path.contains([':', ','])
+                || c.components().any(|c| matches!(c, Component::ParentDir))
+            {
+                return Err(format!(
+                    "container path {} is not allowed",
+                    m.container_path
+                ));
             }
             // shortcut: only the final path is pinned; a swap of an intermediate directory
             // between this check and docker's mount is not prevented. Upgrade by mounting from an fd or a root-owned tree.
