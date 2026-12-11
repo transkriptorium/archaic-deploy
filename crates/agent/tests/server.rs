@@ -367,3 +367,21 @@ fn key_file_must_be_private() {
     assert_eq!(read_key_file(&p).unwrap(), "secret");
     std::fs::remove_file(&p).unwrap();
 }
+
+#[tokio::test]
+async fn host_receives_the_canonical_mount_path() {
+    let (app, host) = app();
+    // A symlink inside the root that stays inside it: allowed, but docker gets the real path.
+    let link = root().join("inner");
+    let _ = std::os::unix::fs::symlink(root().join("m1"), &link);
+    let mut s = spec();
+    s["mounts"] =
+        json!([{"host_path": link.to_str().unwrap(), "container_path": "/m", "read_only": true}]);
+    let (st, _) = call(&app, "POST", "/v1/containers", Some("k"), Some(s)).await;
+    assert_eq!(st, StatusCode::OK);
+    let real = root().join("m1").canonicalize().unwrap();
+    assert_eq!(
+        host.started()[0].mounts[0].host_path,
+        real.to_str().unwrap()
+    );
+}

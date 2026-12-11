@@ -124,7 +124,9 @@ impl AgentPolicy {
         })
     }
 
-    fn check(&self, spec: &ContainerSpec) -> Result<(), String> {
+    /// The spec to run: the same, with every mount path replaced by the real path that was checked.
+    fn check(&self, spec: &ContainerSpec) -> Result<ContainerSpec, String> {
+        let mut spec = spec.clone();
         if !self
             .image_prefixes
             .iter()
@@ -140,7 +142,7 @@ impl AgentPolicy {
         {
             return Err(format!("publishing on {ip} is not allowed"));
         }
-        for m in &spec.mounts {
+        for m in &mut spec.mounts {
             let p = FsPath::new(&m.host_path);
             let lexical = p.is_absolute()
                 && p.components()
@@ -157,8 +159,11 @@ impl AgentPolicy {
             if !ok {
                 return Err(format!("mount of {} is not allowed", m.host_path));
             }
+            // shortcut: only the final path is pinned; a swap of an intermediate directory
+            // between this check and docker's mount is not prevented. Upgrade by mounting from an fd or a root-owned tree.
+            m.host_path = real.expect("checked above").to_string_lossy().into_owned();
         }
-        Ok(())
+        Ok(spec)
     }
 }
 
@@ -200,7 +205,8 @@ async fn list(State(a): State<App>) -> Reply<Vec<archaic_deploy_core::ManagedCon
 }
 
 async fn start(State(a): State<App>, Json(spec): Json<ContainerSpec>) -> Reply<StartResponse> {
-    a.policy
+    let spec = a
+        .policy
         .check(&spec)
         .map_err(|e| fail(StatusCode::FORBIDDEN, e))?;
     a.host

@@ -12,6 +12,7 @@ struct HostInner {
     containers: Vec<ManagedContainer>,
     logs: Vec<String>,
     calls: Vec<String>,
+    started: Vec<ContainerSpec>,
     down: bool,
     stop_fails: bool,
     start_gate: Option<std::sync::Arc<tokio::sync::Notify>>,
@@ -55,6 +56,10 @@ impl FakeHost {
     pub fn set_stop_fails(&self, fails: bool) {
         self.0.lock().unwrap().stop_fails = fails;
     }
+    /// The specs `start` received, in order.
+    pub fn started(&self) -> Vec<ContainerSpec> {
+        self.0.lock().unwrap().started.clone()
+    }
     pub fn calls(&self) -> Vec<String> {
         self.0.lock().unwrap().calls.clone()
     }
@@ -69,6 +74,7 @@ impl ContainerRuntime for FakeHost {
                 return Err(HostError::Unreachable("down".into()));
             }
             g.calls.push(format!("start {}", spec.name));
+            g.started.push(spec.clone());
             let dep = &spec.labels[LABEL_DEPLOYMENT];
             let id = ContainerId(format!("c-{dep}"));
             g.containers.retain(|c| c.id != id);
