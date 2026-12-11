@@ -22,6 +22,8 @@ pub enum ConfigError {
     },
     #[error("deployment {deployment} is on agent host {host} and needs a non-loopback bind")]
     LoopbackOnAgent { deployment: String, host: String },
+    #[error("host {host}: {reason}")]
+    BadHost { host: String, reason: &'static str },
     #[error("deployments {first} and {second} share the name")]
     DuplicateName { first: String, second: String },
     #[error("deployments {first} and {second} both use port {port} on host {host}")]
@@ -50,36 +52,69 @@ pub struct DeploymentsFile {
 
 impl DeploymentsFile {
     pub fn from_yaml(yaml: &str) -> Result<Self, ConfigError> {
-        let file: Self = serde_yaml::from_str(yaml)?;
+        // Via Value because it rejects duplicate keys; map targets would keep the last one.
+        let value: serde_yaml::Value = serde_yaml::from_str(yaml)?;
+        let file: Self = serde_yaml::from_value(value)?;
+        for (name, spec) in &file.hosts {
+            spec.validate(name)?;
+        }
         for (i, d) in file.deployments.iter().enumerate() {
-            let host = d.placement.host.to_string();
-            let spec =
-                file.hosts
-                    .get(&d.placement.host)
-                    .ok_or_else(|| ConfigError::UnknownHost {
-                        deployment: d.name.to_string(),
-                        host: host.clone(),
-                    })?;
-            if matches!(d.settings, Settings::Vllm(_)) != (d.service == ServiceKind::Vllm) {
-                return Err(ConfigError::SettingsMismatch {
-                    deployment: d.name.to_string(),
-                    service: d.service,
-                });
-            }
-            // The manager reaches a remote deployment at its bind address.
-            if matches!(spec, HostSpec::Agent { .. }) && d.placement.bind.ip().is_loopback() {
-                return Err(ConfigError::LoopbackOnAgent {
-                    deployment: d.name.to_string(),
-                    host,
-                });
-            }
-            check_collisions(&file.deployments[..i], d)?;
+            validate_deployment(&file.hosts, &file.deployments[..i], d)?;
         }
         Ok(file)
     }
 }
 
-/// Shared by `from_yaml` and the runtime deploy path: name, host+port, and per host+GPU vLLM fraction sum.
+impl HostSpec {
+    fn validate(&self, name: &HostName) -> Result<(), ConfigError> {
+        let bad = |reason| {
+            Err(ConfigError::BadHost {
+                host: name.to_string(),
+                reason,
+            })
+        };
+        match self {
+            HostSpec::Agent { key_env, .. } if !key_env.starts_with("ARCHAIC_DEPLOY_KEY_") => {
+                bad("key_env must start with ARCHAIC_DEPLOY_KEY_")
+            }
+            HostSpec::Agent { url, .. } if !matches!(url.scheme(), "http" | "https") => {
+                bad("url scheme must be http or https")
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// THE guard for adding a deployment, at file load and at runtime deploy alike: the host exists,
+/// the settings match the service kind, an agent host has a non-loopback bind, and no collision
+/// with `existing` (see `check_collisions`).
+pub fn validate_deployment(
+    hosts: &BTreeMap<HostName, HostSpec>,
+    existing: &[Deployment],
+    new: &Deployment,
+) -> Result<(), ConfigError> {
+    let deployment = new.name.to_string();
+    let host = new.placement.host.to_string();
+    let spec = hosts
+        .get(&new.placement.host)
+        .ok_or_else(|| ConfigError::UnknownHost {
+            deployment: deployment.clone(),
+            host: host.clone(),
+        })?;
+    if matches!(new.settings, Settings::Vllm(_)) != (new.service == ServiceKind::Vllm) {
+        return Err(ConfigError::SettingsMismatch {
+            deployment,
+            service: new.service,
+        });
+    }
+    // The manager reaches a remote deployment at its bind address.
+    if matches!(spec, HostSpec::Agent { .. }) && new.placement.bind.ip().is_loopback() {
+        return Err(ConfigError::LoopbackOnAgent { deployment, host });
+    }
+    check_collisions(existing, new)
+}
+
+/// Called by `validate_deployment`; name, host+port, and per host+GPU vLLM fraction sum.
 pub fn check_collisions(existing: &[Deployment], new: &Deployment) -> Result<(), ConfigError> {
     let n = &new.placement;
     for e in existing {

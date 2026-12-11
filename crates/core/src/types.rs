@@ -198,10 +198,14 @@ pub struct Policy {
 #[serde(untagged)]
 enum PolicyRepr {
     Kind(PolicyKind),
-    Full {
-        kind: PolicyKind,
-        idle_stop_minutes: Option<NonZeroU32>,
-    },
+    Full(PolicyFull),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PolicyFull {
+    kind: PolicyKind,
+    idle_stop_minutes: Option<NonZeroU32>,
 }
 
 impl TryFrom<PolicyRepr> for Policy {
@@ -209,10 +213,7 @@ impl TryFrom<PolicyRepr> for Policy {
     fn try_from(r: PolicyRepr) -> Result<Self, ConfigError> {
         let (kind, idle_stop_minutes) = match r {
             PolicyRepr::Kind(kind) => (kind, None),
-            PolicyRepr::Full {
-                kind,
-                idle_stop_minutes,
-            } => (kind, idle_stop_minutes),
+            PolicyRepr::Full(f) => (f.kind, f.idle_stop_minutes),
         };
         if kind == PolicyKind::AlwaysOn && idle_stop_minutes.is_some() {
             return Err(ConfigError::IdleStopNeedsOnDemand);
