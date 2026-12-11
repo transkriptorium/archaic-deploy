@@ -28,7 +28,9 @@ deployments:
   - name: layout
     service: layout
     image: "ghcr.io/transkriptorium/archaic-deploy-layout@sha256:REPLACE_AT_RELEASE"
-    settings: {gpu_memory_mib: 3000}
+    settings:
+      gpu_memory_mib: 3000
+      mounts: [{host_path: /srv/printaic, container_path: /data, read_only: true}]
     placement: {host: gpu1, gpu: 0, port: 8501, bind: 10.0.0.5}
     policy: always_on
 
@@ -37,7 +39,7 @@ deployments:
     image: "ghcr.io/transkriptorium/archaic-deploy-pero@sha256:REPLACE_AT_RELEASE"
     settings:
       gpu_memory_mib: 2500
-      mounts: [{host_path: /srv/printaic, container_path: /printaic, read_only: false}]
+      mounts: [{host_path: /srv/printaic, container_path: /data, read_only: false}]
     placement: {host: gpu1, gpu: 0, port: 8401, bind: 10.0.0.5}
     policy: always_on
 
@@ -46,7 +48,7 @@ deployments:
     image: "ghcr.io/transkriptorium/archaic-deploy-pero@sha256:REPLACE_AT_RELEASE"
     settings:
       gpu_memory_mib: 2500
-      mounts: [{host_path: /srv/printaic, container_path: /printaic, read_only: false}]
+      mounts: [{host_path: /srv/printaic, container_path: /data, read_only: false}]
     placement: {host: gpu1, gpu: 0, port: 8402, bind: 10.0.0.5}
     policy: always_on
 
@@ -55,7 +57,7 @@ deployments:
     image: "ghcr.io/transkriptorium/archaic-deploy-pero@sha256:REPLACE_AT_RELEASE"
     settings:
       gpu_memory_mib: 2500
-      mounts: [{host_path: /srv/printaic, container_path: /printaic, read_only: false}]
+      mounts: [{host_path: /srv/printaic, container_path: /data, read_only: false}]
     placement: {host: gpu1, gpu: 0, port: 8403, bind: 10.0.0.5}
     policy: always_on
 

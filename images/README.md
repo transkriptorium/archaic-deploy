@@ -1,0 +1,50 @@
+# Model service images
+
+Three images for the print pipeline's model services: `pero` (text recognition), `layout`
+(PP-DocLayout_plus-L) and `tatr` (table structure). Each runs one HTTP service, started as
+`python -I <script> <port>`; the port is the container's first argument (`CMD ["8000"]`, and
+`archaic-deploy` passes the placed port). The services bind `0.0.0.0` inside the container
+(the Dockerfile rewrites the loopback bind), so publish them only on a private address, which
+`placement.bind` does.
+
+Weights are never baked in. They come from one host directory mounted at `/data`
+(`PRINTAIC_ROOT=/data`):
+
+| Path under the mount | Used by | Contents |
+|---|---|---|
+| `models/pero/pero_eu_cz_print_newspapers_2022-09-26/` | pero | PERO model directory (`config.ini`, `ParseNet_*.pt`, `OCR_*.pt`, `ocr_engine.json`) |
+| `models/paddlex/` | layout | PaddleX cache holding `official_models/PP-DocLayout_plus-L` |
+| `models/hf/` | tatr | Hugging Face cache holding `microsoft/table-transformer-structure-recognition-v1.1-all` (`HF_HUB_OFFLINE=1`, so it must be present before start) |
+| `bne/` | pero | scratch directory; pero creates a temporary directory here, so the mount for pero must be writable (`read_only: false`) |
+
+layout and tatr may mount it read-only. Environment: `PERO_RSS_MAX_GB` (pero, default 30; the
+service restarts itself above it), `MALLOC_ARENA_MAX=2` is set by the service itself. tatr takes an
+optional second argument (a different Hugging Face repo).
+
+## Build and push
+
+The build context is this directory. The GPU stack is not needed to build, but a GPU and the
+NVIDIA container runtime are needed to run.
+
+```
+docker build -f pero/Dockerfile   -t ghcr.io/transkriptorium/archaic-deploy-pero:<tag>   .
+docker build -f layout/Dockerfile -t ghcr.io/transkriptorium/archaic-deploy-layout:<tag> .
+docker build -f tatr/Dockerfile   -t ghcr.io/transkriptorium/archaic-deploy-tatr:<tag>   .
+docker push ghcr.io/transkriptorium/archaic-deploy-<name>:<tag>
+```
+
+Base images are pinned by digest; `images.lock` lists, per image, the base digest and the built
+digest (`PENDING` until pushed). CI checks the pins and the lock but never builds.
+
+## Agent policy
+
+The agent only starts images and mounts it was told about. For these images start it with
+`--allow-image-prefix ghcr.io/transkriptorium/archaic-deploy-` and
+`--allow-mount-root <the host directory mounted at /data>`.
+
+## Requirements
+
+`<name>/requirements.txt` holds the exact versions the services were validated with (pero and
+tatr: Python 3.11 and 3.12, torch 2.11.0+cu128; layout: Python 3.12, paddlepaddle-gpu 3.4.0 for
+CUDA 12.9, paddleocr 3.7.0). The CUDA libraries come from the pinned `nvidia-*` wheels; the
+NVIDIA runtime supplies the driver.

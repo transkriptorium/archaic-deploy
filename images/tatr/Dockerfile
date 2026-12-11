@@ -1,0 +1,13 @@
+# Build from the images directory: docker build -f tatr/Dockerfile .
+FROM nvidia/cuda:12.8.1-runtime-ubuntu24.04@sha256:ebef3c171eeef0298e4eb2e4be843105edf3b8b0ac45e0b43acee358e8046867
+RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-venv && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY tatr/requirements.txt /tmp/requirements.txt
+RUN python3 -m venv /opt/venv && /opt/venv/bin/pip install --no-cache-dir -r /tmp/requirements.txt
+ENV PATH=/opt/venv/bin:$PATH PRINTAIC_ROOT=/data HOME=/tmp
+ENV HF_HOME=/data/models/hf HF_HUB_OFFLINE=1
+COPY models /app/models
+# The scripts bind loopback; inside the container they must listen on all interfaces.
+RUN sed -i "s/'127.0.0.1'/'0.0.0.0'/" /app/models/bne/services/tatr_service.py
+ENTRYPOINT ["python", "-I", "/app/models/bne/services/tatr_service.py"]
+CMD ["8000"]
