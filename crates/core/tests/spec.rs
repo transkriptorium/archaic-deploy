@@ -80,3 +80,26 @@ fn label_and_name() {
     assert_eq!(s.name, "archaic-deploy-d");
     assert_eq!(s.labels[LABEL_DEPLOYMENT], "d");
 }
+
+#[test]
+fn vllm_mounts_env_and_extra_args_are_copied() {
+    let st = VLLM.replace(
+        "limit_mm",
+        "extra_args: [--foo], env: {HF_HUB_OFFLINE: \"1\"}, mounts: [{host_path: /h, container_path: /models/hf}], limit_mm",
+    );
+    let s = container_spec(&dep("vllm", &st));
+    assert_eq!(s.args.last().unwrap(), "--foo");
+    assert_eq!(s.env["HF_HUB_OFFLINE"], "1");
+    assert_eq!(s.mounts.len(), 1);
+    assert!(s.mounts[0].read_only);
+}
+
+#[test]
+fn empty_limit_mm_is_omitted() {
+    let st = VLLM.replace(", limit_mm_per_prompt: {image: 1}", "");
+    assert!(
+        !container_spec(&dep("vllm", &st))
+            .args
+            .contains(&"--limit-mm-per-prompt".to_string())
+    );
+}

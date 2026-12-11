@@ -16,5 +16,7 @@ deployments:
       gpu_memory_utilization: 0.55
       max_num_seqs: 256
       limit_mm_per_prompt: {image: 1}
+      env: {HF_HOME: /models/hf, HF_HUB_OFFLINE: "1"}
+      mounts: [{host_path: /srv/hf-cache, container_path: /models/hf, read_only: true}]
     placement: {host: gpu1, gpu: 0, port: 8300, bind: 10.0.0.5}
     policy: always_on

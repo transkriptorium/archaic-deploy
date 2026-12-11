@@ -133,6 +133,8 @@ pub struct VllmSettings {
     pub extra_args: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub mounts: Vec<Mount>,
 }
 
 fn default_true() -> bool {

@@ -3,7 +3,7 @@ use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Deployment, Mount, Settings};
+use crate::{Deployment, Mount, ServiceKind, Settings};
 
 pub const LABEL_DEPLOYMENT: &str = "archaic-deploy.deployment";
 pub const CONTAINER_PORT: u16 = 8000;
@@ -22,6 +22,11 @@ pub struct ContainerSpec {
 }
 
 pub fn container_spec(d: &Deployment) -> ContainerSpec {
+    debug_assert_eq!(
+        d.service == ServiceKind::Vllm,
+        matches!(d.settings, Settings::Vllm(_)),
+        "service and settings disagree"
+    );
     let port = CONTAINER_PORT.to_string();
     let (args, env, mounts) = match &d.settings {
         Settings::Vllm(v) => {
@@ -50,7 +55,7 @@ pub fn container_spec(d: &Deployment) -> ContainerSpec {
             }
             a.extend(["--generation-config".into(), "vllm".into()]);
             a.extend(v.extra_args.iter().cloned());
-            (a, v.env.clone(), Vec::new())
+            (a, v.env.clone(), v.mounts.clone())
         }
         Settings::Service(s) => {
             let mut a = vec![port];
