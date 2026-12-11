@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -784,6 +785,93 @@ impl Manager {
             m: self.clone(),
             name: name.clone(),
         }
+    }
+
+    /// Resolves `need` against the current deployments.
+    pub fn resolve(&self, need: &Need) -> Resolution {
+        let inner = self.lock();
+        let statuses: Vec<Status> = inner.entries.values().map(Entry::status).collect();
+        let cands: Vec<Candidate> = inner
+            .entries
+            .values()
+            .zip(&statuses)
+            .map(|(e, status)| Candidate {
+                deployment: &e.d,
+                status,
+            })
+            .collect();
+        resolve(need, &cands)
+    }
+
+    /// Returns an endpoint for `need`, starting an `on_demand` deployment and waiting up to `wait`
+    /// for it. Nothing holds the model up afterwards: use `ensure_leased` when idle-stop could race.
+    pub async fn ensure(&self, need: &Need, wait: Duration) -> Result<Endpoint, NeedError> {
+        let name = match self.resolve(need) {
+            Resolution::Ready(e) => {
+                self.touch(&e.name);
+                return Ok(e);
+            }
+            Resolution::Startable(n) => {
+                self.start(&n)
+                    .await
+                    .map_err(|e| NeedError::Manager(e.to_string()))?;
+                n
+            }
+            // Someone else is already bringing it up: wait for that too.
+            Resolution::Unavailable(NeedError::NotReady {
+                name,
+                state: State::Starting | State::Loading,
+                ..
+            }) => name,
+            Resolution::Unavailable(e) => return Err(e),
+        };
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            self.reconcile().await;
+            let s = self
+                .status(&name)
+                .ok_or_else(|| NeedError::NoDeployment(need.clone()))?;
+            match s.state {
+                State::Ready => {
+                    self.touch(&name);
+                    return Ok(Endpoint {
+                        name,
+                        url: s.url.expect("a managed deployment has a url"),
+                    });
+                }
+                State::Failed => {
+                    let reason = s.last_failure.unwrap_or_else(|| "unknown".into());
+                    return Err(NeedError::Failed { name, reason });
+                }
+                State::Pending | State::Stopped => {
+                    return Err(NeedError::NotReady {
+                        name,
+                        state: s.state,
+                        reason: s.last_failure,
+                    });
+                }
+                State::Starting | State::Loading => {}
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(NeedError::Timeout {
+                    name,
+                    state: s.state,
+                });
+            }
+            tokio::time::sleep(Duration::from_secs(self.timing.tick_secs)).await;
+        }
+    }
+
+    /// `ensure`, plus a `Lease` on the endpoint. Callers should hold the lease for as long as they
+    /// use the endpoint, so idle-stop never stops the model under them.
+    pub async fn ensure_leased(
+        self: &Arc<Self>,
+        need: &Need,
+        wait: Duration,
+    ) -> Result<(Endpoint, Lease), NeedError> {
+        let e = self.ensure(need, wait).await?;
+        let lease = self.lease(&e.name);
+        Ok((e, lease))
     }
 
     pub fn touch(&self, name: &DeploymentName) {
