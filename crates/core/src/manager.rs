@@ -78,6 +78,10 @@ struct Entry {
     retry_at: Option<u64>,
     /// Dropped from Ready: `/health` failing for `unhealthy_restart_secs` restarts it.
     was_ready: bool,
+    /// Declared by `apply` (true) or created through `deploy` (false); `apply` only converges the former.
+    from_file: bool,
+    /// In-flight calls holding a `Lease`; idle-stop waits for zero.
+    leases: u32,
     /// Set under the lock before any await, so two starts of one name cannot both reach the host.
     launching: bool,
 }
@@ -96,6 +100,8 @@ impl Entry {
             restarts: 0,
             retry_at: None,
             was_ready: false,
+            from_file: false,
+            leases: 0,
             launching: false,
         }
     }
@@ -142,6 +148,22 @@ struct LaunchMarker<'a> {
 impl Drop for LaunchMarker<'_> {
     fn drop(&mut self) {
         let _ = self.m.with(self.name, |e| e.launching = false);
+    }
+}
+
+/// See `Manager::lease`.
+pub struct Lease {
+    m: Arc<Manager>,
+    name: DeploymentName,
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let now = self.m.clock.now();
+        let _ = self.m.with(&self.name, |e| {
+            e.leases = e.leases.saturating_sub(1);
+            e.last_used = Some(now);
+        });
     }
 }
 
@@ -203,13 +225,51 @@ impl Manager {
     /// a second one, and starts the `always_on` deployments that were not adopted.
     pub async fn apply(&self, file: &DeploymentsFile) -> Result<(), ManagerError> {
         let mut errors = Vec::new();
-        // Converge: a changed declaration is replaced (stopped, then started afresh, so its
-        // `restarts` and `last_used` reset like a redeploy) and a dropped one is stopped and forgotten.
+        // Validate the whole new set first: an invalid declaration leaves the old one running.
+        // Collisions are checked against the other declarations and the API-created entries.
+        let mut valid: Vec<&Deployment> = Vec::new();
+        {
+            let g = self.lock();
+            for d in &file.deployments {
+                if g.entries.get(&d.name).is_some_and(|e| !e.from_file) {
+                    errors.push(format!(
+                        "{}: created through the API, not by the file",
+                        d.name
+                    ));
+                    continue;
+                }
+                let others: Vec<Deployment> = file
+                    .deployments
+                    .iter()
+                    .filter(|o| o.name != d.name)
+                    .cloned()
+                    .chain(
+                        g.entries
+                            .values()
+                            .filter(|e| !e.from_file && e.d.name != d.name)
+                            .map(|e| e.d.clone()),
+                    )
+                    .collect();
+                match validate_deployment(&self.specs, &others, d) {
+                    Ok(()) => valid.push(d),
+                    Err(e) => errors.push(format!("{}: {e}", d.name)),
+                }
+            }
+        }
+        // Converge file-origin entries: a changed (valid) declaration is replaced, stopped then
+        // started afresh so its `restarts` and `last_used` reset like a redeploy; a dropped one is
+        // stopped and forgotten. API-created entries are left alone.
         let stale: Vec<DeploymentName> = self
             .lock()
             .entries
             .values()
-            .filter(|e| !file.deployments.contains(&e.d))
+            .filter(|e| e.from_file)
+            .filter(
+                |e| match file.deployments.iter().find(|d| d.name == e.d.name) {
+                    None => true,
+                    Some(d) => valid.contains(&d) && *d != e.d,
+                },
+            )
             .map(|e| e.d.name.clone())
             .collect();
         for name in stale {
@@ -219,20 +279,12 @@ impl Manager {
         }
         {
             let mut g = self.lock();
-            for d in &file.deployments {
-                let others: Vec<Deployment> = g
-                    .entries
-                    .values()
-                    .filter(|e| e.d.name != d.name)
-                    .map(|e| e.d.clone())
-                    .collect();
-                if let Err(e) = validate_deployment(&self.specs, &others, d) {
-                    errors.push(format!("{}: {e}", d.name));
-                    continue;
-                }
-                g.entries
-                    .entry(d.name.clone())
-                    .or_insert_with(|| Entry::new(d.clone()));
+            for d in &valid {
+                g.entries.entry(d.name.clone()).or_insert_with(|| {
+                    let mut e = Entry::new((*d).clone());
+                    e.from_file = true;
+                    e
+                });
             }
         }
         for (hn, host) in &self.hosts {
@@ -262,7 +314,7 @@ impl Manager {
         }
         let todo: Vec<_> = {
             let g = self.lock();
-            file.deployments
+            valid
                 .iter()
                 .filter(|d| d.policy.kind == PolicyKind::AlwaysOn)
                 .filter(|d| {
@@ -302,7 +354,8 @@ impl Manager {
     }
 
     /// Registers `d`, replacing a deployment of the same name (its container is stopped first),
-    /// then starts it. Collisions are checked against the OTHER deployments only, so a redeploy
+    /// then starts it. The deployment becomes API-created, even over a file-declared name, and
+    /// `apply` no longer converges it. Collisions are checked against the OTHER deployments only, so a redeploy
     /// never collides with the deployment it replaces.
     pub async fn deploy(&self, d: Deployment) -> Result<Status, ManagerError> {
         self.host(&d.placement.host)?;
@@ -569,10 +622,17 @@ impl Manager {
                         && e.retry_at.is_some_and(|t| now >= t)
                 }),
                 // A restart whose start hit a host error stays Pending: try again.
-                pick(&|e| always(e) && e.state == State::Pending && !e.launching),
+                pick(&|e| {
+                    always(e)
+                        && e.state == State::Pending
+                        && !e.launching
+                        && e.restarts < self.timing.max_restarts
+                        && e.retry_at.is_none_or(|t| now >= t)
+                }),
                 pick(&|e| {
                     let last = e.last_used.or(e.started_at).unwrap_or(now);
                     e.state == State::Ready
+                        && e.leases == 0
                         && e.d
                             .policy
                             .idle_stop_minutes
@@ -580,10 +640,33 @@ impl Manager {
                 }),
             )
         };
+        let max = self.timing.max_restarts;
+        {
+            let mut g = self.lock();
+            for e in g.entries.values_mut().filter(|e| {
+                e.d.policy.kind == PolicyKind::AlwaysOn
+                    && e.restarts >= max
+                    && (e.state == State::Pending
+                        || e.state == State::Failed && e.retry_at.is_some())
+            }) {
+                let why = e.last_failure.take().unwrap_or_default();
+                e.last_failure = Some(if why.starts_with("gave up") {
+                    why
+                } else {
+                    format!("gave up after {max} restarts: {why}")
+                });
+            }
+        }
         for name in restart {
             let _ = self.start(&name).await;
         }
         for name in pending {
+            // Counts toward the cap and waits the delay, so a dead host is not hammered.
+            let delay = self.timing.restart_delay_secs;
+            let _ = self.with(&name, |e| {
+                e.restarts += 1;
+                e.retry_at = Some(now + delay);
+            });
             let _ = self.launch(&name).await;
         }
         for name in idle {
@@ -669,6 +752,17 @@ impl Manager {
         })?;
         let cid = cid.ok_or_else(|| ManagerError::BadState(name.clone(), state))?;
         Ok(self.host(&host)?.logs(&cid, tail).await?)
+    }
+
+    /// Holds `name` busy: idle-stop never stops it while a lease is alive, and dropping the lease
+    /// counts as use. The gateway (and `ensure`) should hold one for each call. A redeploy that
+    /// replaces the entry meanwhile loses the count; the drop is then a harmless no-op.
+    pub fn lease(self: &Arc<Self>, name: &DeploymentName) -> Lease {
+        let _ = self.with(name, |e| e.leases += 1);
+        Lease {
+            m: self.clone(),
+            name: name.clone(),
+        }
     }
 
     pub fn touch(&self, name: &DeploymentName) {
