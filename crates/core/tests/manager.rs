@@ -513,3 +513,52 @@ async fn a_container_on_the_wrong_host_is_not_adopted() {
         .unwrap();
     assert_eq!(state(&r, "qwen"), State::Pending);
 }
+
+#[tokio::test]
+async fn a_cancelled_launch_does_not_wedge_the_deployment() {
+    let r = rig();
+    r.mgr
+        .apply(&file(&[yaml("a", 8300, "here", "on_demand")]))
+        .await
+        .unwrap();
+    r.host
+        .set_start_gate(Some(Arc::new(tokio::sync::Notify::new())));
+    let a = n("a");
+    let hung = tokio::time::timeout(std::time::Duration::from_millis(20), r.mgr.start(&a)).await;
+    assert!(hung.is_err());
+    r.host.set_start_gate(None);
+    assert_eq!(r.mgr.start(&a).await.unwrap().state, State::Starting);
+}
+
+#[tokio::test]
+async fn apply_validates_like_deploy() {
+    let r = rig();
+    let mut f = file(&[yaml("a", 8300, "far", "always_on")]);
+    f.deployments[0].placement.bind = BindAddr::new("127.0.0.1".parse().unwrap()).unwrap();
+    let err = r.mgr.apply(&f).await.unwrap_err();
+    assert!(matches!(err, ManagerError::Apply(_)), "{err}");
+    assert!(r.mgr.statuses().is_empty());
+    assert!(r.far.calls().is_empty());
+}
+
+#[tokio::test]
+async fn a_container_started_after_the_deployment_changed_is_stopped() {
+    let r = rig();
+    r.mgr
+        .apply(&file(&[yaml("a", 8300, "here", "on_demand")]))
+        .await
+        .unwrap();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    r.host.set_start_gate(Some(gate.clone()));
+    let a = n("a");
+    let (res, ()) = tokio::join!(r.mgr.start(&a), async {
+        while !r.host.calls().iter().any(|c| c.starts_with("start")) {
+            tokio::task::yield_now().await;
+        }
+        r.mgr.stop(&a).await.unwrap();
+        gate.notify_one();
+    });
+    assert!(matches!(res, Err(ManagerError::BadState(..))), "{res:?}");
+    assert!(r.host.calls().contains(&"stop c-a".to_string()));
+    assert!(r.mgr.status(&a).unwrap().last_failure.is_some());
+}

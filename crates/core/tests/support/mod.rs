@@ -25,6 +25,7 @@ struct HostInner {
     calls: Vec<String>,
     down: bool,
     stop_fails: bool,
+    start_gate: Option<std::sync::Arc<tokio::sync::Notify>>,
 }
 
 #[derive(Default)]
@@ -58,6 +59,10 @@ impl FakeHost {
     pub fn set_down(&self, down: bool) {
         self.0.lock().unwrap().down = down;
     }
+    /// `start` records the container, then waits for `notify_one` on the gate; `None` removes it.
+    pub fn set_start_gate(&self, gate: Option<std::sync::Arc<tokio::sync::Notify>>) {
+        self.0.lock().unwrap().start_gate = gate;
+    }
     pub fn set_stop_fails(&self, fails: bool) {
         self.0.lock().unwrap().stop_fails = fails;
     }
@@ -69,19 +74,25 @@ impl FakeHost {
 #[async_trait]
 impl ContainerRuntime for FakeHost {
     async fn start(&self, spec: &ContainerSpec) -> Result<ContainerId, HostError> {
-        let mut g = self.0.lock().unwrap();
-        if g.down {
-            return Err(HostError::Unreachable("down".into()));
+        let (id, gate) = {
+            let mut g = self.0.lock().unwrap();
+            if g.down {
+                return Err(HostError::Unreachable("down".into()));
+            }
+            g.calls.push(format!("start {}", spec.name));
+            let dep = &spec.labels[LABEL_DEPLOYMENT];
+            let id = ContainerId(format!("c-{dep}"));
+            g.containers.retain(|c| c.id != id);
+            g.containers.push(ManagedContainer {
+                id: id.clone(),
+                deployment: DeploymentName::try_new(dep.as_str()).unwrap(),
+                state: ContainerState::Running,
+            });
+            (id.clone(), g.start_gate.clone())
+        };
+        if let Some(gate) = gate {
+            gate.notified().await;
         }
-        g.calls.push(format!("start {}", spec.name));
-        let dep = &spec.labels[LABEL_DEPLOYMENT];
-        let id = ContainerId(format!("c-{dep}"));
-        g.containers.retain(|c| c.id != id);
-        g.containers.push(ManagedContainer {
-            id: id.clone(),
-            deployment: DeploymentName::try_new(dep.as_str()).unwrap(),
-            state: ContainerState::Running,
-        });
         Ok(id)
     }
     async fn stop(&self, id: &ContainerId) -> Result<(), HostError> {

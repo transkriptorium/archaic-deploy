@@ -126,6 +126,18 @@ struct Inner {
     entries: BTreeMap<DeploymentName, Entry>,
 }
 
+/// Clears `Entry::launching` when a launch ends or its future is dropped.
+struct LaunchMarker<'a> {
+    m: &'a Manager,
+    name: &'a DeploymentName,
+}
+
+impl Drop for LaunchMarker<'_> {
+    fn drop(&mut self) {
+        let _ = self.m.with(self.name, |e| e.launching = false);
+    }
+}
+
 pub struct Manager {
     hosts: BTreeMap<HostName, Arc<dyn Host>>,
     specs: BTreeMap<HostName, HostSpec>,
@@ -183,15 +195,25 @@ impl Manager {
     /// Records the declared deployments, adopts running labelled containers instead of starting
     /// a second one, and starts the `always_on` deployments that were not adopted.
     pub async fn apply(&self, file: &DeploymentsFile) -> Result<(), ManagerError> {
+        let mut errors = Vec::new();
         {
             let mut g = self.lock();
             for d in &file.deployments {
+                let others: Vec<Deployment> = g
+                    .entries
+                    .values()
+                    .filter(|e| e.d.name != d.name)
+                    .map(|e| e.d.clone())
+                    .collect();
+                if let Err(e) = validate_deployment(&self.specs, &others, d) {
+                    errors.push(format!("{}: {e}", d.name));
+                    continue;
+                }
                 g.entries
                     .entry(d.name.clone())
                     .or_insert_with(|| Entry::new(d.clone()));
             }
         }
-        let mut errors = Vec::new();
         for (hn, host) in &self.hosts {
             let found = match host.list_managed().await {
                 Ok(f) => f,
@@ -303,14 +325,18 @@ impl Manager {
             }
             s => Err(ManagerError::BadState(name.clone(), s)),
         })??;
-        let r = self.launch_pending(name, &d).await;
-        let _ = self.with(name, |e| e.launching = false);
-        r
+        // Cleared on drop too, so a cancelled launch does not wedge the deployment.
+        let _marker = LaunchMarker { m: self, name };
+        self.launch_pending(name, &d).await
     }
 
-    /// A host error is kept in `last_failure` so the deployment is not silently Pending.
+    /// A failure is kept in `last_failure` so the deployment is not silently Pending.
+    fn record(&self, name: &DeploymentName, why: String) {
+        let _ = self.with(name, |x| x.last_failure = Some(why));
+    }
+
     fn host_failed(&self, name: &DeploymentName, e: HostError) -> ManagerError {
-        let _ = self.with(name, |x| x.last_failure = Some(e.to_string()));
+        self.record(name, e.to_string());
         e.into()
     }
 
@@ -319,7 +345,9 @@ impl Manager {
         name: &DeploymentName,
         d: &Deployment,
     ) -> Result<Status, ManagerError> {
-        let host = self.host(&d.placement.host)?;
+        let host = self
+            .host(&d.placement.host)
+            .inspect_err(|e| self.record(name, e.to_string()))?;
         let gpus = host.gpus().await.map_err(|e| self.host_failed(name, e))?;
         let mib = match check_fit(d, &gpus) {
             Ok(m) => m,
@@ -336,15 +364,30 @@ impl Manager {
             .await
             .map_err(|e| self.host_failed(name, e))?;
         let now = self.clock.now();
-        self.with(name, |e| {
-            e.go(&Event::ContainerStarted)?;
-            e.container = Some(id);
-            e.started_at = Some(now);
-            e.since = now;
-            e.gpu_memory_mib = Some(mib);
-            e.last_failure = None;
-            Ok(e.status())
-        })?
+        let kept = id.clone();
+        let r = self
+            .with(name, |e| {
+                e.go(&Event::ContainerStarted)?;
+                e.container = Some(kept);
+                e.started_at = Some(now);
+                e.since = now;
+                e.gpu_memory_mib = Some(mib);
+                e.last_failure = None;
+                Ok(e.status())
+            })
+            .and_then(|r| r);
+        if r.is_err() {
+            // The deployment changed while the container started (stopped, say): do not orphan it.
+            let stopped = host.stop(&id).await;
+            self.record(
+                name,
+                format!(
+                    "started {} but the deployment changed; stop: {stopped:?}",
+                    id.0
+                ),
+            );
+        }
+        r
     }
 
     pub async fn stop(&self, name: &DeploymentName) -> Result<Status, ManagerError> {
