@@ -73,6 +73,11 @@ struct Entry {
     gpu_memory_mib: Option<u64>,
     last_used: Option<u64>,
     restarts: u32,
+    /// When an `always_on` deployment that died may be restarted; `None` for a fit refusal or a
+    /// mismatch, which are never retried.
+    retry_at: Option<u64>,
+    /// Dropped from Ready: `/health` failing for `unhealthy_restart_secs` restarts it.
+    was_ready: bool,
     /// Set under the lock before any await, so two starts of one name cannot both reach the host.
     launching: bool,
 }
@@ -89,6 +94,8 @@ impl Entry {
             gpu_memory_mib: None,
             last_used: None,
             restarts: 0,
+            retry_at: None,
+            was_ready: false,
             launching: false,
         }
     }
@@ -196,6 +203,20 @@ impl Manager {
     /// a second one, and starts the `always_on` deployments that were not adopted.
     pub async fn apply(&self, file: &DeploymentsFile) -> Result<(), ManagerError> {
         let mut errors = Vec::new();
+        // Converge: a changed declaration is replaced (stopped, then started afresh, so its
+        // `restarts` and `last_used` reset like a redeploy) and a dropped one is stopped and forgotten.
+        let stale: Vec<DeploymentName> = self
+            .lock()
+            .entries
+            .values()
+            .filter(|e| !file.deployments.contains(&e.d))
+            .map(|e| e.d.name.clone())
+            .collect();
+        for name in stale {
+            if let Err(e) = self.retire(&name).await {
+                errors.push(format!("{name}: {e}"));
+            }
+        }
         {
             let mut g = self.lock();
             for d in &file.deployments {
@@ -230,6 +251,7 @@ impl Manager {
                 let mut g = self.lock();
                 if let Some(e) = g.entries.get_mut(&c.deployment)
                     && e.d.placement.host == *hn
+                    && !e.launching
                     && e.go(&Event::ContainerStarted).is_ok()
                 {
                     e.container = Some(c.id);
@@ -262,6 +284,21 @@ impl Manager {
         } else {
             Err(ManagerError::Apply(errors))
         }
+    }
+
+    /// Stops the container of `name` and forgets the deployment; refused while it is launching.
+    async fn retire(&self, name: &DeploymentName) -> Result<(), ManagerError> {
+        let (host, cid) = self.with(name, |e| match e.launching {
+            true => Err(ManagerError::BadState(name.clone(), e.state)),
+            false => Ok((e.d.placement.host.clone(), e.container.clone())),
+        })??;
+        if let Some(id) = cid {
+            self.host(&host)?.stop(&id).await?;
+        }
+        let mut g = self.lock();
+        Self::refuse_while_launching(&g, name)?;
+        g.entries.remove(name);
+        Ok(())
     }
 
     /// Registers `d`, replacing a deployment of the same name (its container is stopped first),
@@ -322,6 +359,8 @@ impl Manager {
             State::Failed | State::Stopped => {
                 e.restarts += 1;
                 e.container = None;
+                e.retry_at = None;
+                e.was_ready = false;
                 e.go(&Event::Restart)
             }
             s => Err(ManagerError::BadState(name.clone(), s)),
@@ -424,11 +463,18 @@ impl Manager {
                 .values()
                 .filter(|e| matches!(e.state, State::Starting | State::Loading | State::Ready))
                 .filter_map(|e| {
-                    Some((e.d.clone(), e.state, e.container.clone()?, e.url(), e.since))
+                    Some((
+                        e.d.clone(),
+                        e.state,
+                        e.container.clone()?,
+                        e.url(),
+                        e.since,
+                        e.was_ready,
+                    ))
                 })
                 .collect()
         };
-        for (d, state, cid, url, since) in live {
+        for (d, state, cid, url, since, was_ready) in live {
             let Ok(host) = self.host(&d.placement.host) else {
                 continue;
             };
@@ -459,7 +505,21 @@ impl Manager {
                         .await;
                 }
                 Readiness::Down if state == State::Ready => {
-                    self.react(name, &cid, &Event::HealthDown, |e| e.since = now);
+                    self.react(name, &cid, &Event::HealthDown, |e| {
+                        e.since = now;
+                        e.was_ready = true;
+                    });
+                }
+                Readiness::Down
+                    if was_ready
+                        && d.policy.kind == PolicyKind::AlwaysOn
+                        && now.saturating_sub(since) >= self.timing.unhealthy_restart_secs =>
+                {
+                    let why = format!("unhealthy for {}s", self.timing.unhealthy_restart_secs);
+                    self.fail(name, host, &cid, Event::StartTimeout, why, true)
+                        .await;
+                    // Restart at once: the wait for the delay already happened.
+                    let _ = self.with(name, |e| e.retry_at = Some(now));
                 }
                 Readiness::Down | Readiness::Loading if timed_out && state != State::Ready => {
                     let why = format!("not ready after {}s", self.timing.start_timeout_secs);
@@ -477,9 +537,68 @@ impl Manager {
                         self.react(name, &cid, &Event::HealthUp, |_| {});
                     }
                     if state != State::Ready {
-                        self.react(name, &cid, &Event::BecameReady, |_| {});
+                        self.react(name, &cid, &Event::BecameReady, |e| {
+                            e.restarts = 0;
+                            e.was_ready = false;
+                        });
                     }
                 }
+            }
+        }
+        self.apply_policies().await;
+    }
+
+    /// The policies: restart `always_on` after a death, stop idle `on_demand`.
+    async fn apply_policies(&self) {
+        let now = self.clock.now();
+        let (restart, pending, idle): (Vec<_>, Vec<_>, Vec<_>) = {
+            let g = self.lock();
+            let pick = |f: &dyn Fn(&Entry) -> bool| -> Vec<DeploymentName> {
+                g.entries
+                    .values()
+                    .filter(|e| f(e))
+                    .map(|e| e.d.name.clone())
+                    .collect()
+            };
+            let always = |e: &Entry| e.d.policy.kind == PolicyKind::AlwaysOn;
+            (
+                pick(&|e| {
+                    always(e)
+                        && e.state == State::Failed
+                        && e.restarts < self.timing.max_restarts
+                        && e.retry_at.is_some_and(|t| now >= t)
+                }),
+                // A restart whose start hit a host error stays Pending: try again.
+                pick(&|e| always(e) && e.state == State::Pending && !e.launching),
+                pick(&|e| {
+                    let last = e.last_used.or(e.started_at).unwrap_or(now);
+                    e.state == State::Ready
+                        && e.d
+                            .policy
+                            .idle_stop_minutes
+                            .is_some_and(|m| now.saturating_sub(last) >= u64::from(m.get()) * 60)
+                }),
+            )
+        };
+        for name in restart {
+            let _ = self.start(&name).await;
+        }
+        for name in pending {
+            let _ = self.launch(&name).await;
+        }
+        for name in idle {
+            let _ = self.stop(&name).await;
+        }
+    }
+
+    /// Loops `reconcile` every `tick_secs` until `shutdown` turns true. Containers are left running.
+    pub async fn run(self: Arc<Self>, mut shutdown: tokio::sync::watch::Receiver<bool>) {
+        while !*shutdown.borrow() {
+            self.reconcile().await;
+            let tick = std::time::Duration::from_secs(self.timing.tick_secs);
+            tokio::select! {
+                () = tokio::time::sleep(tick) => {}
+                r = shutdown.changed() => if r.is_err() { return },
             }
         }
     }
@@ -520,7 +639,10 @@ impl Manager {
         if !tail.is_empty() {
             why = format!("{why}\n{}", tail.join("\n"));
         }
+        let retry = (!matches!(ev, Event::Mismatch(_)))
+            .then(|| self.clock.now() + self.timing.restart_delay_secs);
         self.react(name, cid, &ev, |e| {
+            e.retry_at = retry;
             e.last_failure = Some(why);
             // Keep the id when the stop failed, so a later start or stop can deal with it.
             if !stop_failed {
