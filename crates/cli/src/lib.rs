@@ -1,1 +1,449 @@
-//! Command line client.
+//! The `archaic-deploy` command line. `run` is the whole program, so tests call it directly.
+//! Output and error messages both go to `out`; keys are never printed.
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use archaic_deploy_core::{
+    Deployment, DeploymentName, DeploymentsFile, Manager, Need, PolicyKind, State, Status,
+};
+use clap::{Parser, Subcommand};
+use serde_json::{Value, json};
+
+#[derive(Parser)]
+#[command(name = "archaic-deploy", version)]
+struct Cli {
+    /// The deployments file.
+    #[arg(long, global = true, default_value = "deployments.yaml")]
+    file: PathBuf,
+    /// Talk to a running archaic-deploy-server instead of acting on this machine.
+    #[arg(long, global = true)]
+    server: Option<String>,
+    /// File holding the server's operator key (mode 600). Without it ARCHAIC_DEPLOY_SERVER_KEY is used.
+    #[arg(long, global = true)]
+    key_file: Option<PathBuf>,
+    /// Milliseconds between state polls.
+    #[arg(long, global = true, default_value_t = 2000, hide = true)]
+    poll_ms: u64,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Parse and validate the file.
+    Check,
+    /// Start the named deployments (all always_on by default) and wait until each is ready or failed.
+    Up {
+        names: Vec<String>,
+    },
+    /// One row per deployment.
+    Ls,
+    Status {
+        name: String,
+    },
+    Stop {
+        name: String,
+    },
+    Logs {
+        name: String,
+        #[arg(long, default_value_t = 200)]
+        tail: usize,
+    },
+    /// Print the URL once the deployment is ready.
+    Url {
+        name: String,
+        #[arg(long, default_value_t = 0)]
+        wait_secs: u64,
+    },
+    /// Find or start a deployment that fits, and print its URL.
+    Need {
+        #[arg(long)]
+        service: String,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        min_context: Option<u32>,
+        #[arg(long, default_value_t = 0)]
+        wait_secs: u64,
+    },
+}
+
+type R<T> = Result<T, String>;
+
+struct Remote {
+    http: reqwest::Client,
+    base: String,
+    key: String,
+}
+
+impl Remote {
+    async fn call(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+        timeout: u64,
+    ) -> R<reqwest::Response> {
+        let mut req = self
+            .http
+            .request(method, format!("{}{path}", self.base))
+            .bearer_auth(&self.key)
+            .timeout(Duration::from_secs(timeout));
+        if let Some(b) = body {
+            req = req.json(&b);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("server {}: {}", self.base, e.without_url()))?;
+        if resp.status().is_success() {
+            return Ok(resp);
+        }
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        let msg = serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|v| v["error"].as_str().map(str::to_string))
+            .unwrap_or(text);
+        Err(format!("{status}: {msg}"))
+    }
+
+    async fn json<T: serde::de::DeserializeOwned>(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> R<T> {
+        self.call(method, path, body, 60)
+            .await?
+            .json()
+            .await
+            .map_err(|e| e.without_url().to_string())
+    }
+}
+
+enum Backend {
+    Local(Arc<Manager>),
+    Remote(Remote),
+}
+
+fn dep_name(s: &str) -> R<DeploymentName> {
+    DeploymentName::try_new(s).map_err(|e| format!("deployment name {s:?}: {e}"))
+}
+
+impl Backend {
+    async fn list(&self) -> R<Vec<Status>> {
+        match self {
+            Self::Local(m) => Ok(m.statuses()),
+            Self::Remote(r) => r.json(reqwest::Method::GET, "/v1/deployments", None).await,
+        }
+    }
+    async fn status(&self, n: &str) -> R<Status> {
+        match self {
+            Self::Local(m) => m
+                .status(&dep_name(n)?)
+                .ok_or(format!("unknown deployment {n}")),
+            Self::Remote(r) => {
+                r.json(reqwest::Method::GET, &format!("/v1/deployments/{n}"), None)
+                    .await
+            }
+        }
+    }
+    async fn act(&self, n: &str, verb: &str) -> R<Status> {
+        match self {
+            Self::Local(m) if verb == "start" => {
+                m.start(&dep_name(n)?).await.map_err(|e| e.to_string())
+            }
+            Self::Local(m) => m.stop(&dep_name(n)?).await.map_err(|e| e.to_string()),
+            Self::Remote(r) => {
+                r.json(
+                    reqwest::Method::POST,
+                    &format!("/v1/deployments/{n}/{verb}"),
+                    None,
+                )
+                .await
+            }
+        }
+    }
+    async fn logs(&self, n: &str, tail: usize) -> R<String> {
+        match self {
+            Self::Local(m) => Ok(m
+                .logs(&dep_name(n)?, tail)
+                .await
+                .map_err(|e| e.to_string())?
+                .join("\n")),
+            Self::Remote(r) => r
+                .call(
+                    reqwest::Method::GET,
+                    &format!("/v1/deployments/{n}/logs?tail={tail}"),
+                    None,
+                    60,
+                )
+                .await?
+                .text()
+                .await
+                .map_err(|e| e.without_url().to_string()),
+        }
+    }
+    /// Locally nothing runs the manager's loop for us; a server does it for itself.
+    async fn tick(&self) {
+        if let Self::Local(m) = self {
+            m.reconcile().await;
+        }
+    }
+    async fn need(&self, need: Value, wait_secs: u64) -> R<String> {
+        match self {
+            Self::Local(m) => {
+                let need: Need = serde_json::from_value(need).map_err(|e| e.to_string())?;
+                let ep = m
+                    .ensure(&need, Duration::from_secs(wait_secs))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(ep.url.to_string())
+            }
+            Self::Remote(r) => {
+                let mut body = need;
+                body["wait_secs"] = json!(wait_secs);
+                let v: Value = r
+                    .call(
+                        reqwest::Method::POST,
+                        "/v1/needs/resolve",
+                        Some(body),
+                        wait_secs + 60,
+                    )
+                    .await?
+                    .json()
+                    .await
+                    .map_err(|e| e.without_url().to_string())?;
+                Ok(v["url"].as_str().unwrap_or_default().to_string())
+            }
+        }
+    }
+}
+
+fn state_str(s: State) -> String {
+    format!("{s:?}").to_lowercase()
+}
+
+fn load(path: &PathBuf) -> R<DeploymentsFile> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    DeploymentsFile::from_yaml(&text).map_err(|e| {
+        // The parse error does not say which deployment it was; find the first that fails alone.
+        let culprit = serde_yaml::from_str::<serde_yaml::Value>(&text)
+            .ok()
+            .and_then(|v| v["deployments"].as_sequence().cloned())
+            .unwrap_or_default()
+            .into_iter()
+            .find_map(|d| {
+                let name = d["name"].as_str().unwrap_or("?").to_string();
+                serde_yaml::from_value::<Deployment>(d).err().map(|_| name)
+            });
+        culprit.map_or(e.to_string(), |n| format!("deployment {n}: {e}"))
+    })
+}
+
+async fn backend(cli: &Cli, file: Option<&DeploymentsFile>) -> R<Backend> {
+    if let Some(url) = &cli.server {
+        let key = match &cli.key_file {
+            Some(p) => archaic_deploy_agent::read_key_file(p)?,
+            None => std::env::var("ARCHAIC_DEPLOY_SERVER_KEY")
+                .map_err(|_| "give --key-file or set ARCHAIC_DEPLOY_SERVER_KEY".to_string())?
+                .trim()
+                .to_string(),
+        };
+        if key.is_empty() {
+            return Err("the server key is empty".into());
+        }
+        return Ok(Backend::Remote(Remote {
+            http: reqwest::Client::new(),
+            base: url.trim_end_matches('/').to_string(),
+            key,
+        }));
+    }
+    let file = file.ok_or("a file is needed")?;
+    let (m, applied) = archaic_deploy_server::build_manager(file, &|k| std::env::var(k).ok())
+        .await
+        .map_err(|e| e.to_string())?;
+    if let Some(e) = applied {
+        eprintln!("archaic-deploy: warning: {e}");
+    }
+    Ok(Backend::Local(m))
+}
+
+/// Polls until every target is ready or failed; true when all are ready.
+async fn wait_all(b: &Backend, names: &[String], poll: Duration, out: &mut dyn Write) -> R<bool> {
+    let mut seen: BTreeMap<String, State> = BTreeMap::new();
+    loop {
+        b.tick().await;
+        let all = b.list().await?;
+        let mut done = true;
+        let mut ready = true;
+        for n in names {
+            let s = all
+                .iter()
+                .find(|s| s.name.as_ref() as &str == n)
+                .ok_or(format!("unknown deployment {n}"))?;
+            if seen.insert(n.clone(), s.state) != Some(s.state) {
+                let why = s
+                    .last_failure
+                    .as_deref()
+                    .map(|w| format!(": {w}"))
+                    .unwrap_or_default();
+                let _ = writeln!(out, "{n}: {}{why}", state_str(s.state));
+            }
+            done &= matches!(s.state, State::Ready | State::Failed);
+            ready &= s.state == State::Ready;
+        }
+        if done {
+            return Ok(ready);
+        }
+        tokio::time::sleep(poll).await;
+    }
+}
+
+async fn exec(cli: &Cli, out: &mut dyn Write) -> R<i32> {
+    let poll = Duration::from_millis(cli.poll_ms);
+    // Same validation as the server applies, before anything is touched.
+    let file = match (&cli.cmd, &cli.server) {
+        (Cmd::Check | Cmd::Up { .. }, _) | (_, None) => Some(load(&cli.file)?),
+        _ => None,
+    };
+    let w = |e: std::io::Error| e.to_string();
+    match &cli.cmd {
+        Cmd::Check => {
+            let f = file.unwrap();
+            writeln!(
+                out,
+                "ok: {} deployments, {} hosts",
+                f.deployments.len(),
+                f.hosts.len()
+            )
+            .map_err(w)?;
+        }
+        Cmd::Up { names } => {
+            let f = file.unwrap();
+            let targets: Vec<String> = if names.is_empty() {
+                f.deployments
+                    .iter()
+                    .filter(|d| d.policy.kind == PolicyKind::AlwaysOn)
+                    .map(|d| d.name.to_string())
+                    .collect()
+            } else {
+                for n in names {
+                    if !f.deployments.iter().any(|d| d.name.as_ref() as &str == n) {
+                        return Err(format!("{n} is not in {}", cli.file.display()));
+                    }
+                }
+                names.clone()
+            };
+            let b = backend(cli, Some(&f)).await?;
+            for n in &targets {
+                if matches!(
+                    b.status(n).await?.state,
+                    State::Pending | State::Stopped | State::Failed
+                ) {
+                    b.act(n, "start").await?;
+                }
+            }
+            return Ok(if wait_all(&b, &targets, poll, out).await? {
+                0
+            } else {
+                1
+            });
+        }
+        Cmd::Ls => {
+            let rows = backend(cli, file.as_ref()).await?.list().await?;
+            writeln!(
+                out,
+                "{:<20} {:<9} {:<28} {:>8}  LAST FAILURE",
+                "NAME", "STATE", "URL", "GPU MIB"
+            )
+            .map_err(w)?;
+            for s in rows {
+                let url = s.url.map_or("-".into(), |u| u.to_string());
+                let mib = s.gpu_memory_mib.map_or("-".into(), |m| m.to_string());
+                writeln!(
+                    out,
+                    "{:<20} {:<9} {:<28} {:>8}  {}",
+                    s.name,
+                    state_str(s.state),
+                    url,
+                    mib,
+                    s.last_failure.unwrap_or_default()
+                )
+                .map_err(w)?;
+            }
+        }
+        Cmd::Status { name } => {
+            let s = backend(cli, file.as_ref()).await?.status(name).await?;
+            writeln!(
+                out,
+                "{}",
+                serde_json::to_string_pretty(&s).map_err(|e| e.to_string())?
+            )
+            .map_err(w)?;
+        }
+        Cmd::Stop { name } => {
+            let s = backend(cli, file.as_ref()).await?.act(name, "stop").await?;
+            writeln!(out, "{}: {}", s.name, state_str(s.state)).map_err(w)?;
+        }
+        Cmd::Logs { name, tail } => {
+            let l = backend(cli, file.as_ref()).await?.logs(name, *tail).await?;
+            writeln!(out, "{l}").map_err(w)?;
+        }
+        Cmd::Url { name, wait_secs } => {
+            let b = backend(cli, file.as_ref()).await?;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(*wait_secs);
+            loop {
+                b.tick().await;
+                let s = b.status(name).await?;
+                if s.state == State::Ready {
+                    writeln!(out, "{}", s.url.map_or(String::new(), |u| u.to_string()))
+                        .map_err(w)?;
+                    return Ok(0);
+                }
+                if s.state == State::Failed || tokio::time::Instant::now() >= deadline {
+                    let why = s.last_failure.map(|w| format!(": {w}")).unwrap_or_default();
+                    return Err(format!("{name} is {}{why}", state_str(s.state)));
+                }
+                tokio::time::sleep(poll).await;
+            }
+        }
+        Cmd::Need {
+            service,
+            model,
+            min_context,
+            wait_secs,
+        } => {
+            let need = json!({"service": service, "model": model, "min_context": min_context});
+            let url = backend(cli, file.as_ref())
+                .await?
+                .need(need, *wait_secs)
+                .await?;
+            writeln!(out, "{url}").map_err(w)?;
+        }
+    }
+    Ok(0)
+}
+
+/// Exit codes: 0 ok, 1 error, 2 usage.
+pub async fn run(args: Vec<String>, out: &mut dyn Write) -> i32 {
+    let cli = match Cli::try_parse_from(args) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = write!(out, "{e}");
+            return if e.use_stderr() { 2 } else { 0 };
+        }
+    };
+    match exec(&cli, out).await {
+        Ok(code) => code,
+        Err(e) => {
+            let _ = writeln!(out, "error: {e}");
+            1
+        }
+    }
+}

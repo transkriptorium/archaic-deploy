@@ -20,3 +20,46 @@ deployments:
       mounts: [{host_path: /srv/hf-cache, container_path: /models/hf, read_only: true}]
     placement: {host: gpu1, gpu: 0, port: 8300, bind: 10.0.0.5}
     policy: always_on
+
+  # The line-detection and recognition services. Image digests are filled in at release.
+  - name: layout
+    service: layout
+    image: "ghcr.io/transkriptorium/archaic-deploy-layout@sha256:REPLACE_AT_RELEASE"
+    settings: {gpu_memory_mib: 3000}
+    placement: {host: gpu1, gpu: 0, port: 8501, bind: 10.0.0.5}
+    policy: always_on
+
+  - name: pero-8401
+    service: pero
+    image: "ghcr.io/transkriptorium/archaic-deploy-pero@sha256:REPLACE_AT_RELEASE"
+    settings:
+      gpu_memory_mib: 2500
+      mounts: [{host_path: /srv/printaic, container_path: /printaic, read_only: false}]
+    placement: {host: gpu1, gpu: 0, port: 8401, bind: 10.0.0.5}
+    policy: always_on
+
+  - name: pero-8402
+    service: pero
+    image: "ghcr.io/transkriptorium/archaic-deploy-pero@sha256:REPLACE_AT_RELEASE"
+    settings:
+      gpu_memory_mib: 2500
+      mounts: [{host_path: /srv/printaic, container_path: /printaic, read_only: false}]
+    placement: {host: gpu1, gpu: 0, port: 8402, bind: 10.0.0.5}
+    policy: always_on
+
+  - name: pero-8403
+    service: pero
+    image: "ghcr.io/transkriptorium/archaic-deploy-pero@sha256:REPLACE_AT_RELEASE"
+    settings:
+      gpu_memory_mib: 2500
+      mounts: [{host_path: /srv/printaic, container_path: /printaic, read_only: false}]
+    placement: {host: gpu1, gpu: 0, port: 8403, bind: 10.0.0.5}
+    policy: always_on
+
+  # Optional: table structure recognition.
+  # - name: tatr
+  #   service: tatr
+  #   image: "ghcr.io/transkriptorium/archaic-deploy-tatr@sha256:REPLACE_AT_RELEASE"
+  #   settings: {gpu_memory_mib: 2000}
+  #   placement: {host: gpu1, gpu: 0, port: 8502, bind: 10.0.0.5}
+  #   policy: {kind: on_demand, idle_stop_minutes: 30}

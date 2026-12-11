@@ -76,8 +76,16 @@ dependencies = [
 name = "archaic-deploy-cli"
 version = "0.0.0"
 dependencies = [
+ "archaic-deploy-agent",
  "archaic-deploy-core",
  "archaic-deploy-server",
+ "axum",
+ "clap",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "tokio",
 ]
 
 [[package]]
