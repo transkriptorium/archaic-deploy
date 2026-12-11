@@ -11,22 +11,52 @@ use reqwest::{Client, Method, StatusCode};
 use serde::{Serialize, de::DeserializeOwned};
 use url::Url;
 
-use crate::wire::{ErrorBody, LogsResponse, StartResponse, StateResponse};
+use crate::wire::{ErrorBody, ErrorCode, LogsResponse, StartResponse, StateResponse};
+
+/// The bearer key; Debug never shows it.
+struct Key(String);
+
+impl std::fmt::Debug for Key {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+
+const SHORT: Duration = Duration::from_secs(10);
+/// Docker's stop waits up to 30 s before it kills.
+const LONG: Duration = Duration::from_secs(60);
+
+/// What `send` can fail with; a 404 the agent itself sent is kept apart.
+enum Fail {
+    NotFound(String),
+    Host(HostError),
+}
+
+impl From<Fail> for HostError {
+    fn from(f: Fail) -> Self {
+        match f {
+            Fail::NotFound(m) => HostError::Refused(format!("not found: {m}")),
+            Fail::Host(e) => e,
+        }
+    }
+}
 
 /// A host reached through its agent. The key is sent as a bearer token and never printed.
+#[derive(Debug)]
 pub struct AgentClient {
     base: Url,
-    key: String,
+    key: Key,
     http: Client,
 }
 
 impl AgentClient {
     pub fn new(base: Url, key: String) -> Self {
-        let http = Client::builder()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .expect("static client config");
-        Self { base, key, http }
+        let http = Client::builder().build().expect("static client config");
+        Self {
+            base,
+            key: Key(key),
+            http,
+        }
     }
 
     async fn send(
@@ -34,12 +64,17 @@ impl AgentClient {
         method: Method,
         path: &str,
         body: Option<&impl Serialize>,
-    ) -> Result<reqwest::Response, HostError> {
+        timeout: Duration,
+    ) -> Result<reqwest::Response, Fail> {
         let url = self
             .base
             .join(path)
-            .map_err(|e| HostError::Other(format!("bad agent url: {e}")))?;
-        let mut req = self.http.request(method, url).bearer_auth(&self.key);
+            .map_err(|e| Fail::Host(HostError::Other(format!("bad agent url: {e}"))))?;
+        let mut req = self
+            .http
+            .request(method, url)
+            .bearer_auth(&self.key.0)
+            .timeout(timeout);
         if let Some(b) = body {
             req = req.json(b);
         }
@@ -47,18 +82,30 @@ impl AgentClient {
         let resp = req
             .send()
             .await
-            .map_err(|e| HostError::Unreachable(e.without_url().to_string()))?;
-        if resp.status().is_success() {
+            .map_err(|e| Fail::Host(HostError::Unreachable(e.without_url().to_string())))?;
+        let status = resp.status();
+        if status.is_success() {
             return Ok(resp);
         }
-        let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
-        let msg = serde_json::from_str::<ErrorBody>(&text).map_or(text, |b| b.error);
-        Err(HostError::Refused(match status {
-            StatusCode::FORBIDDEN => format!("refused by the agent policy: {msg}"),
-            StatusCode::NOT_FOUND => format!("not found: {msg}"),
-            _ => msg,
-        }))
+        let parsed = serde_json::from_str::<ErrorBody>(&text).ok();
+        let msg = parsed.as_ref().map_or(text, |b| b.error.clone());
+        let code = parsed.map(|b| b.code);
+        Err(match status {
+            StatusCode::NOT_FOUND if code == Some(ErrorCode::NotFound) => Fail::NotFound(msg),
+            // A 404 without the agent's body is a wrong base URL or a proxy.
+            StatusCode::NOT_FOUND => {
+                Fail::Host(HostError::Other(format!("agent answered 404: {msg}")))
+            }
+            StatusCode::FORBIDDEN => Fail::Host(HostError::Refused(format!(
+                "refused by the agent policy: {msg}"
+            ))),
+            StatusCode::BAD_GATEWAY
+            | StatusCode::SERVICE_UNAVAILABLE
+            | StatusCode::GATEWAY_TIMEOUT => Fail::Host(HostError::Unreachable(msg)),
+            StatusCode::CONFLICT | StatusCode::UNAUTHORIZED => Fail::Host(HostError::Refused(msg)),
+            _ => Fail::Host(HostError::Other(format!("agent answered {status}: {msg}"))),
+        })
     }
 
     async fn json<T: DeserializeOwned>(
@@ -66,51 +113,67 @@ impl AgentClient {
         method: Method,
         path: &str,
         body: Option<&impl Serialize>,
-    ) -> Result<T, HostError> {
-        self.send(method, path, body)
+        timeout: Duration,
+    ) -> Result<T, Fail> {
+        self.send(method, path, body, timeout)
             .await?
             .json()
             .await
-            .map_err(|e| HostError::Other(format!("bad agent reply: {}", e.without_url())))
+            .map_err(|e| {
+                Fail::Host(HostError::Other(format!(
+                    "bad agent reply: {}",
+                    e.without_url()
+                )))
+            })
     }
 }
 
 #[async_trait]
 impl ContainerRuntime for AgentClient {
     async fn start(&self, spec: &ContainerSpec) -> Result<ContainerId, HostError> {
-        let r: StartResponse = self.json(Method::POST, "v1/containers", Some(spec)).await?;
+        let r: StartResponse = self
+            .json(Method::POST, "v1/containers", Some(spec), LONG)
+            .await?;
         Ok(r.id)
     }
     async fn stop(&self, id: &ContainerId) -> Result<(), HostError> {
         let path = format!("v1/containers/{}/stop", id.0);
-        self.send(Method::POST, &path, None::<&()>).await.map(drop)
+        match self.send(Method::POST, &path, None::<&()>, LONG).await {
+            // Already gone is stopped.
+            Ok(_) | Err(Fail::NotFound(_)) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
     }
     async fn state(&self, id: &ContainerId) -> Result<ContainerState, HostError> {
         let path = format!("v1/containers/{}", id.0);
         match self
-            .json::<StateResponse>(Method::GET, &path, None::<&()>)
+            .json::<StateResponse>(Method::GET, &path, None::<&()>, SHORT)
             .await
         {
             Ok(r) => Ok(r.state),
             // The agent answers 404 for a removed or foreign container.
-            Err(HostError::Refused(m)) if m.starts_with("not found") => Ok(ContainerState::Missing),
-            Err(e) => Err(e),
+            Err(Fail::NotFound(_)) => Ok(ContainerState::Missing),
+            Err(e) => Err(e.into()),
         }
     }
     async fn logs(&self, id: &ContainerId, tail: usize) -> Result<Vec<String>, HostError> {
         let path = format!("v1/containers/{}/logs?tail={tail}", id.0);
-        let r: LogsResponse = self.json(Method::GET, &path, None::<&()>).await?;
+        let r: LogsResponse = self.json(Method::GET, &path, None::<&()>, SHORT).await?;
         Ok(r.lines)
     }
     async fn list_managed(&self) -> Result<Vec<ManagedContainer>, HostError> {
-        self.json(Method::GET, "v1/containers", None::<&()>).await
+        Ok(self
+            .json(Method::GET, "v1/containers", None::<&()>, SHORT)
+            .await?)
     }
 }
 
 #[async_trait]
 impl GpuSource for AgentClient {
     async fn gpus(&self) -> Result<Vec<GpuInfo>, HostError> {
-        self.json(Method::GET, "v1/gpus", None::<&()>).await
+        Ok(self
+            .json(Method::GET, "v1/gpus", None::<&()>, SHORT)
+            .await?)
     }
 }
 

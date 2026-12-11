@@ -18,7 +18,7 @@ use axum::{
 use serde::Deserialize;
 use subtle::ConstantTimeEq;
 
-use crate::wire::{ErrorBody, LogsResponse, StartResponse, StateResponse};
+use crate::wire::{ErrorBody, ErrorCode, LogsResponse, StartResponse, StateResponse};
 
 #[derive(Clone)]
 struct App {
@@ -30,7 +30,18 @@ struct App {
 type Reply<T> = Result<Json<T>, (StatusCode, Json<ErrorBody>)>;
 
 fn fail(status: StatusCode, msg: impl Into<String>) -> (StatusCode, Json<ErrorBody>) {
-    (status, Json(ErrorBody { error: msg.into() }))
+    let code = match status {
+        StatusCode::NOT_FOUND => ErrorCode::NotFound,
+        StatusCode::FORBIDDEN => ErrorCode::Policy,
+        _ => ErrorCode::Other,
+    };
+    (
+        status,
+        Json(ErrorBody {
+            error: msg.into(),
+            code,
+        }),
+    )
 }
 
 fn host_fail(e: HostError) -> (StatusCode, Json<ErrorBody>) {

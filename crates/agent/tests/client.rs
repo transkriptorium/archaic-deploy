@@ -153,3 +153,36 @@ async fn probe_unreachable_is_all_none() {
         Observed::default()
     );
 }
+
+#[tokio::test]
+async fn stop_of_a_gone_container_is_ok() {
+    let url = agent(Arc::new(FakeHost::new())).await;
+    let c = AgentClient::new(url, "k".into());
+    c.stop(&ContainerId("gone".into())).await.unwrap();
+}
+
+#[tokio::test]
+async fn agent_502_is_unreachable_and_409_refused() {
+    use axum::http::StatusCode;
+    let body = |s: StatusCode| async move { (s, axum::Json(serde_json::json!({"error": "boom"}))) };
+    let app = Router::new()
+        .route("/v1/gpus", get(move || body(StatusCode::BAD_GATEWAY)))
+        .route("/v1/containers", get(move || body(StatusCode::CONFLICT)));
+    let c = AgentClient::new(spawn(app).await, "k".into());
+    assert!(matches!(c.gpus().await, Err(HostError::Unreachable(_))));
+    assert!(matches!(c.list_managed().await, Err(HostError::Refused(_))));
+}
+
+#[tokio::test]
+async fn a_404_without_the_agents_code_is_not_missing() {
+    // An empty router answers a bare 404, as a wrong base URL or a proxy would.
+    let c = AgentClient::new(spawn(Router::new()).await, "k".into());
+    let e = c.state(&ContainerId("x".into())).await.unwrap_err();
+    assert!(matches!(e, HostError::Other(_)), "{e}");
+}
+
+#[test]
+fn debug_never_shows_the_key() {
+    let c = AgentClient::new(Url::parse("http://h:1").unwrap(), "s3cret".into());
+    assert!(!format!("{c:?}").contains("s3cret"));
+}
