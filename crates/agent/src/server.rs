@@ -1,10 +1,15 @@
-use std::net::SocketAddr;
 use std::sync::Arc;
+use std::{
+    net::SocketAddr,
+    path::{Component, Path as FsPath, PathBuf},
+};
 
-use archaic_deploy_core::{BindAddr, ContainerId, ContainerSpec, Host, HostError, Port};
+use archaic_deploy_core::{
+    BindAddr, ContainerId, ContainerSpec, Host, HostError, LABEL_DEPLOYMENT, Port,
+};
 use axum::{
     Json, Router,
-    extract::{Path, Query, Request, State},
+    extract::{DefaultBodyLimit, Path, Query, Request, State, rejection::QueryRejection},
     http::{StatusCode, header::AUTHORIZATION},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -18,6 +23,7 @@ use crate::wire::{ErrorBody, LogsResponse, StartResponse, StateResponse};
 #[derive(Clone)]
 struct App {
     host: Arc<dyn Host>,
+    policy: Arc<AgentPolicy>,
     key: Arc<str>,
 }
 
@@ -51,6 +57,17 @@ async fn auth(State(app): State<App>, req: Request, next: Next) -> Response {
     }
 }
 
+/// Only containers this tool created are reachable; anything else is 404.
+async fn managed(a: &App, raw: String) -> Result<ContainerId, (StatusCode, Json<ErrorBody>)> {
+    let id = container_id(raw)?;
+    let list = a.host.list_managed().await.map_err(host_fail)?;
+    if list.iter().any(|c| c.id == id) {
+        Ok(id)
+    } else {
+        Err(fail(StatusCode::NOT_FOUND, "no such managed container"))
+    }
+}
+
 /// Docker ids and names: what the runtime can hand out, nothing that could reach another route.
 fn container_id(raw: String) -> Result<ContainerId, (StatusCode, Json<ErrorBody>)> {
     let ok = !raw.is_empty()
@@ -66,6 +83,66 @@ fn container_id(raw: String) -> Result<ContainerId, (StatusCode, Json<ErrorBody>
     }
 }
 
+/// What a key holder may run. The key is root-equivalent within this policy and no further.
+#[derive(Debug, Clone)]
+pub struct AgentPolicy {
+    pub image_prefixes: Vec<String>,
+    pub mount_roots: Vec<PathBuf>,
+}
+
+impl AgentPolicy {
+    /// At least one image prefix is required; mount roots must be absolute and not `/`.
+    pub fn new(image_prefixes: Vec<String>, mount_roots: Vec<PathBuf>) -> Result<Self, String> {
+        if image_prefixes.is_empty() || image_prefixes.iter().any(String::is_empty) {
+            return Err("at least one non-empty --allow-image-prefix is required".into());
+        }
+        if let Some(r) = mount_roots
+            .iter()
+            .find(|r| !r.is_absolute() || r.parent().is_none())
+        {
+            return Err(format!(
+                "--allow-mount-root {} must be absolute and not /",
+                r.display()
+            ));
+        }
+        Ok(Self {
+            image_prefixes,
+            mount_roots,
+        })
+    }
+
+    fn check(&self, spec: &ContainerSpec) -> Result<(), String> {
+        if !self
+            .image_prefixes
+            .iter()
+            .any(|p| spec.image.starts_with(p.as_str()))
+        {
+            return Err(format!("image {} is not allowed", spec.image));
+        }
+        if !spec.labels.contains_key(LABEL_DEPLOYMENT) {
+            return Err("the deployment label is required".into());
+        }
+        if let Some((ip, _, _)) = spec.publish
+            && BindAddr::new(ip).is_err()
+        {
+            return Err(format!("publishing on {ip} is not allowed"));
+        }
+        for m in &spec.mounts {
+            let p = FsPath::new(&m.host_path);
+            let lexical = p.is_absolute()
+                && p.components()
+                    .all(|c| !matches!(c, Component::ParentDir | Component::CurDir));
+            let socket = p
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().contains("docker.sock"));
+            if !lexical || socket || !self.mount_roots.iter().any(|r| p.starts_with(r)) {
+                return Err(format!("mount of {} is not allowed", m.host_path));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Deserialize)]
 struct LogsQuery {
     tail: Option<usize>,
@@ -73,9 +150,10 @@ struct LogsQuery {
 
 const MAX_TAIL: usize = 10_000;
 
-pub fn router(host: Arc<dyn Host>, key: String) -> Router {
+pub fn router(host: Arc<dyn Host>, key: String, policy: AgentPolicy) -> Router {
     let app = App {
         host,
+        policy: Arc::new(policy),
         key: key.into(),
     };
     let guarded =
@@ -90,7 +168,8 @@ pub fn router(host: Arc<dyn Host>, key: String) -> Router {
             .route("/v1/containers/{id}", get(state))
             .route("/v1/containers/{id}/stop", post(stop))
             .route("/v1/containers/{id}/logs", get(logs))
-            .layer(middleware::from_fn_with_state(app.clone(), auth));
+            .layer(middleware::from_fn_with_state(app.clone(), auth))
+            .layer(DefaultBodyLimit::max(1 << 20));
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .merge(guarded)
@@ -102,6 +181,9 @@ async fn list(State(a): State<App>) -> Reply<Vec<archaic_deploy_core::ManagedCon
 }
 
 async fn start(State(a): State<App>, Json(spec): Json<ContainerSpec>) -> Reply<StartResponse> {
+    a.policy
+        .check(&spec)
+        .map_err(|e| fail(StatusCode::FORBIDDEN, e))?;
     a.host
         .start(&spec)
         .await
@@ -110,7 +192,7 @@ async fn start(State(a): State<App>, Json(spec): Json<ContainerSpec>) -> Reply<S
 }
 
 async fn state(State(a): State<App>, Path(id): Path<String>) -> Reply<StateResponse> {
-    let id = container_id(id)?;
+    let id = managed(&a, id).await?;
     a.host
         .state(&id)
         .await
@@ -122,7 +204,7 @@ async fn stop(
     State(a): State<App>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, (StatusCode, Json<ErrorBody>)> {
-    let id = container_id(id)?;
+    let id = managed(&a, id).await?;
     a.host
         .stop(&id)
         .await
@@ -133,9 +215,10 @@ async fn stop(
 async fn logs(
     State(a): State<App>,
     Path(id): Path<String>,
-    Query(q): Query<LogsQuery>,
+    q: Result<Query<LogsQuery>, QueryRejection>,
 ) -> Reply<LogsResponse> {
-    let id = container_id(id)?;
+    let Query(q) = q.map_err(|e| fail(StatusCode::BAD_REQUEST, e.body_text()))?;
+    let id = managed(&a, id).await?;
     let tail = q.tail.unwrap_or(100).min(MAX_TAIL);
     a.host
         .logs(&id, tail)
@@ -147,6 +230,7 @@ async fn logs(
 pub async fn serve(
     host: Arc<dyn Host>,
     key: String,
+    policy: AgentPolicy,
     bind: BindAddr,
     port: Port,
 ) -> std::io::Result<()> {
@@ -158,5 +242,23 @@ pub async fn serve(
     }
     let listener =
         tokio::net::TcpListener::bind(SocketAddr::new(bind.ip(), port.into_inner())).await?;
-    axum::serve(listener, router(host, key)).await
+    axum::serve(listener, router(host, key, policy)).await
+}
+
+/// The key, trimmed; refuses a file that group or others can read.
+pub fn read_key_file(path: &FsPath) -> Result<String, String> {
+    use std::os::unix::fs::PermissionsExt;
+    let err = |e: std::io::Error| format!("key file {}: {e}", path.display());
+    let mode = std::fs::metadata(path).map_err(err)?.permissions().mode();
+    if mode & 0o077 != 0 {
+        return Err(format!(
+            "key file {} is readable by group or others (mode {:o}); chmod 600 it",
+            path.display(),
+            mode & 0o777
+        ));
+    }
+    Ok(std::fs::read_to_string(path)
+        .map_err(err)?
+        .trim()
+        .to_string())
 }

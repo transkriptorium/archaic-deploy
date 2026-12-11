@@ -3,7 +3,7 @@ mod support;
 use std::sync::Arc;
 
 use archaic_deploy_agent::nvml::{NvmlApi, NvmlGpus};
-use archaic_deploy_agent::{router, serve};
+use archaic_deploy_agent::{AgentPolicy, read_key_file, router, serve};
 use archaic_deploy_core::*;
 use axum::{
     Router,
@@ -15,9 +15,13 @@ use serde_json::{Value, json};
 use support::FakeHost;
 use tower::ServiceExt;
 
+fn policy() -> AgentPolicy {
+    AgentPolicy::new(vec!["registry.example/".into()], vec!["/srv/models".into()]).unwrap()
+}
+
 fn app() -> (Router, Arc<FakeHost>) {
     let host = Arc::new(FakeHost::new());
-    (router(host.clone(), "k".into()), host)
+    (router(host.clone(), "k".into(), policy()), host)
 }
 
 async fn call(
@@ -48,7 +52,7 @@ async fn call(
 }
 
 fn spec() -> Value {
-    json!({"name": "n", "image": "i", "args": [], "env": {}, "labels": {LABEL_DEPLOYMENT: "dep"},
+    json!({"name": "n", "image": "registry.example/vllm:1", "args": [], "env": {}, "labels": {LABEL_DEPLOYMENT: "dep"},
            "publish": null, "gpu": 0, "mounts": []})
 }
 
@@ -123,14 +127,19 @@ async fn start_then_state_then_stop_round_trips() {
             .0,
         StatusCode::NO_CONTENT
     );
-    let (_, body) = call(&app, "GET", "/v1/containers/c-dep", Some("k"), None).await;
-    assert_eq!(body["state"], "Missing");
+    assert_eq!(
+        call(&app, "GET", "/v1/containers/c-dep", Some("k"), None)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
     assert_eq!(host.calls(), ["start n", "stop c-dep"]);
 }
 
 #[tokio::test]
 async fn logs_tail_query() {
     let (app, host) = app();
+    host.add_container("c-dep", "dep", ContainerState::Running);
     host.set_logs(&["a", "b", "c"]);
     let (_, body) = call(
         &app,
@@ -141,6 +150,118 @@ async fn logs_tail_query() {
     )
     .await;
     assert_eq!(body["lines"], json!(["b", "c"]));
+    let (s, body) = call(
+        &app,
+        "GET",
+        "/v1/containers/c-dep/logs?tail=abc",
+        Some("k"),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(body["error"].is_string());
+}
+
+#[tokio::test]
+async fn wrong_key_on_list_and_logs() {
+    let (app, host) = app();
+    host.add_container("c-dep", "dep", ContainerState::Running);
+    for uri in [
+        "/v1/containers",
+        "/v1/containers/c-dep",
+        "/v1/containers/c-dep/logs",
+    ] {
+        assert_eq!(
+            call(&app, "GET", uri, Some("bad"), None).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    assert!(host.calls().is_empty());
+}
+
+#[tokio::test]
+async fn foreign_container_is_404_and_never_stopped() {
+    let (app, host) = app();
+    host.add_container("c-dep", "dep", ContainerState::Running);
+    for (m, uri) in [
+        ("POST", "/v1/containers/other/stop"),
+        ("GET", "/v1/containers/other"),
+        ("GET", "/v1/containers/other/logs"),
+    ] {
+        assert_eq!(
+            call(&app, m, uri, Some("k"), None).await.0,
+            StatusCode::NOT_FOUND
+        );
+    }
+    assert!(host.calls().is_empty());
+}
+
+async fn start_with(edit: impl FnOnce(&mut Value)) -> (StatusCode, Vec<String>) {
+    let (app, host) = app();
+    let mut s = spec();
+    edit(&mut s);
+    let (st, _) = call(&app, "POST", "/v1/containers", Some("k"), Some(s)).await;
+    (st, host.calls())
+}
+
+#[tokio::test]
+async fn policy_refuses_dangerous_specs_before_the_host() {
+    let mount = |p: &str| json!([{"host_path": p, "container_path": "/m", "read_only": false}]);
+    let cases = [
+        ("image", json!({"image": "evil/x"})),
+        ("socket", json!({"mounts": mount("/var/run/docker.sock")})),
+        (
+            "socket under root",
+            json!({"mounts": mount("/srv/models/docker.sock")}),
+        ),
+        ("root", json!({"mounts": mount("/")})),
+        ("outside", json!({"mounts": mount("/etc")})),
+        ("dotdot", json!({"mounts": mount("/srv/models/../../etc")})),
+        ("relative", json!({"mounts": mount("srv/models")})),
+        (
+            "public publish",
+            json!({"publish": ["0.0.0.0", 8300, 8000]}),
+        ),
+        ("no label", json!({"labels": {}})),
+    ];
+    for (name, patch) in cases {
+        let (st, calls) = start_with(|s| {
+            s.as_object_mut()
+                .unwrap()
+                .extend(patch.as_object().unwrap().clone())
+        })
+        .await;
+        assert_eq!((name, st), (name, StatusCode::FORBIDDEN));
+        assert!(calls.is_empty(), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn policy_allows_a_good_spec() {
+    let (st, calls) = start_with(|s| {
+        s["publish"] = json!(["10.0.0.5", 8300, 8000]);
+        s["mounts"] =
+            json!([{"host_path": "/srv/models/m1", "container_path": "/m", "read_only": true}]);
+    })
+    .await;
+    assert_eq!((st, calls), (StatusCode::OK, vec!["start n".to_string()]));
+}
+
+#[tokio::test]
+async fn oversized_body_is_refused() {
+    let (app, host) = app();
+    let mut s = spec();
+    s["args"] = json!(["x".repeat(2 << 20)]);
+    let (st, _) = call(&app, "POST", "/v1/containers", Some("k"), Some(s)).await;
+    assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE);
+    assert!(host.calls().is_empty());
+}
+
+#[test]
+fn policy_needs_a_prefix_and_sane_roots() {
+    assert!(AgentPolicy::new(vec![], vec![]).is_err());
+    assert!(AgentPolicy::new(vec!["a".into()], vec!["/".into()]).is_err());
+    assert!(AgentPolicy::new(vec!["a".into()], vec!["rel".into()]).is_err());
 }
 
 #[tokio::test]
@@ -173,6 +294,7 @@ async fn empty_key_is_refused_by_serve() {
     let e = serve(
         Arc::new(FakeHost::new()),
         String::new(),
+        policy(),
         bind,
         Port::try_new(7070).unwrap(),
     )
@@ -208,4 +330,20 @@ async fn nvml_source_maps_devices_and_errors() {
     );
     let err = HostError::Other("NVML cannot load".into());
     assert_eq!(NvmlGpus(Stub(Err(err.clone()))).gpus().await, Err(err));
+}
+
+#[test]
+fn key_file_must_be_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let p = std::env::temp_dir().join(format!("agent-key-{}", std::process::id()));
+    std::fs::write(&p, "secret\n").unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o640)).unwrap();
+    assert!(
+        read_key_file(&p)
+            .unwrap_err()
+            .contains("readable by group or others")
+    );
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(read_key_file(&p).unwrap(), "secret");
+    std::fs::remove_file(&p).unwrap();
 }

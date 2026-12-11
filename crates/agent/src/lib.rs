@@ -4,4 +4,4 @@ pub mod nvml;
 pub mod server;
 pub mod wire;
 
-pub use server::{router, serve};
+pub use server::{AgentPolicy, read_key_file, router, serve};
