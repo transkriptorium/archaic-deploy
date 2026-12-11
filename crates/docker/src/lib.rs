@@ -1,1 +1,204 @@
 //! Docker access for archaic-deploy.
+
+use std::collections::HashMap;
+
+use archaic_deploy_core::{
+    ContainerId, ContainerRuntime, ContainerSpec, ContainerState, DeploymentName, HostError,
+    LABEL_DEPLOYMENT, ManagedContainer,
+};
+use async_trait::async_trait;
+use bollard::{
+    Docker,
+    errors::Error,
+    models::{
+        ContainerCreateBody, DeviceRequest, HostConfig, PortBinding, RestartPolicy,
+        RestartPolicyNameEnum,
+    },
+    query_parameters::{
+        CreateContainerOptionsBuilder, ListContainersOptionsBuilder, LogsOptionsBuilder,
+        RemoveContainerOptionsBuilder, StopContainerOptionsBuilder,
+    },
+};
+use futures_util::StreamExt;
+
+pub struct DockerRuntime {
+    docker: Docker,
+}
+
+fn host_err(e: Error) -> HostError {
+    match e {
+        Error::DockerResponseServerError {
+            status_code,
+            message,
+        } => HostError::Refused(format!("docker {status_code}: {message}")),
+        Error::HyperResponseError { .. }
+        | Error::IOError { .. }
+        | Error::RequestTimeoutError
+        | Error::HttpClientError { .. } => HostError::Unreachable(e.to_string()),
+        e => HostError::Other(e.to_string()),
+    }
+}
+
+fn is_404(e: &Error) -> bool {
+    matches!(
+        e,
+        Error::DockerResponseServerError {
+            status_code: 404,
+            ..
+        }
+    )
+}
+
+impl DockerRuntime {
+    pub fn connect_local() -> Result<Self, HostError> {
+        let docker = Docker::connect_with_local_defaults().map_err(host_err)?;
+        Ok(Self { docker })
+    }
+
+    pub fn connect_http(addr: &str) -> Result<Self, HostError> {
+        let docker =
+            Docker::connect_with_http(addr, 120, bollard::API_DEFAULT_VERSION).map_err(host_err)?;
+        Ok(Self { docker })
+    }
+
+    async fn remove(&self, id: &str) -> Result<(), HostError> {
+        let opts = RemoveContainerOptionsBuilder::new().force(true).build();
+        match self.docker.remove_container(id, Some(opts)).await {
+            Err(e) if !is_404(&e) => Err(host_err(e)),
+            _ => Ok(()),
+        }
+    }
+}
+
+#[async_trait]
+impl ContainerRuntime for DockerRuntime {
+    async fn start(&self, spec: &ContainerSpec) -> Result<ContainerId, HostError> {
+        self.remove(&spec.name).await?;
+        let port_bindings = spec.publish.map(|(bind, host, container)| {
+            HashMap::from([(
+                format!("{container}/tcp"),
+                Some(vec![PortBinding {
+                    host_ip: Some(bind.to_string()),
+                    host_port: Some(host.to_string()),
+                }]),
+            )])
+        });
+        let binds = spec
+            .mounts
+            .iter()
+            .map(|m| {
+                let mode = if m.read_only { "ro" } else { "rw" };
+                format!("{}:{}:{mode}", m.host_path, m.container_path)
+            })
+            .collect();
+        let body = ContainerCreateBody {
+            image: Some(spec.image.clone()),
+            cmd: Some(spec.args.clone()),
+            env: Some(spec.env.iter().map(|(k, v)| format!("{k}={v}")).collect()),
+            labels: Some(spec.labels.clone().into_iter().collect()),
+            host_config: Some(HostConfig {
+                binds: Some(binds),
+                port_bindings,
+                device_requests: Some(vec![DeviceRequest {
+                    device_ids: Some(vec![spec.gpu.to_string()]),
+                    capabilities: Some(vec![vec!["gpu".to_string()]]),
+                    ..Default::default()
+                }]),
+                // archaic-deploy restarts containers, not Docker.
+                restart_policy: Some(RestartPolicy {
+                    name: Some(RestartPolicyNameEnum::NO),
+                    maximum_retry_count: None,
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let opts = CreateContainerOptionsBuilder::new()
+            .name(&spec.name)
+            .build();
+        let made = self
+            .docker
+            .create_container(Some(opts), body)
+            .await
+            .map_err(host_err)?;
+        self.docker
+            .start_container(&made.id, None)
+            .await
+            .map_err(host_err)?;
+        Ok(ContainerId(made.id))
+    }
+
+    async fn stop(&self, id: &ContainerId) -> Result<(), HostError> {
+        let opts = StopContainerOptionsBuilder::new().t(30).build();
+        match self.docker.stop_container(&id.0, Some(opts)).await {
+            Err(e) if !is_404(&e) => return Err(host_err(e)),
+            _ => {}
+        }
+        self.remove(&id.0).await
+    }
+
+    async fn state(&self, id: &ContainerId) -> Result<ContainerState, HostError> {
+        match self.docker.inspect_container(&id.0, None).await {
+            Err(e) if is_404(&e) => Ok(ContainerState::Missing),
+            Err(e) => Err(host_err(e)),
+            Ok(r) => {
+                let s = r.state.unwrap_or_default();
+                Ok(if s.running.unwrap_or(false) {
+                    ContainerState::Running
+                } else {
+                    ContainerState::Exited {
+                        code: s.exit_code.unwrap_or(0),
+                    }
+                })
+            }
+        }
+    }
+
+    async fn logs(&self, id: &ContainerId, tail: usize) -> Result<Vec<String>, HostError> {
+        let opts = LogsOptionsBuilder::new()
+            .stdout(true)
+            .stderr(true)
+            .tail(&tail.to_string())
+            .build();
+        let mut stream = self.docker.logs(&id.0, Some(opts));
+        let mut text = String::new();
+        while let Some(chunk) = stream.next().await {
+            text.push_str(&String::from_utf8_lossy(
+                &chunk.map_err(host_err)?.into_bytes(),
+            ));
+        }
+        Ok(text.lines().map(String::from).collect())
+    }
+
+    async fn list_managed(&self) -> Result<Vec<ManagedContainer>, HostError> {
+        let filters = HashMap::from([("label".to_string(), vec![LABEL_DEPLOYMENT.to_string()])]);
+        let opts = ListContainersOptionsBuilder::new()
+            .all(true)
+            .filters(&filters)
+            .build();
+        let listed = self
+            .docker
+            .list_containers(Some(opts))
+            .await
+            .map_err(host_err)?;
+        let mut out = Vec::new();
+        for c in listed {
+            let (Some(id), Some(label)) =
+                (c.id, c.labels.and_then(|mut l| l.remove(LABEL_DEPLOYMENT)))
+            else {
+                continue;
+            };
+            let Ok(deployment) = DeploymentName::try_new(label) else {
+                continue;
+            };
+            let id = ContainerId(id);
+            let state = self.state(&id).await?;
+            out.push(ManagedContainer {
+                id,
+                deployment,
+                state,
+            });
+        }
+        Ok(out)
+    }
+}
