@@ -1,3 +1,44 @@
 # Changelog
 
-## Unreleased
+## 0.1.0
+
+First release. The Rust crates are not published to crates.io; depend on them by git tag.
+
+### archaic-deploy-core
+
+- Deployments file: hosts (`local`, `agent`) and deployments (vLLM and service settings, placement, `always_on` or `on_demand` with `idle_stop_minutes`), validated in one place for the file and for API-created deployments (names, host and port collisions, private binds, per-GPU vLLM fractions summing to at most 1.0).
+- Readiness from `/health` and, for vLLM, `/v1/models` with the declared model and `max_model_len`; a mismatch is not retried.
+- GPU fit check that refuses a start and names the holders; it never stops anything to make room.
+- `Manager`: apply, adoption of running labelled containers, serialised reconcile loop, restart of failed `always_on` deployments (bounded), start and unhealthy timeouts, idle stop guarded by leases, `needs` and `ensure`/`resolve`.
+
+### archaic-deploy-docker
+
+- Container runtime on bollard. Containers carry a label; stop, state and logs only reach labelled containers; a foreign container of the same name is never replaced.
+
+### archaic-deploy-agent
+
+- `archaic-deploy-agent`: HTTP agent on a GPU host, NVML GPU source, bearer key from a mode 600 file, private bind only.
+- Start policy (`--allow-image-prefix`, `--allow-mount-root`): allowed image prefixes, allowed mount roots (symlinks resolved, `/`, `..` and `docker.sock` refused), private published ports, label required. Request body limit.
+- Client with typed errors and per-call timeouts; a key is redacted in debug output.
+
+### archaic-deploy-server
+
+- `archaic-deploy-server`: applies the file, runs the reconcile loop, serves `/v1/deployments` and `/v1/needs/resolve`. A dead host or a bad declaration is reported and does not stop it. SIGTERM shuts down within 10 seconds and leaves containers running.
+
+### archaic-deploy-cli
+
+- `archaic-deploy`: `check`, `up [--wait-secs]`, `ls`, `status`, `stop`, `logs`, `url`, `need`; works on this machine or against a server with `--server`. Errors on stderr, exit codes 0, 1, 2.
+
+### Images
+
+- Dockerfiles for `pero`, `layout` and `tatr` with bases pinned by digest, a non-root user, weights mounted at `/data`; `images.lock` and `images/sync-models.sh`. The images were not built or run for this release: the built digests in `images.lock` stay `PENDING` until the first run on a GPU host ([docs/gpu-checklist.md](docs/gpu-checklist.md)).
+
+### Known limits
+
+- Adoption covers containers archaic-deploy itself started. Model servers started by other means (a shell script, a hand-run container) are not adopted; stop them or give the deployments other ports.
+- A local host needs NVML, so local hosts must be GPU hosts.
+- The agent checks mount paths after resolving symlinks, but a holder of the key who can already write inside an allowed mount root could swap a directory between the check and the start. The key is root-equivalent within the policy, so this adds nothing a key holder could not do.
+- When several ready deployments match a need, the first by name is chosen, not the best fit. A running one is preferred over starting another `on_demand` one.
+- A one-shot `archaic-deploy up` does not supervise; run the server for restarts and idle stop.
+- `layout` mounts `/data` read-only in the examples; if PaddleX writes cache metadata there, the mount must be writable (to be confirmed on the first GPU run).
+- Some edge cases are untested: GPU free memory exactly at the requested size, holders without a pid, several holders.
