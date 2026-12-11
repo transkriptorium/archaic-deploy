@@ -87,6 +87,8 @@ struct Entry {
     generation: u64,
     /// Set under the lock before any await, so two starts of one name cannot both reach the host.
     launching: bool,
+    /// The last failure was a model mismatch.
+    mismatched: bool,
 }
 
 impl Entry {
@@ -107,6 +109,7 @@ impl Entry {
             leases: 0,
             generation,
             launching: false,
+            mismatched: false,
         }
     }
 
@@ -427,6 +430,7 @@ impl Manager {
             State::Pending => Ok(()),
             State::Failed | State::Stopped => {
                 e.restarts += 1;
+                e.mismatched = false;
                 e.container = None;
                 e.retry_at = None;
                 e.was_ready = false;
@@ -738,10 +742,11 @@ impl Manager {
         if !tail.is_empty() {
             why = format!("{why}\n{}", tail.join("\n"));
         }
-        let retry = (!matches!(ev, Event::Mismatch(_)))
-            .then(|| self.clock.now() + self.timing.restart_delay_secs);
+        let mismatched = matches!(ev, Event::Mismatch(_));
+        let retry = (!mismatched).then(|| self.clock.now() + self.timing.restart_delay_secs);
         self.react(name, cid, &ev, |e| {
             e.retry_at = retry;
+            e.mismatched = mismatched;
             e.last_failure = Some(why);
             // Keep the id when the stop failed, so a later start or stop can deal with it.
             if !stop_failed {
@@ -787,9 +792,7 @@ impl Manager {
         }
     }
 
-    /// Resolves `need` against the current deployments.
-    pub fn resolve(&self, need: &Need) -> Resolution {
-        let inner = self.lock();
+    fn resolve_in(inner: &Inner, need: &Need) -> Resolution {
         let statuses: Vec<Status> = inner.entries.values().map(Entry::status).collect();
         let cands: Vec<Candidate> = inner
             .entries
@@ -798,23 +801,82 @@ impl Manager {
             .map(|(e, status)| Candidate {
                 deployment: &e.d,
                 status,
+                mismatched: e.state == State::Failed && e.mismatched,
             })
             .collect();
         resolve(need, &cands)
     }
 
+    /// Resolves `need` against the current deployments.
+    pub fn resolve(&self, need: &Need) -> Resolution {
+        Self::resolve_in(&self.lock(), need)
+    }
+
+    /// `resolve`, but a `Ready` pick is touched, and leased when `claim` is given, under the same
+    /// lock, so idle-stop cannot land between the pick and the claim.
+    fn pick(&self, need: &Need, claim: Option<&Arc<Self>>) -> (Resolution, Option<Lease>) {
+        let mut inner = self.lock();
+        let r = Self::resolve_in(&inner, need);
+        let mut lease = None;
+        if let Resolution::Ready(ep) = &r
+            && let Some(e) = inner.entries.get_mut(&ep.name)
+        {
+            e.last_used = Some(self.clock.now());
+            lease = claim.map(|m| {
+                e.leases += 1;
+                Lease {
+                    m: m.clone(),
+                    name: ep.name.clone(),
+                    generation: Some(e.generation),
+                }
+            });
+        }
+        (r, lease)
+    }
+
+    /// `resolve` that also leases a `Ready` pick atomically.
+    pub fn resolve_leased(self: &Arc<Self>, need: &Need) -> (Resolution, Option<Lease>) {
+        self.pick(need, Some(self))
+    }
+
     /// Returns an endpoint for `need`, starting an `on_demand` deployment and waiting up to `wait`
     /// for it. Nothing holds the model up afterwards: use `ensure_leased` when idle-stop could race.
     pub async fn ensure(&self, need: &Need, wait: Duration) -> Result<Endpoint, NeedError> {
-        let name = match self.resolve(need) {
-            Resolution::Ready(e) => {
-                self.touch(&e.name);
-                return Ok(e);
-            }
+        self.ensure_with(need, wait, None).await.map(|(e, _)| e)
+    }
+
+    /// `ensure`, plus a `Lease` on the endpoint, taken as soon as the deployment is known. Callers
+    /// should hold the lease for as long as they use the endpoint, so idle-stop never stops the
+    /// model under them.
+    pub async fn ensure_leased(
+        self: &Arc<Self>,
+        need: &Need,
+        wait: Duration,
+    ) -> Result<(Endpoint, Lease), NeedError> {
+        let (e, lease) = self.ensure_with(need, wait, Some(self)).await?;
+        Ok((e, lease.expect("a claim was requested")))
+    }
+
+    async fn ensure_with(
+        &self,
+        need: &Need,
+        wait: Duration,
+        claim: Option<&Arc<Self>>,
+    ) -> Result<(Endpoint, Option<Lease>), NeedError> {
+        let (picked, mut lease) = self.pick(need, claim);
+        let name = match picked {
+            Resolution::Ready(e) => return Ok((e, lease)),
             Resolution::Startable(n) => {
-                self.start(&n)
-                    .await
-                    .map_err(|e| NeedError::Manager(e.to_string()))?;
+                lease = claim.map(|m| m.lease(&n));
+                match self.start(&n).await {
+                    Ok(_) => {}
+                    // A concurrent ensure won the start: wait for it like it does.
+                    Err(ManagerError::BadState(
+                        _,
+                        State::Pending | State::Starting | State::Loading,
+                    )) => {}
+                    Err(e) => return Err(NeedError::Manager(e.to_string())),
+                }
                 n
             }
             // Someone else is already bringing it up: wait for that too.
@@ -822,56 +884,52 @@ impl Manager {
                 name,
                 state: State::Starting | State::Loading,
                 ..
-            }) => name,
+            }) => {
+                lease = claim.map(|m| m.lease(&name));
+                name
+            }
             Resolution::Unavailable(e) => return Err(e),
         };
         let deadline = tokio::time::Instant::now() + wait;
         loop {
             self.reconcile().await;
+            let now = self.clock.now();
             let s = self
-                .status(&name)
-                .ok_or_else(|| NeedError::NoDeployment(need.clone()))?;
+                .with(&name, |e| {
+                    if e.state == State::Ready {
+                        e.last_used = Some(now);
+                    }
+                    e.status()
+                })
+                .map_err(|_| NeedError::NoDeployment(need.clone()))?;
             match s.state {
                 State::Ready => {
-                    self.touch(&name);
-                    return Ok(Endpoint {
-                        name,
-                        url: s.url.expect("a managed deployment has a url"),
-                    });
+                    let url = s.url.expect("a managed deployment has a url");
+                    return Ok((Endpoint { name, url }, lease));
                 }
                 State::Failed => {
                     let reason = s.last_failure.unwrap_or_else(|| "unknown".into());
                     return Err(NeedError::Failed { name, reason });
                 }
-                State::Pending | State::Stopped => {
+                State::Stopped => {
                     return Err(NeedError::NotReady {
                         name,
                         state: s.state,
                         reason: s.last_failure,
                     });
                 }
-                State::Starting | State::Loading => {}
+                // Pending: another caller's launch is in flight; the deadline bounds the wait.
+                State::Pending | State::Starting | State::Loading => {}
             }
-            if tokio::time::Instant::now() >= deadline {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
                 return Err(NeedError::Timeout {
                     name,
                     state: s.state,
                 });
             }
-            tokio::time::sleep(Duration::from_secs(self.timing.tick_secs)).await;
+            tokio::time::sleep(left.min(Duration::from_secs(self.timing.tick_secs))).await;
         }
-    }
-
-    /// `ensure`, plus a `Lease` on the endpoint. Callers should hold the lease for as long as they
-    /// use the endpoint, so idle-stop never stops the model under them.
-    pub async fn ensure_leased(
-        self: &Arc<Self>,
-        need: &Need,
-        wait: Duration,
-    ) -> Result<(Endpoint, Lease), NeedError> {
-        let e = self.ensure(need, wait).await?;
-        let lease = self.lease(&e.name);
-        Ok((e, lease))
     }
 
     pub fn touch(&self, name: &DeploymentName) {

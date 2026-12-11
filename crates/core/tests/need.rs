@@ -263,3 +263,127 @@ async fn ensure_leased_holds_the_model_up() {
     assert_eq!(st(&r).state, State::Ready);
     drop(lease);
 }
+
+fn mismatching(r: &Rig) {
+    r.probe.set(
+        URL,
+        Observed {
+            health: Some(HealthReport {
+                ok: true,
+                model: None,
+            }),
+            models: Some(vec![ModelEntry {
+                id: "other/model".into(),
+                max_model_len: Some(49152),
+            }]),
+        },
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn concurrent_ensures_start_once_and_both_succeed() {
+    let r = rig();
+    r.mgr.deploy(dep("qwen", 8300, "on_demand")).await.unwrap();
+    r.mgr.stop(&n("qwen")).await.unwrap();
+    up(&r);
+    let gate = Arc::new(tokio::sync::Notify::new());
+    r.host.set_start_gate(Some(gate.clone()));
+    let want = need(None, None);
+    let release = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        gate.notify_one();
+    };
+    let (a, b, ()) = tokio::join!(
+        r.mgr.ensure(&want, WAIT),
+        r.mgr.ensure(&want, WAIT),
+        release
+    );
+    assert_eq!(a.unwrap().name, n("qwen"));
+    assert_eq!(b.unwrap().name, n("qwen"));
+    assert_eq!(starts(&r), 2); // deploy, then one ensure
+}
+
+#[tokio::test(start_paused = true)]
+async fn ready_beats_startable_and_in_progress_beats_startable() {
+    let r = rig();
+    r.mgr.deploy(dep("qwen", 8300, "on_demand")).await.unwrap();
+    r.mgr.deploy(dep("other", 8301, "on_demand")).await.unwrap();
+    r.mgr.stop(&n("other")).await.unwrap();
+    // "other" sorts first and is startable, but "qwen" is already coming up.
+    assert_eq!(
+        r.mgr.resolve(&need(None, None)),
+        Resolution::Unavailable(NeedError::NotReady {
+            name: n("qwen"),
+            state: State::Starting,
+            reason: None
+        })
+    );
+    up(&r);
+    for _ in 0..3 {
+        r.mgr.reconcile().await;
+    }
+    assert!(matches!(
+        r.mgr.resolve(&need(None, None)),
+        Resolution::Ready(e) if e.name == n("qwen")
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_mismatch_is_reported_and_never_restarted() {
+    let r = rig();
+    r.mgr.deploy(dep("qwen", 8300, "on_demand")).await.unwrap();
+    mismatching(&r);
+    let err = r.mgr.ensure(&need(None, None), WAIT).await.unwrap_err();
+    assert!(matches!(err, NeedError::Failed { .. }), "{err:?}");
+    let err = r.mgr.ensure(&need(None, None), WAIT).await.unwrap_err();
+    assert!(matches!(err, NeedError::Mismatch { .. }), "{err:?}");
+    assert!(err.to_string().contains("other/model"));
+    assert_eq!(starts(&r), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn ensure_never_starts_a_gave_up_always_on() {
+    let r = rig();
+    r.mgr.deploy(dep("qwen", 8300, "always_on")).await.unwrap();
+    mismatching(&r);
+    r.mgr.reconcile().await;
+    assert_eq!(r.mgr.status(&n("qwen")).unwrap().state, State::Failed);
+    r.clock.advance(3600);
+    let err = r.mgr.ensure(&need(None, None), WAIT).await.unwrap_err();
+    assert!(matches!(err, NeedError::Mismatch { .. }), "{err:?}");
+    assert_eq!(starts(&r), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn fit_refusal_is_an_error_not_a_wait() {
+    let r = rig();
+    r.mgr.deploy(dep("qwen", 8300, "on_demand")).await.unwrap();
+    r.mgr.stop(&n("qwen")).await.unwrap();
+    r.host.set_gpus(vec![GpuInfo {
+        index: 0,
+        total_mib: 24000,
+        free_mib: 1000,
+        holders: vec![],
+    }]);
+    let err = r.mgr.ensure(&need(None, None), WAIT).await.unwrap_err();
+    assert!(matches!(err, NeedError::Manager(_)), "{err:?}");
+    assert_eq!(st(&r).state, State::Failed);
+    assert_eq!(starts(&r), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn ensure_leased_on_a_ready_one_holds_it_up() {
+    let r = rig();
+    r.mgr
+        .deploy(dep("qwen", 8300, "{kind: on_demand, idle_stop_minutes: 1}"))
+        .await
+        .unwrap();
+    up(&r);
+    r.mgr.ensure(&need(None, None), WAIT).await.unwrap();
+    let (res, lease) = r.mgr.resolve_leased(&need(None, None));
+    assert!(matches!(res, Resolution::Ready(_)));
+    r.clock.advance(3600);
+    r.mgr.reconcile().await;
+    assert_eq!(st(&r).state, State::Ready);
+    drop(lease);
+}

@@ -71,6 +71,8 @@ fn reason_suffix(r: &Option<String>) -> String {
 pub struct Candidate<'a> {
     pub deployment: &'a Deployment,
     pub status: &'a Status,
+    /// Failed because the server did not match the declaration: never restarted.
+    pub mismatched: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -114,22 +116,42 @@ pub fn resolve(need: &Need, candidates: &[Candidate]) -> Resolution {
     if let Some(c) = hits.iter().find(|c| c.status.state == State::Ready) {
         return Resolution::Ready(endpoint(c));
     }
+    let not_ready = |c: &Candidate| {
+        Resolution::Unavailable(NeedError::NotReady {
+            name: c.status.name.clone(),
+            state: c.status.state,
+            reason: c.status.last_failure.clone(),
+        })
+    };
+    // Deliberate: a model already coming up is waited for, not joined by a second one.
+    if let Some(c) = hits
+        .iter()
+        .find(|c| matches!(c.status.state, State::Starting | State::Loading))
+    {
+        return not_ready(c);
+    }
     let startable = hits.iter().find(|c| {
         c.deployment.policy.kind == PolicyKind::OnDemand
-            && matches!(
-                c.status.state,
-                State::Pending | State::Stopped | State::Failed
-            )
+            && match c.status.state {
+                State::Pending | State::Stopped => true,
+                State::Failed => !c.mismatched,
+                _ => false,
+            }
     });
     if let Some(c) = startable {
         return Resolution::Startable(c.status.name.clone());
     }
-    if let Some(c) = hits.first() {
-        return Resolution::Unavailable(NeedError::NotReady {
-            name: c.status.name.clone(),
-            state: c.status.state,
-            reason: c.status.last_failure.clone(),
+    if let Some(c) = hits.iter().find(|c| c.mismatched) {
+        return Resolution::Unavailable(NeedError::Mismatch {
+            need: need.clone(),
+            candidates: vec![(
+                c.status.name.clone(),
+                c.status.last_failure.clone().unwrap_or_default(),
+            )],
         });
+    }
+    if let Some(c) = hits.first() {
+        return not_ready(c);
     }
     let same_kind: Vec<_> = candidates
         .iter()
