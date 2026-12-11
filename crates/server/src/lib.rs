@@ -28,16 +28,16 @@ pub enum BuildError {
     MissingKey { host: String, var: String },
     #[error("host {host}: {reason}")]
     Host { host: String, reason: String },
-    #[error(transparent)]
-    Apply(#[from] ManagerError),
 }
 
 /// One host per declared host (a local Docker daemon plus NVML, or an agent client keyed through
-/// `env`), then `apply`. A missing key is an error naming the variable.
+/// `env`), then `apply`. A missing key is an error naming the variable. An `apply` that reports
+/// problems (a dead host, an invalid declaration) is not fatal: the manager is returned with the
+/// error beside it, and the affected deployments show their reason in `last_failure`.
 pub async fn build_manager(
     file: &DeploymentsFile,
     env: &dyn Fn(&str) -> Option<String>,
-) -> Result<Arc<Manager>, BuildError> {
+) -> Result<(Arc<Manager>, Option<ManagerError>), BuildError> {
     let mut hosts: BTreeMap<HostName, Arc<dyn Host>> = BTreeMap::new();
     for (name, spec) in &file.hosts {
         let bad = |reason: String| BuildError::Host {
@@ -69,6 +69,6 @@ pub async fn build_manager(
         Arc::new(SystemClock),
         Timing::default(),
     ));
-    manager.apply(file).await?;
-    Ok(manager)
+    let applied = manager.apply(file).await.err();
+    Ok((manager, applied))
 }

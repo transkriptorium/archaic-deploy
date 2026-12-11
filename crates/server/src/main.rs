@@ -36,22 +36,44 @@ async fn run(a: Args) -> Result<(), String> {
     let text = std::fs::read_to_string(&a.deployments)
         .map_err(|e| format!("{}: {e}", a.deployments.display()))?;
     let file = DeploymentsFile::from_yaml(&text).map_err(|e| e.to_string())?;
-    let manager = build_manager(&file, &|k| std::env::var(k).ok())
+    let (manager, applied) = build_manager(&file, &|k| std::env::var(k).ok())
         .await
         .map_err(|e| e.to_string())?;
+    if let Some(e) = applied {
+        eprintln!("archaic-deploy-server: warning: {e}");
+    }
 
     let (stop, shutdown) = tokio::sync::watch::channel(false);
     let runner = tokio::spawn(manager.clone().run(shutdown));
     let listener = tokio::net::TcpListener::bind((IpAddr::from(bind), port.into_inner()))
         .await
         .map_err(|e| e.to_string())?;
-    let served = axum::serve(listener, router(manager, key)).with_graceful_shutdown(async {
-        let _ = tokio::signal::ctrl_c().await;
+    let (signalled, got_signal) = tokio::sync::oneshot::channel::<()>();
+    let served = axum::serve(listener, router(manager, key)).with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        let _ = signalled.send(());
     });
-    let r = served.await.map_err(|e| e.to_string());
+    let mut served = std::pin::pin!(std::future::IntoFuture::into_future(served));
+    // A long request must not hold shutdown for more than 10 s.
+    let r = tokio::select! {
+        r = &mut served => r.map_err(|e| e.to_string()),
+        _ = async {
+            let _ = got_signal.await;
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        } => Ok(()),
+    };
     let _ = stop.send(true);
     let _ = runner.await;
     r
+}
+
+async fn shutdown_signal() {
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .expect("install SIGTERM handler");
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = term.recv() => {}
+    }
 }
 
 #[tokio::main]

@@ -94,8 +94,9 @@ async fn auth(State(app): State<App>, req: Request, next: Next) -> Response {
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .unwrap_or("");
+        .and_then(|v| v.split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+        .map_or("", |(_, key)| key);
     // Unequal lengths compare false without looking at the bytes; only the length leaks.
     if bool::from(given.as_bytes().ct_eq(app.key.as_bytes())) {
         next.run(req).await

@@ -317,3 +317,35 @@ async fn build_manager_names_the_missing_key_variable() {
         .unwrap();
     assert!(matches!(e, BuildError::MissingKey { .. }));
 }
+
+#[tokio::test]
+async fn dead_agent_host_does_not_stop_the_server() {
+    // Port 1 on loopback refuses connections at once.
+    let file = DeploymentsFile::from_yaml(&format!(
+        "hosts:\n  far: {{kind: agent, url: \"http://127.0.0.1:1\", key_env: ARCHAIC_DEPLOY_KEY_FAR}}\n\
+         deployments:\n  - {{name: qwen, service: vllm, image: \"v/v:1\", settings: {{model: {MODEL}, max_model_len: 49152, \
+         gpu_memory_utilization: 0.5}}, placement: {{host: far, gpu: 0, port: 8300, bind: 10.0.0.5}}, policy: always_on}}\n"
+    ))
+    .unwrap();
+    let (m, applied) = build_manager(&file, &|_| Some("k".into())).await.unwrap();
+    assert!(applied.is_some());
+    let app = router(m, KEY.into());
+    let (s, body) = call(&app, "GET", "/v1/deployments", None).await;
+    assert_eq!(s, StatusCode::OK);
+    let v = j(&body);
+    assert_eq!(v[0]["name"], "qwen");
+    assert!(v[0]["last_failure"].is_string(), "{body}");
+}
+
+#[tokio::test]
+async fn bearer_scheme_is_case_insensitive() {
+    let r = rig();
+    let req = Request::get("/v1/deployments")
+        .header("authorization", format!("bearer {KEY}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        r.app.clone().oneshot(req).await.unwrap().status(),
+        StatusCode::OK
+    );
+}
