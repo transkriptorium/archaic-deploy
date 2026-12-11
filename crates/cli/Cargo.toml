@@ -1,0 +1,14 @@
+[package]
+name = "archaic-deploy-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+archaic-deploy-core = { path = "../core" }
+archaic-deploy-server = { path = "../server" }
+
+[[bin]]
+name = "archaic-deploy"
+path = "src/main.rs"
