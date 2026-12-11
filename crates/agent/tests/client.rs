@@ -1,0 +1,155 @@
+mod support;
+
+use std::sync::Arc;
+
+use archaic_deploy_agent::{AgentClient, AgentPolicy, HttpProbe, router};
+use archaic_deploy_core::*;
+use axum::{Router, routing::get};
+use support::FakeHost;
+use url::Url;
+
+async fn spawn(app: Router) -> Url {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = Url::parse(&format!("http://{}", l.local_addr().unwrap())).unwrap();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    url
+}
+
+fn spec(image: &str) -> ContainerSpec {
+    serde_json::from_value(serde_json::json!({
+        "name": "n", "image": image, "args": [], "env": {},
+        "labels": {LABEL_DEPLOYMENT: "dep"}, "publish": null, "gpu": 0, "mounts": []
+    }))
+    .unwrap()
+}
+
+async fn agent(host: Arc<FakeHost>) -> Url {
+    let root = std::env::temp_dir();
+    let policy = AgentPolicy::new(vec!["registry.example/".into()], vec![root]).unwrap();
+    spawn(router(host, "k".into(), policy)).await
+}
+
+#[tokio::test]
+async fn client_round_trips_against_the_real_router() {
+    let host = Arc::new(FakeHost::new());
+    host.set_gpus(vec![GpuInfo {
+        index: 0,
+        total_mib: 24000,
+        free_mib: 20000,
+        holders: vec![],
+    }]);
+    host.set_logs(&["a", "b", "c"]);
+    let c = AgentClient::new(agent(host.clone()).await, "k".into());
+
+    assert_eq!(c.gpus().await.unwrap()[0].free_mib, 20000);
+    let id = c.start(&spec("registry.example/vllm:1")).await.unwrap();
+    assert_eq!(c.state(&id).await.unwrap(), ContainerState::Running);
+    let list = c.list_managed().await.unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].id, id);
+    assert_eq!(c.logs(&id, 2).await.unwrap(), vec!["b", "c"]);
+    c.stop(&id).await.unwrap();
+    assert_eq!(c.state(&id).await.unwrap(), ContainerState::Missing);
+}
+
+#[tokio::test]
+async fn client_with_wrong_key_gets_refused() {
+    let url = agent(Arc::new(FakeHost::new())).await;
+    let e = AgentClient::new(url, "wrong".into())
+        .gpus()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&e, HostError::Refused(m) if m.contains("wrong bearer key")),
+        "{e}"
+    );
+}
+
+#[tokio::test]
+async fn policy_refusal_names_the_reason() {
+    let url = agent(Arc::new(FakeHost::new())).await;
+    let e = AgentClient::new(url, "k".into())
+        .start(&spec("evil.example/x"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&e, HostError::Refused(m) if m.contains("agent policy") && m.contains("not allowed")),
+        "{e}"
+    );
+}
+
+#[tokio::test]
+async fn unreachable_agent_is_unreachable() {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = Url::parse(&format!("http://{}", l.local_addr().unwrap())).unwrap();
+    drop(l);
+    let e = AgentClient::new(url, "k".into()).gpus().await.unwrap_err();
+    assert!(matches!(e, HostError::Unreachable(_)), "{e}");
+}
+
+#[tokio::test]
+async fn probe_reads_vllm_health_and_models() {
+    let app = Router::new().route("/health", get(|| async { "" })).route(
+        "/v1/models",
+        get(|| async {
+            axum::Json(serde_json::json!({"data": [{"id": "m", "max_model_len": 8192}]}))
+        }),
+    );
+    let o = HttpProbe::new()
+        .probe(&spawn(app).await, ServiceKind::Vllm)
+        .await;
+    assert_eq!(
+        o.health,
+        Some(HealthReport {
+            ok: true,
+            model: None
+        })
+    );
+    assert_eq!(
+        o.models,
+        Some(vec![ModelEntry {
+            id: "m".into(),
+            max_model_len: Some(8192)
+        }])
+    );
+}
+
+#[tokio::test]
+async fn probe_reads_pero_health_json() {
+    let app = Router::new().route(
+        "/health",
+        get(|| async { axum::Json(serde_json::json!({"ok": true, "pages": 3})) }),
+    );
+    let o = HttpProbe::new()
+        .probe(&spawn(app).await, ServiceKind::Pero)
+        .await;
+    assert_eq!(
+        o.health,
+        Some(HealthReport {
+            ok: true,
+            model: None
+        })
+    );
+    assert_eq!(o.models, None);
+}
+
+#[tokio::test]
+async fn probe_models_404_is_none() {
+    let app = Router::new().route("/health", get(|| async { "" }));
+    let o = HttpProbe::new()
+        .probe(&spawn(app).await, ServiceKind::Vllm)
+        .await;
+    assert!(o.health.is_some());
+    assert_eq!(o.models, None);
+}
+
+#[tokio::test]
+async fn probe_unreachable_is_all_none() {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = Url::parse(&format!("http://{}", l.local_addr().unwrap())).unwrap();
+    drop(l);
+    assert_eq!(
+        HttpProbe::new().probe(&url, ServiceKind::Vllm).await,
+        Observed::default()
+    );
+}
