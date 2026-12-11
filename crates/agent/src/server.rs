@@ -105,6 +105,19 @@ impl AgentPolicy {
                 r.display()
             ));
         }
+        // Real paths, so a symlink inside a root cannot lead out of it.
+        let mount_roots = mount_roots
+            .iter()
+            .map(|r| {
+                let real = r
+                    .canonicalize()
+                    .map_err(|e| format!("--allow-mount-root {}: {e}", r.display()))?;
+                if real.parent().is_none() {
+                    return Err(format!("--allow-mount-root {} resolves to /", r.display()));
+                }
+                Ok(real)
+            })
+            .collect::<Result<_, String>>()?;
         Ok(Self {
             image_prefixes,
             mount_roots,
@@ -132,10 +145,16 @@ impl AgentPolicy {
             let lexical = p.is_absolute()
                 && p.components()
                     .all(|c| !matches!(c, Component::ParentDir | Component::CurDir));
-            let socket = p
-                .file_name()
-                .is_some_and(|n| n.to_string_lossy().contains("docker.sock"));
-            if !lexical || socket || !self.mount_roots.iter().any(|r| p.starts_with(r)) {
+            // A path that does not exist is refused; symlinks are resolved before any check.
+            let real = if lexical { p.canonicalize().ok() } else { None };
+            let socket = |p: &FsPath| {
+                p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().contains("docker.sock"))
+            };
+            let ok = real.as_ref().is_some_and(|r| {
+                !socket(p) && !socket(r) && self.mount_roots.iter().any(|root| r.starts_with(root))
+            });
+            if !ok {
                 return Err(format!("mount of {} is not allowed", m.host_path));
             }
         }

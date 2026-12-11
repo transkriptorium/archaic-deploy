@@ -15,8 +15,16 @@ use serde_json::{Value, json};
 use support::FakeHost;
 use tower::ServiceExt;
 
+/// A temp root holding `m1` and a symlink `link` that points outside it.
+fn root() -> std::path::PathBuf {
+    let r = std::env::temp_dir().join(format!("agent-policy-{}", std::process::id()));
+    std::fs::create_dir_all(r.join("m1")).unwrap();
+    let _ = std::os::unix::fs::symlink("/etc", r.join("link"));
+    r
+}
+
 fn policy() -> AgentPolicy {
-    AgentPolicy::new(vec!["registry.example/".into()], vec!["/srv/models".into()]).unwrap()
+    AgentPolicy::new(vec!["registry.example/".into()], vec![root()]).unwrap()
 }
 
 fn app() -> (Router, Arc<FakeHost>) {
@@ -212,11 +220,22 @@ async fn policy_refuses_dangerous_specs_before_the_host() {
         ("socket", json!({"mounts": mount("/var/run/docker.sock")})),
         (
             "socket under root",
-            json!({"mounts": mount("/srv/models/docker.sock")}),
+            json!({"mounts": mount(root().join("docker.sock").to_str().unwrap())}),
         ),
         ("root", json!({"mounts": mount("/")})),
         ("outside", json!({"mounts": mount("/etc")})),
-        ("dotdot", json!({"mounts": mount("/srv/models/../../etc")})),
+        (
+            "dotdot",
+            json!({"mounts": mount(&format!("{}/../../etc", root().display()))}),
+        ),
+        (
+            "symlink out",
+            json!({"mounts": mount(root().join("link").to_str().unwrap())}),
+        ),
+        (
+            "missing",
+            json!({"mounts": mount(root().join("nope").to_str().unwrap())}),
+        ),
         ("relative", json!({"mounts": mount("srv/models")})),
         (
             "public publish",
@@ -241,7 +260,7 @@ async fn policy_allows_a_good_spec() {
     let (st, calls) = start_with(|s| {
         s["publish"] = json!(["10.0.0.5", 8300, 8000]);
         s["mounts"] =
-            json!([{"host_path": "/srv/models/m1", "container_path": "/m", "read_only": true}]);
+            json!([{"host_path": root().join("m1").to_str().unwrap(), "container_path": "/m", "read_only": true}]);
     })
     .await;
     assert_eq!((st, calls), (StatusCode::OK, vec!["start n".to_string()]));
@@ -262,6 +281,7 @@ fn policy_needs_a_prefix_and_sane_roots() {
     assert!(AgentPolicy::new(vec![], vec![]).is_err());
     assert!(AgentPolicy::new(vec!["a".into()], vec!["/".into()]).is_err());
     assert!(AgentPolicy::new(vec!["a".into()], vec!["rel".into()]).is_err());
+    assert!(AgentPolicy::new(vec!["a".into()], vec!["/nonexistent-root".into()]).is_err());
 }
 
 #[tokio::test]
