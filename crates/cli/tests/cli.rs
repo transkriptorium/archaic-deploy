@@ -91,11 +91,15 @@ async fn serve() -> (String, Mock) {
     (url, m)
 }
 
-fn key_file() -> String {
-    let p = std::env::temp_dir().join(format!("archaic-deploy-cli-key-{}", std::process::id()));
-    std::fs::write(&p, format!("{KEY}\n")).unwrap();
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
-    p.display().to_string()
+fn key_file() -> &'static str {
+    // Written once: parallel tests must not truncate each other's copy.
+    static P: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    P.get_or_init(|| {
+        let p = std::env::temp_dir().join(format!("archaic-deploy-cli-key-{}", std::process::id()));
+        std::fs::write(&p, format!("{KEY}\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        p.display().to_string()
+    })
 }
 
 async fn cli(url: &str, args: &[&str]) -> (i32, String) {
@@ -104,7 +108,7 @@ async fn cli(url: &str, args: &[&str]) -> (i32, String) {
         "--server",
         url,
         "--key-file",
-        &key_file(),
+        key_file(),
         "--poll-ms",
         "10",
     ]
