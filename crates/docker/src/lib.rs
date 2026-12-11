@@ -11,8 +11,8 @@ use bollard::{
     Docker,
     errors::Error,
     models::{
-        ContainerCreateBody, DeviceRequest, HostConfig, PortBinding, RestartPolicy,
-        RestartPolicyNameEnum,
+        ContainerCreateBody, ContainerStateStatusEnum, DeviceRequest, HostConfig, PortBinding,
+        RestartPolicy, RestartPolicyNameEnum,
     },
     query_parameters::{
         CreateContainerOptionsBuilder, ListContainersOptionsBuilder, LogsOptionsBuilder,
@@ -73,7 +73,23 @@ impl DockerRuntime {
 #[async_trait]
 impl ContainerRuntime for DockerRuntime {
     async fn start(&self, spec: &ContainerSpec) -> Result<ContainerId, HostError> {
-        self.remove(&spec.name).await?;
+        match self.docker.inspect_container(&spec.name, None).await {
+            Err(e) if is_404(&e) => {}
+            Err(e) => return Err(host_err(e)),
+            Ok(r) => {
+                let ours = r
+                    .config
+                    .and_then(|c| c.labels)
+                    .is_some_and(|l| l.contains_key(LABEL_DEPLOYMENT));
+                if !ours {
+                    return Err(HostError::Refused(format!(
+                        "container {} exists and is not managed by archaic-deploy",
+                        spec.name
+                    )));
+                }
+                self.remove(&spec.name).await?;
+            }
+        }
         let port_bindings = spec.publish.map(|(bind, host, container)| {
             HashMap::from([(
                 format!("{container}/tcp"),
@@ -93,6 +109,7 @@ impl ContainerRuntime for DockerRuntime {
             .collect();
         let body = ContainerCreateBody {
             image: Some(spec.image.clone()),
+            exposed_ports: spec.publish.map(|(_, _, c)| vec![format!("{c}/tcp")]),
             cmd: Some(spec.args.clone()),
             env: Some(spec.env.iter().map(|(k, v)| format!("{k}={v}")).collect()),
             labels: Some(spec.labels.clone().into_iter().collect()),
@@ -131,7 +148,7 @@ impl ContainerRuntime for DockerRuntime {
     async fn stop(&self, id: &ContainerId) -> Result<(), HostError> {
         let opts = StopContainerOptionsBuilder::new().t(30).build();
         match self.docker.stop_container(&id.0, Some(opts)).await {
-            Err(e) if !is_404(&e) => return Err(host_err(e)),
+            Err(e) if !is_404(&e) && !is_not_modified(&e) => return Err(host_err(e)),
             _ => {}
         }
         self.remove(&id.0).await
@@ -145,6 +162,9 @@ impl ContainerRuntime for DockerRuntime {
                 let s = r.state.unwrap_or_default();
                 Ok(if s.running.unwrap_or(false) {
                     ContainerState::Running
+                } else if s.status == Some(ContainerStateStatusEnum::CREATED) {
+                    // Never ran: not a clean exit. The core enum has no "starting".
+                    ContainerState::Exited { code: -1 }
                 } else {
                     ContainerState::Exited {
                         code: s.exit_code.unwrap_or(0),
@@ -201,4 +221,15 @@ impl ContainerRuntime for DockerRuntime {
         }
         Ok(out)
     }
+}
+
+/// 304: already stopped.
+fn is_not_modified(e: &Error) -> bool {
+    matches!(
+        e,
+        Error::DockerResponseServerError {
+            status_code: 304,
+            ..
+        }
+    )
 }

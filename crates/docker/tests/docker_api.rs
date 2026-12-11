@@ -30,13 +30,24 @@ async fn serve() -> (DockerRuntime, Calls) {
             format!("{path}?{}", uri.query().unwrap_or("")),
             json_body,
         ));
+        let q = uri.query().unwrap_or("").to_string();
         match (m.as_str(), path.as_str()) {
+            ("POST", "/containers/create") if q.contains("name=noimage") => {
+                (StatusCode::NOT_FOUND, axum::Json(json!({"message": "No such image: nope:1"}))).into_response()
+            }
             ("POST", "/containers/create") => (
                 StatusCode::CREATED,
                 axum::Json(json!({"Id": "abc", "Warnings": []})),
             )
                 .into_response(),
             ("POST", "/containers/abc/start") => StatusCode::NO_CONTENT.into_response(),
+            ("POST", "/containers/stopped/stop") => StatusCode::NOT_MODIFIED.into_response(),
+            ("DELETE", "/containers/stopped") => StatusCode::NO_CONTENT.into_response(),
+            ("GET", "/containers/foreign/json") => {
+                axum::Json(json!({"Id": "foreign", "Config": {"Labels": {}}, "State": {"Running": true}})).into_response()
+            }
+            ("GET", "/containers/archaic-deploy-ours/json") => axum::Json(json!({"Id": "x", "Config": {"Labels": {"archaic-deploy.deployment": "ours"}}, "State": {"Running": true}})).into_response(),
+            ("GET", "/containers/fresh/json") => axum::Json(json!({"Id": "fresh", "State": {"Running": false, "ExitCode": 0, "Status": "created"}})).into_response(),
             ("POST", "/containers/abc/stop") => StatusCode::NO_CONTENT.into_response(),
             ("DELETE", "/containers/abc") => StatusCode::NO_CONTENT.into_response(),
             ("GET", "/containers/run/json") => {
@@ -126,13 +137,14 @@ async fn start_creates_with_labels_gpu_and_port_binding() {
     assert_eq!(hc["Binds"], json!(["/m:/models:ro", "/w:/work:rw"]));
     assert_eq!(hc["RestartPolicy"]["Name"], "no");
     assert!(hc.get("ShmSize").is_none());
+    assert!(b["ExposedPorts"].get("8000/tcp").is_some());
     assert!(
         calls
             .iter()
             .any(|c| c.0 == "POST" && c.1.starts_with("/containers/abc/start"))
     );
-    // a stale container of the same name is removed first
-    assert_eq!(calls[0].0, "DELETE");
+    // the name is checked for a stale container first (404 here: none)
+    assert_eq!(calls[0].0, "GET");
 }
 
 #[tokio::test]
@@ -206,4 +218,61 @@ async fn stop_stops_then_removes() {
     let calls = calls.lock().unwrap();
     assert!(calls[0].1.starts_with("/containers/abc/stop") && calls[0].1.contains("t=30"));
     assert_eq!(calls[1].0, "DELETE");
+}
+
+#[tokio::test]
+async fn stop_of_an_already_stopped_container_still_removes() {
+    let (rt, calls) = serve().await;
+    rt.stop(&ContainerId("stopped".into())).await.unwrap();
+    assert_eq!(calls.lock().unwrap()[1].0, "DELETE");
+}
+
+#[tokio::test]
+async fn start_refuses_to_replace_a_foreign_container() {
+    let (rt, calls) = serve().await;
+    let err = rt
+        .start(&ContainerSpec {
+            name: "foreign".into(),
+            ..spec()
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, archaic_deploy_core::HostError::Refused(m) if m.contains("not managed")));
+    assert!(calls.lock().unwrap().iter().all(|c| c.0 != "DELETE"));
+}
+
+#[tokio::test]
+async fn start_replaces_our_own_stale_container() {
+    let (rt, calls) = serve().await;
+    rt.start(&ContainerSpec {
+        name: "archaic-deploy-ours".into(),
+        ..spec()
+    })
+    .await
+    .unwrap();
+    assert!(calls.lock().unwrap().iter().any(|c| c.0 == "DELETE"));
+}
+
+#[tokio::test]
+async fn created_is_not_a_clean_exit() {
+    let (rt, _) = serve().await;
+    assert_eq!(
+        rt.state(&ContainerId("fresh".into())).await.unwrap(),
+        ContainerState::Exited { code: -1 }
+    );
+}
+
+#[tokio::test]
+async fn a_missing_image_is_refused() {
+    let (rt, _) = serve().await;
+    let err = rt
+        .start(&ContainerSpec {
+            name: "noimage".into(),
+            ..spec()
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, archaic_deploy_core::HostError::Refused(m) if m.contains("No such image"))
+    );
 }
