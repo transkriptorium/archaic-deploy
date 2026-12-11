@@ -439,3 +439,28 @@ async fn a_dead_host_is_retried_with_delay_and_the_cap() {
             .starts_with("gave up after 5 restarts")
     );
 }
+
+#[tokio::test]
+async fn an_old_lease_does_not_release_the_redeployed_entry() {
+    let r = rig();
+    ready(&r, "{kind: on_demand, idle_stop_minutes: 30}").await;
+    let old = r.mgr.lease(&n("qwen"));
+    r.mgr
+        .deploy(dep(
+            "qwen",
+            8300,
+            "{kind: on_demand, idle_stop_minutes: 30}",
+        ))
+        .await
+        .unwrap();
+    up(&r);
+    for _ in 0..3 {
+        r.mgr.reconcile().await;
+    }
+    let new = r.mgr.lease(&n("qwen"));
+    drop(old);
+    r.clock.advance(3600);
+    r.mgr.reconcile().await;
+    assert_eq!(st(&r).state, State::Ready);
+    drop(new);
+}

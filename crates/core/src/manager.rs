@@ -82,12 +82,14 @@ struct Entry {
     from_file: bool,
     /// In-flight calls holding a `Lease`; idle-stop waits for zero.
     leases: u32,
+    /// Unique per entry, so a `Lease` taken before a redeploy cannot touch the new entry.
+    generation: u64,
     /// Set under the lock before any await, so two starts of one name cannot both reach the host.
     launching: bool,
 }
 
 impl Entry {
-    fn new(d: Deployment) -> Self {
+    fn new(d: Deployment, generation: u64) -> Self {
         Self {
             d,
             state: State::Pending,
@@ -102,6 +104,7 @@ impl Entry {
             was_ready: false,
             from_file: false,
             leases: 0,
+            generation,
             launching: false,
         }
     }
@@ -155,14 +158,18 @@ impl Drop for LaunchMarker<'_> {
 pub struct Lease {
     m: Arc<Manager>,
     name: DeploymentName,
+    /// `None` when the name was unknown: nothing to release.
+    generation: Option<u64>,
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
         let now = self.m.clock.now();
         let _ = self.m.with(&self.name, |e| {
-            e.leases = e.leases.saturating_sub(1);
-            e.last_used = Some(now);
+            if Some(e.generation) == self.generation {
+                e.leases -= 1;
+                e.last_used = Some(now);
+            }
         });
     }
 }
@@ -176,6 +183,7 @@ pub struct Manager {
     inner: Mutex<Inner>,
     /// Serialises reconcile passes, so two callers never act on stale snapshots.
     guard: tokio::sync::Mutex<()>,
+    generations: std::sync::atomic::AtomicU64,
 }
 
 impl Manager {
@@ -194,7 +202,13 @@ impl Manager {
             timing,
             inner: Mutex::default(),
             guard: tokio::sync::Mutex::new(()),
+            generations: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    fn next_generation(&self) -> u64 {
+        self.generations
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -281,7 +295,7 @@ impl Manager {
             let mut g = self.lock();
             for d in &valid {
                 g.entries.entry(d.name.clone()).or_insert_with(|| {
-                    let mut e = Entry::new((*d).clone());
+                    let mut e = Entry::new((*d).clone(), self.next_generation());
                     e.from_file = true;
                     e
                 });
@@ -383,7 +397,8 @@ impl Manager {
         {
             let mut g = self.lock();
             Self::refuse_while_launching(&g, &name)?;
-            g.entries.insert(name.clone(), Entry::new(d));
+            g.entries
+                .insert(name.clone(), Entry::new(d, self.next_generation()));
         }
         self.launch(&name).await
     }
@@ -756,10 +771,16 @@ impl Manager {
 
     /// Holds `name` busy: idle-stop never stops it while a lease is alive, and dropping the lease
     /// counts as use. The gateway (and `ensure`) should hold one for each call. A redeploy that
-    /// replaces the entry meanwhile loses the count; the drop is then a harmless no-op.
+    /// replaces the entry meanwhile drops the old lease's claim: its release is then a no-op.
     pub fn lease(self: &Arc<Self>, name: &DeploymentName) -> Lease {
-        let _ = self.with(name, |e| e.leases += 1);
+        let generation = self
+            .with(name, |e| {
+                e.leases += 1;
+                e.generation
+            })
+            .ok();
         Lease {
+            generation,
             m: self.clone(),
             name: name.clone(),
         }
