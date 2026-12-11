@@ -70,6 +70,7 @@ pub async fn build_manager(
         Arc::new(SystemClock),
         Timing::default(),
     ));
+    manager.set_launch(launch);
     let applied = if launch {
         manager.apply(file).await
     } else {

@@ -475,3 +475,17 @@ async fn adopt_records_an_always_on_deployment_and_launches_nothing() {
     assert_eq!(starts(&r), 0);
     assert_eq!(st(&r).state, State::Pending);
 }
+
+#[tokio::test]
+async fn a_no_launch_manager_never_launches_from_reconcile() {
+    let r = rig();
+    r.mgr.set_launch(false);
+    r.mgr
+        .adopt(&file(&[("qwen", 8300, "always_on")]))
+        .await
+        .unwrap();
+    r.clock.advance(100);
+    r.mgr.reconcile().await;
+    r.mgr.reconcile().await;
+    assert_eq!(starts(&r), 0);
+}

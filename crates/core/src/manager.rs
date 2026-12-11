@@ -188,6 +188,8 @@ pub struct Manager {
     /// Serialises reconcile passes, so two callers never act on stale snapshots.
     guard: tokio::sync::Mutex<()>,
     generations: std::sync::atomic::AtomicU64,
+    /// False for look-only managers: reconcile never starts or restarts anything.
+    launch_policy: std::sync::atomic::AtomicBool,
 }
 
 impl Manager {
@@ -207,7 +209,14 @@ impl Manager {
             inner: Mutex::default(),
             guard: tokio::sync::Mutex::new(()),
             generations: std::sync::atomic::AtomicU64::new(0),
+            launch_policy: true.into(),
         }
+    }
+
+    /// With `false`, `reconcile` neither launches pending nor restarts failed `always_on` entries.
+    pub fn set_launch(&self, launch: bool) {
+        self.launch_policy
+            .store(launch, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn next_generation(&self) -> u64 {
@@ -687,6 +696,12 @@ impl Manager {
                     format!("gave up after {max} restarts: {why}")
                 });
             }
+        }
+        if !self
+            .launch_policy
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
         }
         for name in restart {
             let _ = self.start(&name).await;
