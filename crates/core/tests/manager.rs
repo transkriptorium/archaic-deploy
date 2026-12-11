@@ -562,3 +562,57 @@ async fn a_container_started_after_the_deployment_changed_is_stopped() {
     assert!(r.host.calls().contains(&"stop c-a".to_string()));
     assert!(r.mgr.status(&a).unwrap().last_failure.is_some());
 }
+
+#[tokio::test]
+async fn deploy_is_refused_while_a_launch_is_in_flight() {
+    let r = rig();
+    r.mgr
+        .apply(&file(&[yaml("a", 8300, "here", "on_demand")]))
+        .await
+        .unwrap();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    r.host.set_start_gate(Some(gate.clone()));
+    let a = n("a");
+    let (started, refused) = tokio::join!(r.mgr.start(&a), async {
+        while !r.host.calls().iter().any(|c| c.starts_with("start")) {
+            tokio::task::yield_now().await;
+        }
+        let refused = r.mgr.deploy(dep("a", 8300, "here")).await;
+        gate.notify_one();
+        refused
+    });
+    assert!(started.is_ok());
+    assert!(
+        matches!(refused, Err(ManagerError::BadState(..))),
+        "{refused:?}"
+    );
+    r.host.set_start_gate(None);
+    assert!(r.mgr.deploy(dep("a", 8300, "here")).await.is_ok());
+}
+
+#[tokio::test]
+async fn a_missing_host_handle_is_kept_in_last_failure() {
+    let specs = BTreeMap::from([(HostName::try_new("here").unwrap(), HostSpec::Local)]);
+    let mgr = Manager::new(
+        BTreeMap::new(),
+        specs,
+        Arc::new(FakeProbe::new()),
+        Arc::new(FakeClock::new(0)),
+        Timing::default(),
+    );
+    mgr.apply(&file(&[yaml("a", 8300, "here", "on_demand")]))
+        .await
+        .unwrap();
+    let a = n("a");
+    assert!(matches!(
+        mgr.start(&a).await,
+        Err(ManagerError::UnknownHost(_))
+    ));
+    assert!(
+        mgr.status(&a)
+            .unwrap()
+            .last_failure
+            .unwrap()
+            .contains("here")
+    );
+}

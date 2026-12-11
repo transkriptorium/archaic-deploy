@@ -281,6 +281,7 @@ impl Manager {
                 .map(|e| e.d.clone())
                 .collect();
             validate_deployment(&self.specs, &others, &d)?;
+            Self::refuse_while_launching(&g, &d.name)?;
             g.entries
                 .get(&d.name)
                 .and_then(|e| Some((e.d.placement.host.clone(), e.container.clone()?)))
@@ -289,8 +290,20 @@ impl Manager {
             self.host(&host)?.stop(&id).await?;
         }
         let name = d.name.clone();
-        self.lock().entries.insert(name.clone(), Entry::new(d));
+        {
+            let mut g = self.lock();
+            Self::refuse_while_launching(&g, &name)?;
+            g.entries.insert(name.clone(), Entry::new(d));
+        }
         self.launch(&name).await
+    }
+
+    /// Replacing an entry mid-launch would let the old launch's guard clear the new entry's flag.
+    fn refuse_while_launching(g: &Inner, name: &DeploymentName) -> Result<(), ManagerError> {
+        match g.entries.get(name) {
+            Some(e) if e.launching => Err(ManagerError::BadState(name.clone(), e.state)),
+            _ => Ok(()),
+        }
     }
 
     pub async fn start(&self, name: &DeploymentName) -> Result<Status, ManagerError> {
