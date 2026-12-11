@@ -58,6 +58,8 @@ pub enum ManagerError {
     Config(#[from] ConfigError),
     #[error("deployment {0} is {1:?}")]
     BadState(DeploymentName, State),
+    #[error("apply: {}", .0.join("; "))]
+    Apply(Vec<String>),
 }
 
 struct Entry {
@@ -71,6 +73,8 @@ struct Entry {
     gpu_memory_mib: Option<u64>,
     last_used: Option<u64>,
     restarts: u32,
+    /// Set under the lock before any await, so two starts of one name cannot both reach the host.
+    launching: bool,
 }
 
 impl Entry {
@@ -85,6 +89,7 @@ impl Entry {
             gpu_memory_mib: None,
             last_used: None,
             restarts: 0,
+            launching: false,
         }
     }
 
@@ -119,11 +124,11 @@ impl Entry {
 #[derive(Default)]
 struct Inner {
     entries: BTreeMap<DeploymentName, Entry>,
-    specs: BTreeMap<HostName, HostSpec>,
 }
 
 pub struct Manager {
     hosts: BTreeMap<HostName, Arc<dyn Host>>,
+    specs: BTreeMap<HostName, HostSpec>,
     probe: Arc<dyn Probe>,
     clock: Arc<dyn Clock>,
     timing: Timing,
@@ -135,12 +140,14 @@ pub struct Manager {
 impl Manager {
     pub fn new(
         hosts: BTreeMap<HostName, Arc<dyn Host>>,
+        specs: BTreeMap<HostName, HostSpec>,
         probe: Arc<dyn Probe>,
         clock: Arc<dyn Clock>,
         timing: Timing,
     ) -> Self {
         Self {
             hosts,
+            specs,
             probe,
             clock,
             timing,
@@ -178,15 +185,22 @@ impl Manager {
     pub async fn apply(&self, file: &DeploymentsFile) -> Result<(), ManagerError> {
         {
             let mut g = self.lock();
-            g.specs = file.hosts.clone();
             for d in &file.deployments {
                 g.entries
                     .entry(d.name.clone())
                     .or_insert_with(|| Entry::new(d.clone()));
             }
         }
+        let mut errors = Vec::new();
         for (hn, host) in &self.hosts {
-            for c in host.list_managed().await? {
+            let found = match host.list_managed().await {
+                Ok(f) => f,
+                Err(e) => {
+                    errors.push(format!("host {hn}: {e}"));
+                    continue;
+                }
+            };
+            for c in found {
                 if c.state != ContainerState::Running {
                     continue;
                 }
@@ -216,10 +230,16 @@ impl Manager {
                 .collect()
         };
         for name in todo {
-            // Failures (fit refusal, unreachable host) are recorded in the status or leave it Pending.
-            let _ = self.launch(&name).await;
+            // A fit refusal is recorded in the status; a host error is too, and is also returned.
+            if let Err(e @ ManagerError::Host(_)) = self.launch(&name).await {
+                errors.push(format!("{name}: {e}"));
+            }
         }
-        Ok(())
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(ManagerError::Apply(errors))
+        }
     }
 
     /// Registers `d`, replacing a deployment of the same name (its container is stopped first),
@@ -227,25 +247,18 @@ impl Manager {
     /// never collides with the deployment it replaces.
     pub async fn deploy(&self, d: Deployment) -> Result<Status, ManagerError> {
         self.host(&d.placement.host)?;
+        if !self.specs.contains_key(&d.placement.host) {
+            return Err(ManagerError::UnknownHost(d.placement.host.clone()));
+        }
         let old = {
             let g = self.lock();
-            let specs: BTreeMap<_, _> = self
-                .hosts
-                .keys()
-                .map(|k| {
-                    (
-                        k.clone(),
-                        g.specs.get(k).cloned().unwrap_or(HostSpec::Local),
-                    )
-                })
-                .collect();
             let others: Vec<Deployment> = g
                 .entries
                 .values()
                 .filter(|e| e.d.name != d.name)
                 .map(|e| e.d.clone())
                 .collect();
-            validate_deployment(&specs, &others, &d)?;
+            validate_deployment(&self.specs, &others, &d)?;
             g.entries
                 .get(&d.name)
                 .and_then(|e| Some((e.d.placement.host.clone(), e.container.clone()?)))
@@ -259,10 +272,21 @@ impl Manager {
     }
 
     pub async fn start(&self, name: &DeploymentName) -> Result<Status, ManagerError> {
+        // A failed deployment may still hold a container whose stop failed earlier.
+        let (host, leftover) = self.with(name, |e| {
+            let left = (e.state == State::Failed)
+                .then(|| e.container.clone())
+                .flatten();
+            (e.d.placement.host.clone(), left)
+        })?;
+        if let Some(id) = leftover {
+            self.host(&host)?.stop(&id).await?;
+        }
         self.with(name, |e| match e.state {
             State::Pending => Ok(()),
             State::Failed | State::Stopped => {
                 e.restarts += 1;
+                e.container = None;
                 e.go(&Event::Restart)
             }
             s => Err(ManagerError::BadState(name.clone(), s)),
@@ -273,11 +297,31 @@ impl Manager {
     /// The start sequence for a `Pending` deployment: fit check, then start the container.
     async fn launch(&self, name: &DeploymentName) -> Result<Status, ManagerError> {
         let d = self.with(name, |e| match e.state {
-            State::Pending => Ok(e.d.clone()),
+            State::Pending if !e.launching => {
+                e.launching = true;
+                Ok(e.d.clone())
+            }
             s => Err(ManagerError::BadState(name.clone(), s)),
         })??;
+        let r = self.launch_pending(name, &d).await;
+        let _ = self.with(name, |e| e.launching = false);
+        r
+    }
+
+    /// A host error is kept in `last_failure` so the deployment is not silently Pending.
+    fn host_failed(&self, name: &DeploymentName, e: HostError) -> ManagerError {
+        let _ = self.with(name, |x| x.last_failure = Some(e.to_string()));
+        e.into()
+    }
+
+    async fn launch_pending(
+        &self,
+        name: &DeploymentName,
+        d: &Deployment,
+    ) -> Result<Status, ManagerError> {
         let host = self.host(&d.placement.host)?;
-        let mib = match check_fit(&d, &host.gpus().await?) {
+        let gpus = host.gpus().await.map_err(|e| self.host_failed(name, e))?;
+        let mib = match check_fit(d, &gpus) {
             Ok(m) => m,
             Err(fe) => {
                 self.with(name, |e| {
@@ -287,7 +331,10 @@ impl Manager {
                 return Err(ManagerError::Fit(fe));
             }
         };
-        let id = host.start(&container_spec(&d)).await?;
+        let id = host
+            .start(&container_spec(d))
+            .await
+            .map_err(|e| self.host_failed(name, e))?;
         let now = self.clock.now();
         self.with(name, |e| {
             e.go(&Event::ContainerStarted)?;
@@ -409,15 +456,20 @@ impl Manager {
         stop: bool,
     ) {
         let tail = host.logs(cid, 20).await.unwrap_or_default();
+        let mut stop_failed = false;
         if stop && let Err(e) = host.stop(cid).await {
             why = format!("{why} (stop failed: {e})");
+            stop_failed = true;
         }
         if !tail.is_empty() {
             why = format!("{why}\n{}", tail.join("\n"));
         }
         self.react(name, cid, &ev, |e| {
             e.last_failure = Some(why);
-            e.container = None;
+            // Keep the id when the stop failed, so a later start or stop can deal with it.
+            if !stop_failed {
+                e.container = None;
+            }
         });
     }
 

@@ -11,6 +11,7 @@ const MODEL: &str = "Qwen/Qwen3-VL-8B-Instruct";
 
 struct Rig {
     host: Arc<FakeHost>,
+    far: Arc<FakeHost>,
     probe: Arc<FakeProbe>,
     clock: Arc<FakeClock>,
     mgr: Manager,
@@ -21,13 +22,33 @@ fn rig() -> Rig {
     host.set_gpus(vec![gpu(24000, vec![])]);
     let probe = Arc::new(FakeProbe::new());
     let clock = Arc::new(FakeClock::new(1000));
-    let hosts: BTreeMap<HostName, Arc<dyn Host>> = BTreeMap::from([(
-        HostName::try_new("here").unwrap(),
-        host.clone() as Arc<dyn Host>,
-    )]);
-    let mgr = Manager::new(hosts, probe.clone(), clock.clone(), Timing::default());
+    let far = Arc::new(FakeHost::new());
+    far.set_gpus(vec![gpu(24000, vec![])]);
+    let hn = |s| HostName::try_new(s).unwrap();
+    let hosts: BTreeMap<HostName, Arc<dyn Host>> = BTreeMap::from([
+        (hn("here"), host.clone() as Arc<dyn Host>),
+        (hn("far"), far.clone() as Arc<dyn Host>),
+    ]);
+    let specs = BTreeMap::from([
+        (hn("here"), HostSpec::Local),
+        (
+            hn("far"),
+            HostSpec::Agent {
+                url: "http://10.0.0.5:9000".parse().unwrap(),
+                key_env: "ARCHAIC_DEPLOY_KEY_FAR".into(),
+            },
+        ),
+    ]);
+    let mgr = Manager::new(
+        hosts,
+        specs,
+        probe.clone(),
+        clock.clone(),
+        Timing::default(),
+    );
     Rig {
         host,
+        far,
         probe,
         clock,
         mgr,
@@ -44,15 +65,20 @@ fn gpu(free_mib: u64, holders: Vec<GpuHolder>) -> GpuInfo {
 }
 
 fn yaml(name: &str, port: u16, host: &str, policy: &str) -> String {
+    let bind = if host == "far" {
+        "10.0.0.5"
+    } else {
+        "127.0.0.1"
+    };
     format!(
         "{{name: {name}, service: vllm, image: \"v/v:1\", settings: {{model: {MODEL}, max_model_len: 49152, \
-         gpu_memory_utilization: 0.5}}, placement: {{host: {host}, gpu: 0, port: {port}, bind: 127.0.0.1}}, policy: {policy}}}"
+         gpu_memory_utilization: 0.5}}, placement: {{host: {host}, gpu: 0, port: {port}, bind: {bind}}}, policy: {policy}}}"
     )
 }
 
 fn file(deployments: &[String]) -> DeploymentsFile {
     DeploymentsFile::from_yaml(&format!(
-        "hosts:\n  here: {{kind: local}}\ndeployments:\n  - {}\n",
+        "hosts:\n  here: {{kind: local}}\n  far: {{kind: agent, url: \"http://10.0.0.5:9000\", key_env: ARCHAIC_DEPLOY_KEY_FAR}}\ndeployments:\n  - {}\n",
         deployments.join("\n  - ")
     ))
     .unwrap()
@@ -368,4 +394,122 @@ async fn touch_sets_last_used() {
     r.clock.set(4000);
     r.mgr.touch(&n("qwen"));
     assert_eq!(r.mgr.status(&n("qwen")).unwrap().last_used, Some(4000));
+}
+
+#[tokio::test]
+async fn deploy_onto_an_agent_with_a_loopback_bind_is_refused_before_any_apply() {
+    let r = rig();
+    let mut d = dep("qwen", 8300, "here");
+    d.placement.host = HostName::try_new("far").unwrap();
+    let err = r.mgr.deploy(d).await.unwrap_err();
+    assert!(matches!(err, ManagerError::Config(_)), "{err}");
+    assert!(r.far.calls().is_empty());
+}
+
+#[tokio::test]
+async fn a_host_with_a_handle_but_no_spec_is_unknown() {
+    let hosts: BTreeMap<HostName, Arc<dyn Host>> = BTreeMap::from([(
+        HostName::try_new("here").unwrap(),
+        Arc::new(FakeHost::new()) as Arc<dyn Host>,
+    )]);
+    let mgr = Manager::new(
+        hosts,
+        BTreeMap::new(),
+        Arc::new(FakeProbe::new()),
+        Arc::new(FakeClock::new(0)),
+        Timing::default(),
+    );
+    let err = mgr.deploy(dep("qwen", 8300, "here")).await.unwrap_err();
+    assert!(matches!(err, ManagerError::UnknownHost(_)), "{err}");
+}
+
+#[tokio::test]
+async fn a_dead_host_does_not_stop_apply_on_the_others() {
+    let r = rig();
+    r.far.set_down(true);
+    let f = file(&[
+        yaml("a", 8300, "here", "always_on"),
+        yaml("b", 8301, "far", "always_on"),
+    ]);
+    let err = r.mgr.apply(&f).await.unwrap_err();
+    assert!(err.to_string().contains("far"), "{err}");
+    assert_eq!(state(&r, "a"), State::Starting);
+    let b = r.mgr.status(&n("b")).unwrap();
+    assert_eq!(b.state, State::Pending);
+    assert!(b.last_failure.unwrap().contains("down"));
+}
+
+#[tokio::test]
+async fn a_start_error_is_kept_in_last_failure() {
+    let r = rig();
+    r.mgr
+        .apply(&file(&[yaml("a", 8300, "here", "on_demand")]))
+        .await
+        .unwrap();
+    r.host.set_down(true);
+    assert!(matches!(
+        r.mgr.start(&n("a")).await,
+        Err(ManagerError::Host(_))
+    ));
+    assert!(
+        r.mgr
+            .status(&n("a"))
+            .unwrap()
+            .last_failure
+            .unwrap()
+            .contains("down")
+    );
+}
+
+#[tokio::test]
+async fn two_concurrent_starts_reach_the_host_once() {
+    let r = rig();
+    r.mgr
+        .apply(&file(&[yaml("a", 8300, "here", "on_demand")]))
+        .await
+        .unwrap();
+    let a = n("a");
+    let (x, y) = tokio::join!(r.mgr.start(&a), r.mgr.start(&a));
+    assert_eq!(x.is_ok() as u8 + y.is_ok() as u8, 1, "{x:?} {y:?}");
+    assert_eq!(
+        r.host
+            .calls()
+            .iter()
+            .filter(|c| c.starts_with("start"))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_failed_stop_keeps_the_container_for_the_next_start() {
+    let r = rig();
+    r.mgr.deploy(dep("qwen", 8300, "here")).await.unwrap();
+    r.host.set_stop_fails(true);
+    r.probe.set(
+        URL,
+        Observed {
+            health: health(),
+            models: models("other/model", 49152),
+        },
+    );
+    r.mgr.reconcile().await;
+    let why = r.mgr.status(&n("qwen")).unwrap().last_failure.unwrap();
+    assert!(why.contains("stop failed"), "{why}");
+    r.host.set_stop_fails(false);
+    r.mgr.start(&n("qwen")).await.unwrap();
+    let calls = r.host.calls();
+    let stops = calls.iter().filter(|c| *c == "stop c-qwen").count();
+    assert_eq!(stops, 2, "{calls:?}"); // the failed one, then the retry before restarting
+}
+
+#[tokio::test]
+async fn a_container_on_the_wrong_host_is_not_adopted() {
+    let r = rig();
+    r.far.add_container("abc", "qwen", ContainerState::Running);
+    r.mgr
+        .apply(&file(&[yaml("qwen", 8300, "here", "on_demand")]))
+        .await
+        .unwrap();
+    assert_eq!(state(&r, "qwen"), State::Pending);
 }

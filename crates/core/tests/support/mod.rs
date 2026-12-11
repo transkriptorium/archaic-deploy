@@ -4,6 +4,7 @@
 //!   `set_container_state(id, state)`, `set_logs(lines)`, `calls()`. The call log holds
 //!   `"start <container name>"`, `"stop <id>"` and `"logs <id>"`, in order. A started container is
 //!   `c-<deployment>`; a stopped one is gone (`Missing`).
+//! - `FakeHost::set_down(bool)` makes gpus, list_managed and start fail; `set_stop_fails(bool)` makes stop fail.
 //! - `FakeProbe`: `set(base_url, Observed)`; unset URLs answer `Observed::default()`.
 //! - `FakeClock`: `new(secs)`, `set`, `advance`.
 #![allow(dead_code)]
@@ -22,6 +23,8 @@ struct HostInner {
     containers: Vec<ManagedContainer>,
     logs: Vec<String>,
     calls: Vec<String>,
+    down: bool,
+    stop_fails: bool,
 }
 
 #[derive(Default)]
@@ -51,6 +54,13 @@ impl FakeHost {
     pub fn set_logs(&self, lines: &[&str]) {
         self.0.lock().unwrap().logs = lines.iter().map(|l| l.to_string()).collect();
     }
+    /// An unreachable host: gpus, list_managed and start fail.
+    pub fn set_down(&self, down: bool) {
+        self.0.lock().unwrap().down = down;
+    }
+    pub fn set_stop_fails(&self, fails: bool) {
+        self.0.lock().unwrap().stop_fails = fails;
+    }
     pub fn calls(&self) -> Vec<String> {
         self.0.lock().unwrap().calls.clone()
     }
@@ -60,6 +70,9 @@ impl FakeHost {
 impl ContainerRuntime for FakeHost {
     async fn start(&self, spec: &ContainerSpec) -> Result<ContainerId, HostError> {
         let mut g = self.0.lock().unwrap();
+        if g.down {
+            return Err(HostError::Unreachable("down".into()));
+        }
         g.calls.push(format!("start {}", spec.name));
         let dep = &spec.labels[LABEL_DEPLOYMENT];
         let id = ContainerId(format!("c-{dep}"));
@@ -74,6 +87,9 @@ impl ContainerRuntime for FakeHost {
     async fn stop(&self, id: &ContainerId) -> Result<(), HostError> {
         let mut g = self.0.lock().unwrap();
         g.calls.push(format!("stop {}", id.0));
+        if g.stop_fails {
+            return Err(HostError::Other("stop refused".into()));
+        }
         g.containers.retain(|c| c.id != *id);
         Ok(())
     }
@@ -91,14 +107,24 @@ impl ContainerRuntime for FakeHost {
         Ok(g.logs[skip..].to_vec())
     }
     async fn list_managed(&self) -> Result<Vec<ManagedContainer>, HostError> {
-        Ok(self.0.lock().unwrap().containers.clone())
+        let g = self.0.lock().unwrap();
+        if g.down {
+            return Err(HostError::Unreachable("down".into()));
+        }
+        Ok(g.containers.clone())
     }
 }
 
 #[async_trait]
 impl GpuSource for FakeHost {
     async fn gpus(&self) -> Result<Vec<GpuInfo>, HostError> {
-        Ok(self.0.lock().unwrap().gpus.clone())
+        // Yield so concurrent callers interleave, as they do with a real host.
+        tokio::task::yield_now().await;
+        let g = self.0.lock().unwrap();
+        if g.down {
+            return Err(HostError::Unreachable("down".into()));
+        }
+        Ok(g.gpus.clone())
     }
 }
 
