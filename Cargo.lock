@@ -113,6 +113,18 @@ version = "0.0.0"
 dependencies = [
  "archaic-deploy-agent",
  "archaic-deploy-core",
+ "archaic-deploy-docker",
+ "async-trait",
+ "axum",
+ "clap",
+ "http-body-util",
+ "serde",
+ "serde_json",
+ "subtle",
+ "thiserror 2.0.21",
+ "tokio",
+ "tower",
+ "url",
 ]
 
 [[package]]

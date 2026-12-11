@@ -1,1 +1,74 @@
-//! Central server that tracks the agents.
+//! archaic-deploy's own HTTP API for operators, and the builder that wires a `Manager` from a file.
+//!
+//! Leases (`Manager::lease`, `resolve_leased`, `ensure_leased`) belong to in-process callers such
+//! as a gateway that embeds the library: a lease cannot outlive an HTTP request. The HTTP resolve
+//! therefore only touches the deployment (counts as use, so idle-stop is postponed) and hands out
+//! the endpoint; a caller that must not lose the model mid-call should embed the library instead.
+
+pub mod api;
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use archaic_deploy_agent::{
+    AgentClient, HttpProbe,
+    nvml::{Nvml, NvmlGpus},
+};
+use archaic_deploy_core::{
+    CombinedHost, DeploymentsFile, Host, HostName, HostSpec, Manager, ManagerError, SystemClock,
+    Timing,
+};
+use archaic_deploy_docker::DockerRuntime;
+
+pub use api::router;
+
+#[derive(Debug, thiserror::Error)]
+pub enum BuildError {
+    #[error("host {host}: environment variable {var} (its agent key) is not set or empty")]
+    MissingKey { host: String, var: String },
+    #[error("host {host}: {reason}")]
+    Host { host: String, reason: String },
+    #[error(transparent)]
+    Apply(#[from] ManagerError),
+}
+
+/// One host per declared host (a local Docker daemon plus NVML, or an agent client keyed through
+/// `env`), then `apply`. A missing key is an error naming the variable.
+pub async fn build_manager(
+    file: &DeploymentsFile,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<Arc<Manager>, BuildError> {
+    let mut hosts: BTreeMap<HostName, Arc<dyn Host>> = BTreeMap::new();
+    for (name, spec) in &file.hosts {
+        let bad = |reason: String| BuildError::Host {
+            host: name.to_string(),
+            reason,
+        };
+        let host: Arc<dyn Host> = match spec {
+            HostSpec::Local => Arc::new(CombinedHost {
+                runtime: DockerRuntime::connect_local().map_err(|e| bad(e.to_string()))?,
+                gpus: NvmlGpus(Nvml::new().map_err(|e| bad(e.to_string()))?),
+            }),
+            HostSpec::Agent { url, key_env } => {
+                let key = env(key_env)
+                    .map(|k| k.trim().to_string())
+                    .filter(|k| !k.is_empty())
+                    .ok_or_else(|| BuildError::MissingKey {
+                        host: name.to_string(),
+                        var: key_env.clone(),
+                    })?;
+                Arc::new(AgentClient::new(url.clone(), key))
+            }
+        };
+        hosts.insert(name.clone(), host);
+    }
+    let manager = Arc::new(Manager::new(
+        hosts,
+        file.hosts.clone(),
+        Arc::new(HttpProbe::new()),
+        Arc::new(SystemClock),
+        Timing::default(),
+    ));
+    manager.apply(file).await?;
+    Ok(manager)
+}

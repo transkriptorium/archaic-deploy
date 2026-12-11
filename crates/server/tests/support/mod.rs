@@ -1,0 +1,183 @@
+//! Fake host shared by the agent's tests (a trimmed copy of core's, which is not exported).
+#![allow(dead_code)]
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use archaic_deploy_core::*;
+use async_trait::async_trait;
+use url::Url;
+
+#[derive(Default)]
+struct HostInner {
+    gpus: Vec<GpuInfo>,
+    containers: Vec<ManagedContainer>,
+    logs: Vec<String>,
+    calls: Vec<String>,
+    started: Vec<ContainerSpec>,
+    down: bool,
+    stop_fails: bool,
+    start_gate: Option<std::sync::Arc<tokio::sync::Notify>>,
+}
+
+#[derive(Default)]
+pub struct FakeHost(Mutex<HostInner>);
+
+impl FakeHost {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn set_gpus(&self, gpus: Vec<GpuInfo>) {
+        self.0.lock().unwrap().gpus = gpus;
+    }
+    pub fn add_container(&self, id: &str, deployment: &str, state: ContainerState) {
+        self.0.lock().unwrap().containers.push(ManagedContainer {
+            id: ContainerId(id.into()),
+            deployment: DeploymentName::try_new(deployment).unwrap(),
+            state,
+        });
+    }
+    pub fn set_container_state(&self, id: &str, state: ContainerState) {
+        for c in &mut self.0.lock().unwrap().containers {
+            if c.id.0 == id {
+                c.state = state;
+            }
+        }
+    }
+    pub fn set_logs(&self, lines: &[&str]) {
+        self.0.lock().unwrap().logs = lines.iter().map(|l| l.to_string()).collect();
+    }
+    /// An unreachable host: gpus, list_managed and start fail.
+    pub fn set_down(&self, down: bool) {
+        self.0.lock().unwrap().down = down;
+    }
+    /// `start` records the container, then waits for `notify_one` on the gate; `None` removes it.
+    pub fn set_start_gate(&self, gate: Option<std::sync::Arc<tokio::sync::Notify>>) {
+        self.0.lock().unwrap().start_gate = gate;
+    }
+    pub fn set_stop_fails(&self, fails: bool) {
+        self.0.lock().unwrap().stop_fails = fails;
+    }
+    /// The specs `start` received, in order.
+    pub fn started(&self) -> Vec<ContainerSpec> {
+        self.0.lock().unwrap().started.clone()
+    }
+    pub fn calls(&self) -> Vec<String> {
+        self.0.lock().unwrap().calls.clone()
+    }
+}
+
+#[async_trait]
+impl ContainerRuntime for FakeHost {
+    async fn start(&self, spec: &ContainerSpec) -> Result<ContainerId, HostError> {
+        let (id, gate) = {
+            let mut g = self.0.lock().unwrap();
+            if g.down {
+                return Err(HostError::Unreachable("down".into()));
+            }
+            g.calls.push(format!("start {}", spec.name));
+            g.started.push(spec.clone());
+            let dep = &spec.labels[LABEL_DEPLOYMENT];
+            let id = ContainerId(format!("c-{dep}"));
+            g.containers.retain(|c| c.id != id);
+            g.containers.push(ManagedContainer {
+                id: id.clone(),
+                deployment: DeploymentName::try_new(dep.as_str()).unwrap(),
+                state: ContainerState::Running,
+            });
+            (id.clone(), g.start_gate.clone())
+        };
+        if let Some(gate) = gate {
+            gate.notified().await;
+        }
+        Ok(id)
+    }
+    async fn stop(&self, id: &ContainerId) -> Result<(), HostError> {
+        let mut g = self.0.lock().unwrap();
+        g.calls.push(format!("stop {}", id.0));
+        if g.stop_fails {
+            return Err(HostError::Other("stop refused".into()));
+        }
+        g.containers.retain(|c| c.id != *id);
+        Ok(())
+    }
+    async fn state(&self, id: &ContainerId) -> Result<ContainerState, HostError> {
+        let g = self.0.lock().unwrap();
+        Ok(g.containers
+            .iter()
+            .find(|c| c.id == *id)
+            .map_or(ContainerState::Missing, |c| c.state))
+    }
+    async fn logs(&self, id: &ContainerId, tail: usize) -> Result<Vec<String>, HostError> {
+        let mut g = self.0.lock().unwrap();
+        g.calls.push(format!("logs {}", id.0));
+        let skip = g.logs.len().saturating_sub(tail);
+        Ok(g.logs[skip..].to_vec())
+    }
+    async fn list_managed(&self) -> Result<Vec<ManagedContainer>, HostError> {
+        let g = self.0.lock().unwrap();
+        if g.down {
+            return Err(HostError::Unreachable("down".into()));
+        }
+        Ok(g.containers.clone())
+    }
+}
+
+#[async_trait]
+impl GpuSource for FakeHost {
+    async fn gpus(&self) -> Result<Vec<GpuInfo>, HostError> {
+        // Yield so concurrent callers interleave, as they do with a real host.
+        tokio::task::yield_now().await;
+        let g = self.0.lock().unwrap();
+        if g.down {
+            return Err(HostError::Unreachable("down".into()));
+        }
+        Ok(g.gpus.clone())
+    }
+}
+#[derive(Default)]
+pub struct FakeProbe(Mutex<HashMap<String, Observed>>);
+
+impl FakeProbe {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// `base` as the manager builds it, for example `http://127.0.0.1:8300`.
+    pub fn set(&self, base: &str, seen: Observed) {
+        let key = Url::parse(base).unwrap().to_string();
+        self.0.lock().unwrap().insert(key, seen);
+    }
+}
+
+#[async_trait]
+impl Probe for FakeProbe {
+    async fn probe(&self, base: &Url, _kind: ServiceKind) -> Observed {
+        self.0
+            .lock()
+            .unwrap()
+            .get(base.as_str())
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+pub struct FakeClock(AtomicU64);
+
+impl FakeClock {
+    pub fn new(secs: u64) -> Self {
+        Self(AtomicU64::new(secs))
+    }
+    pub fn set(&self, secs: u64) {
+        self.0.store(secs, Ordering::SeqCst);
+    }
+    pub fn advance(&self, secs: u64) {
+        self.0.fetch_add(secs, Ordering::SeqCst);
+    }
+}
+
+impl Clock for FakeClock {
+    fn now(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
