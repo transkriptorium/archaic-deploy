@@ -13,6 +13,7 @@ fn dep(service: &str, settings: &str, gpu: u32) -> Deployment {
 
 fn vllm(frac: f32, gpu: u32) -> Deployment {
     dep(
+        "vllm",
         &format!("{{model: m/m, max_model_len: 1000, gpu_memory_utilization: {frac}}}"),
         gpu,
     )
