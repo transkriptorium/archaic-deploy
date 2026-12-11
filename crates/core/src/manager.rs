@@ -857,6 +857,17 @@ impl Manager {
         Ok((e, lease.expect("a claim was requested")))
     }
 
+    /// The recorded reason when a launch failed on the host and nobody is launching now.
+    fn pending_failure(&self, name: &DeploymentName) -> Option<String> {
+        self.with(name, |e| {
+            (e.state == State::Pending && !e.launching)
+                .then(|| e.last_failure.clone())
+                .flatten()
+        })
+        .ok()
+        .flatten()
+    }
+
     async fn ensure_with(
         &self,
         need: &Need,
@@ -875,7 +886,12 @@ impl Manager {
                         _,
                         State::Pending | State::Starting | State::Loading,
                     )) => {}
-                    Err(e) => return Err(NeedError::Manager(e.to_string())),
+                    Err(e) => {
+                        return Err(match self.pending_failure(&n) {
+                            Some(reason) => NeedError::Failed { name: n, reason },
+                            None => NeedError::Manager(e.to_string()),
+                        });
+                    }
                 }
                 n
             }
@@ -918,8 +934,14 @@ impl Manager {
                         reason: s.last_failure,
                     });
                 }
-                // Pending: another caller's launch is in flight; the deadline bounds the wait.
-                State::Pending | State::Starting | State::Loading => {}
+                State::Pending => {
+                    // A host-side launch failure leaves it Pending with the reason recorded.
+                    if let Some(reason) = self.pending_failure(&name) {
+                        return Err(NeedError::Failed { name, reason });
+                    }
+                    // Otherwise another caller's launch is in flight; the deadline bounds the wait.
+                }
+                State::Starting | State::Loading => {}
             }
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
             if left.is_zero() {

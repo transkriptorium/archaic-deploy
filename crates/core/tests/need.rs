@@ -387,3 +387,21 @@ async fn ensure_leased_on_a_ready_one_holds_it_up() {
     assert_eq!(st(&r).state, State::Ready);
     drop(lease);
 }
+
+#[tokio::test(start_paused = true)]
+async fn host_launch_failure_is_reported_to_every_caller_at_once() {
+    let r = rig();
+    r.mgr.deploy(dep("qwen", 8300, "on_demand")).await.unwrap();
+    r.mgr.stop(&n("qwen")).await.unwrap();
+    r.host.set_down(true);
+    let want = need(None, None);
+    let t0 = tokio::time::Instant::now();
+    let (a, b) = tokio::join!(r.mgr.ensure(&want, WAIT), r.mgr.ensure(&want, WAIT));
+    for e in [a.unwrap_err(), b.unwrap_err()] {
+        assert!(
+            matches!(&e, NeedError::Failed { reason, .. } if reason.contains("down")),
+            "{e:?}"
+        );
+    }
+    assert!(t0.elapsed() < Duration::from_secs(60));
+}
