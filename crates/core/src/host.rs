@@ -21,7 +21,7 @@ pub struct ManagedContainer {
     pub state: ContainerState,
 }
 
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
 pub enum HostError {
     #[error("host unreachable: {0}")]
     Unreachable(String),

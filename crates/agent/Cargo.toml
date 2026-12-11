@@ -8,6 +8,18 @@ repository.workspace = true
 [dependencies]
 archaic-deploy-core = { path = "../core" }
 archaic-deploy-docker = { path = "../docker" }
+async-trait.workspace = true
+axum.workspace = true
+clap.workspace = true
+nvml-wrapper.workspace = true
+serde.workspace = true
+subtle.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+http-body-util.workspace = true
+serde_json.workspace = true
+tower.workspace = true
 
 [[bin]]
 name = "archaic-deploy-agent"

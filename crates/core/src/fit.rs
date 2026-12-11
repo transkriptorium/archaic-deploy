@@ -5,14 +5,14 @@ use std::fmt;
 
 use crate::types::{Deployment, Settings};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct GpuHolder {
     pub pid: Option<u32>,
     pub name: String,
     pub used_mib: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct GpuInfo {
     pub index: u32,
     pub total_mib: u64,
