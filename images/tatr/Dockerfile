@@ -8,6 +8,11 @@ ENV PATH=/opt/venv/bin:$PATH PRINTAIC_ROOT=/data HOME=/tmp
 ENV HF_HOME=/data/models/hf HF_HUB_OFFLINE=1
 COPY models /app/models
 # The scripts bind loopback; inside the container they must listen on all interfaces.
-RUN sed -i "s/'127.0.0.1'/'0.0.0.0'/" /app/models/bne/services/tatr_service.py
+RUN sed -i "s/'127.0.0.1'/'0.0.0.0'/" /app/models/bne/services/tatr_service.py && grep -q "0.0.0.0" /app/models/bne/services/tatr_service.py
+ARG UID=1000
+ARG GID=1000
+# -o: the Ubuntu bases already own 1000. The mounted /data must be writable by this UID.
+RUN groupadd -o -g ${GID} svc && useradd -o -u ${UID} -g ${GID} -M -s /usr/sbin/nologin svc
+USER ${UID}:${GID}
 ENTRYPOINT ["python", "-I", "/app/models/bne/services/tatr_service.py"]
 CMD ["8000"]

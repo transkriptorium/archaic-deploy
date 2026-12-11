@@ -21,6 +21,14 @@ layout and tatr may mount it read-only. Environment: `PERO_RSS_MAX_GB` (pero, de
 service restarts itself above it), `MALLOC_ARENA_MAX=2` is set by the service itself. tatr takes an
 optional second argument (a different Hugging Face repo).
 
+The images run as a non-root user `svc` (UID/GID 1000; override with `--build-arg UID=... --build-arg GID=...`).
+The host's `bne/` directory under the mount must be writable by that UID, or pero cannot create its scratch directory.
+layout's `/data` mount is read-only in the examples; if PaddleX writes cache metadata there, make it
+writable (to be confirmed on the first GPU run). The images do not unset `LD_LIBRARY_PATH`: the CUDA base images need it.
+
+`models/SOURCE` records the archaic-recipes commit the scripts were copied from; `sync-models.sh <checkout>` diffs
+them against a checkout, and `--apply` recopies them and updates `SOURCE`.
+
 ## Build and push
 
 The build context is this directory. The GPU stack is not needed to build, but a GPU and the

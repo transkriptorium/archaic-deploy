@@ -65,6 +65,8 @@ deployments:
   # - name: tatr
   #   service: tatr
   #   image: "ghcr.io/transkriptorium/archaic-deploy-tatr@sha256:REPLACE_AT_RELEASE"
-  #   settings: {gpu_memory_mib: 2000}
+  #   settings:
+  #     gpu_memory_mib: 2000
+  #     mounts: [{host_path: /srv/printaic, container_path: /data, read_only: true}]
   #   placement: {host: gpu1, gpu: 0, port: 8502, bind: 10.0.0.5}
   #   policy: {kind: on_demand, idle_stop_minutes: 30}

@@ -67,3 +67,13 @@ fn images_lock_lists_every_dockerfile() {
     }
     assert_eq!(rows.len(), 3);
 }
+
+#[test]
+fn models_source_is_a_commit_sha() {
+    let s = fs::read_to_string(images_dir().join("models/SOURCE")).unwrap();
+    let s = s.trim();
+    assert!(
+        s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()),
+        "SOURCE: {s}"
+    );
+}
