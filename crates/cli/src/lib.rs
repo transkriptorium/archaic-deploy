@@ -1,5 +1,5 @@
 //! The `archaic-deploy` command line. `run` is the whole program, so tests call it directly.
-//! Output and error messages both go to `out`; keys are never printed.
+//! Results go to `out`, errors and usage errors to `err`; keys are never printed.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -39,6 +39,9 @@ enum Cmd {
     /// Start the named deployments (all always_on by default) and wait until each is ready or failed.
     Up {
         names: Vec<String>,
+        /// Give up waiting after this many seconds.
+        #[arg(long, default_value_t = 1200)]
+        wait_secs: u64,
     },
     /// One row per deployment.
     Ls,
@@ -275,7 +278,14 @@ async fn backend(cli: &Cli, file: Option<&DeploymentsFile>) -> R<Backend> {
 }
 
 /// Polls until every target is ready or failed; true when all are ready.
-async fn wait_all(b: &Backend, names: &[String], poll: Duration, out: &mut dyn Write) -> R<bool> {
+async fn wait_all(
+    b: &Backend,
+    names: &[String],
+    poll: Duration,
+    limit: Duration,
+    out: &mut dyn Write,
+) -> R<bool> {
+    let deadline = tokio::time::Instant::now() + limit;
     let mut seen: BTreeMap<String, State> = BTreeMap::new();
     loop {
         b.tick().await;
@@ -295,18 +305,33 @@ async fn wait_all(b: &Backend, names: &[String], poll: Duration, out: &mut dyn W
                     .unwrap_or_default();
                 let _ = writeln!(out, "{n}: {}{why}", state_str(s.state));
             }
+            if s.state == State::Stopped {
+                return Err(format!("{n} is stopped"));
+            }
             done &= matches!(s.state, State::Ready | State::Failed);
             ready &= s.state == State::Ready;
         }
         if done {
             return Ok(ready);
         }
+        if tokio::time::Instant::now() >= deadline {
+            let stuck: Vec<String> = seen
+                .iter()
+                .filter(|(_, s)| !matches!(s, State::Ready | State::Failed))
+                .map(|(n, s)| format!("{n} ({})", state_str(*s)))
+                .collect();
+            return Err(format!(
+                "gave up after {}s waiting for: {}",
+                limit.as_secs(),
+                stuck.join(", ")
+            ));
+        }
         tokio::time::sleep(poll).await;
     }
 }
 
 async fn exec(cli: &Cli, out: &mut dyn Write) -> R<i32> {
-    let poll = Duration::from_millis(cli.poll_ms);
+    let poll = Duration::from_millis(cli.poll_ms.max(50));
     // Same validation as the server applies, before anything is touched.
     let file = match (&cli.cmd, &cli.server) {
         (Cmd::Check | Cmd::Up { .. }, _) | (_, None) => Some(load(&cli.file)?),
@@ -324,7 +349,7 @@ async fn exec(cli: &Cli, out: &mut dyn Write) -> R<i32> {
             )
             .map_err(w)?;
         }
-        Cmd::Up { names } => {
+        Cmd::Up { names, wait_secs } => {
             let f = file.unwrap();
             let targets: Vec<String> = if names.is_empty() {
                 f.deployments
@@ -349,11 +374,13 @@ async fn exec(cli: &Cli, out: &mut dyn Write) -> R<i32> {
                     b.act(n, "start").await?;
                 }
             }
-            return Ok(if wait_all(&b, &targets, poll, out).await? {
-                0
-            } else {
-                1
-            });
+            return Ok(
+                if wait_all(&b, &targets, poll, Duration::from_secs(*wait_secs), out).await? {
+                    0
+                } else {
+                    1
+                },
+            );
         }
         Cmd::Ls => {
             let rows = backend(cli, file.as_ref()).await?.list().await?;
@@ -431,18 +458,23 @@ async fn exec(cli: &Cli, out: &mut dyn Write) -> R<i32> {
 }
 
 /// Exit codes: 0 ok, 1 error, 2 usage.
-pub async fn run(args: Vec<String>, out: &mut dyn Write) -> i32 {
+pub async fn run(args: Vec<String>, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let cli = match Cli::try_parse_from(args) {
         Ok(c) => c,
         Err(e) => {
-            let _ = write!(out, "{e}");
-            return if e.use_stderr() { 2 } else { 0 };
+            return if e.use_stderr() {
+                let _ = write!(err, "{e}");
+                2
+            } else {
+                let _ = write!(out, "{e}");
+                0
+            };
         }
     };
     match exec(&cli, out).await {
         Ok(code) => code,
         Err(e) => {
-            let _ = writeln!(out, "error: {e}");
+            let _ = writeln!(err, "error: {e}");
             1
         }
     }

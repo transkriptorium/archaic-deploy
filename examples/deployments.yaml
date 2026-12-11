@@ -6,6 +6,9 @@ hosts:
   here:
     kind: local
 
+# GPU budget, assuming one 48 GB card (49152 MiB) on gpu1, index 0:
+#   vLLM at 0.55 reserves about 27000 MiB; layout 3000 + three PERO at 2500 each = 10500 MiB.
+#   Total about 37500 MiB, leaving about 11600 MiB free. On a 24 GB card the vLLM share must drop.
 deployments:
   - name: qwen-vl
     service: vllm

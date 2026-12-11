@@ -38,13 +38,26 @@ async fn serve() -> (String, Mock) {
         rows: Arc::new(Mutex::new(vec![
             row("qwen-vl", "stopped", None),
             row("layout", "failed", Some("out of memory")),
+            row("slow", "starting", None),
+            row("idle", "stopped", None),
         ])),
         log: Arc::default(),
     };
     let app = Router::new()
         .route(
             "/v1/deployments",
-            get(|State(m): State<Mock>| async move { Json(m.rows.lock().unwrap().clone()) }),
+            get(|State(m): State<Mock>| async move {
+                // A starting deployment is ready by the next poll; `slow` never is.
+                let mut rows = m.rows.lock().unwrap();
+                let seen = rows.clone();
+                for r in rows
+                    .iter_mut()
+                    .filter(|r| r["state"] == "starting" && r["name"] != "slow")
+                {
+                    r["state"] = json!("ready");
+                }
+                Json(seen)
+            }),
         )
         .route(
             "/v1/deployments/{n}",
@@ -63,10 +76,12 @@ async fn serve() -> (String, Mock) {
             "/v1/deployments/{n}/start",
             post(|State(m): State<Mock>, Path(n): Path<String>| async move {
                 m.log.lock().unwrap().push(format!("start {n}"));
-                Json(if n == "layout" {
+                Json(if n == "idle" {
+                    m.set(&n, "stopped", None)
+                } else if n == "layout" {
                     m.set(&n, "failed", Some("out of memory"))
                 } else {
-                    m.set(&n, "ready", None)
+                    m.set(&n, "starting", None)
                 })
             }),
         )
@@ -103,6 +118,12 @@ fn key_file() -> &'static str {
 }
 
 async fn cli(url: &str, args: &[&str]) -> (i32, String) {
+    let (code, out, err) = cli3(url, args).await;
+    (code, out + &err)
+}
+
+/// Exit code, stdout, stderr.
+async fn cli3(url: &str, args: &[&str]) -> (i32, String, String) {
     let mut a: Vec<String> = [
         "archaic-deploy",
         "--server",
@@ -115,11 +136,14 @@ async fn cli(url: &str, args: &[&str]) -> (i32, String) {
     .map(String::from)
     .into();
     a.extend(args.iter().map(|s| s.to_string()));
-    let mut out = Vec::new();
-    let code = archaic_deploy_cli::run(a, &mut out).await;
-    let out = String::from_utf8(out).unwrap();
-    assert!(!out.contains(KEY));
-    (code, out)
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = archaic_deploy_cli::run(a, &mut out, &mut err).await;
+    let (out, err) = (
+        String::from_utf8(out).unwrap(),
+        String::from_utf8(err).unwrap(),
+    );
+    assert!(!out.contains(KEY) && !err.contains(KEY));
+    (code, out, err)
 }
 
 async fn local(args: &[&str]) -> (i32, String) {
@@ -128,10 +152,11 @@ async fn local(args: &[&str]) -> (i32, String) {
         .chain(args.iter().copied())
         .map(String::from)
         .collect();
-    let mut out = Vec::new();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = archaic_deploy_cli::run(a, &mut out, &mut err).await;
     (
-        archaic_deploy_cli::run(a, &mut out).await,
-        String::from_utf8(out).unwrap(),
+        code,
+        String::from_utf8(out).unwrap() + &String::from_utf8(err).unwrap(),
     )
 }
 
@@ -167,7 +192,7 @@ async fn ls_remote_prints_a_row_per_deployment() {
     let (url, _) = serve().await;
     let (code, out) = cli(&url, &["ls"]).await;
     assert_eq!(code, 0);
-    assert_eq!(out.lines().count(), 3, "{out}");
+    assert_eq!(out.lines().count(), 5, "{out}");
     assert!(out.contains("qwen-vl") && out.contains("out of memory"));
 }
 
@@ -211,4 +236,55 @@ async fn up_exits_nonzero_if_a_deployment_fails() {
     assert_eq!(code, 1);
     assert!(out.contains("layout: failed: out of memory"), "{out}");
     assert!(m.log.lock().unwrap().contains(&"start layout".to_string()));
+}
+
+#[tokio::test]
+async fn an_error_writes_nothing_to_stdout() {
+    let (url, _) = serve().await;
+    let (code, out, err) = cli3(&url, &["url", "layout"]).await;
+    assert_eq!((code, out.as_str()), (1, ""));
+    assert!(err.starts_with("error: ") && err.contains("out of memory"));
+}
+
+/// The example file with its `layout` deployment renamed, so it can name a mock-only row.
+fn file_naming(name: &str) -> String {
+    let yaml = std::fs::read_to_string(EXAMPLE)
+        .unwrap()
+        .replace("name: layout", &format!("name: {name}"));
+    let p = std::env::temp_dir().join(format!(
+        "archaic-deploy-cli-{name}-{}.yaml",
+        std::process::id()
+    ));
+    std::fs::write(&p, yaml).unwrap();
+    p.display().to_string()
+}
+
+#[tokio::test]
+async fn up_gives_up_and_names_the_stuck_deployment() {
+    let (url, _) = serve().await;
+    let (code, out) = cli(
+        &url,
+        &[
+            "--file",
+            &file_naming("slow"),
+            "up",
+            "--wait-secs",
+            "1",
+            "slow",
+        ],
+    )
+    .await;
+    assert_eq!(code, 1);
+    assert!(
+        out.contains("gave up after 1s") && out.contains("slow (starting)"),
+        "{out}"
+    );
+}
+
+#[tokio::test]
+async fn up_ends_with_an_error_when_a_target_stays_stopped() {
+    let (url, _) = serve().await;
+    let (code, out) = cli(&url, &["--file", &file_naming("idle"), "up", "idle"]).await;
+    assert_eq!(code, 1);
+    assert!(out.contains("idle is stopped"), "{out}");
 }
