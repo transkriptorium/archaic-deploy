@@ -1,0 +1,82 @@
+use archaic_deploy_core::*;
+
+fn dep(service: &str, settings: &str) -> Deployment {
+    let y = format!(
+        "hosts:\n  here: {{kind: local}}\ndeployments:\n  - {{name: d, service: {service}, image: \"v/v:1\", settings: {settings}, \
+         placement: {{host: here, gpu: 1, port: 8300, bind: 127.0.0.1}}, policy: always_on}}\n"
+    );
+    DeploymentsFile::from_yaml(&y)
+        .unwrap()
+        .deployments
+        .remove(0)
+}
+
+const VLLM: &str = "{model: Qwen/Qwen3-VL-8B-Instruct, max_model_len: 49152, gpu_memory_utilization: 0.55, limit_mm_per_prompt: {image: 1}}";
+
+#[test]
+fn vllm_args_match_supervise() {
+    let s = container_spec(&dep("vllm", VLLM));
+    assert_eq!(
+        s.args,
+        [
+            "--model",
+            "Qwen/Qwen3-VL-8B-Instruct",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "8000",
+            "--max-model-len",
+            "49152",
+            "--gpu-memory-utilization",
+            "0.55",
+            "--max-num-seqs",
+            "256",
+            "--limit-mm-per-prompt",
+            "{\"image\":1}",
+            "--generation-config",
+            "vllm"
+        ]
+    );
+}
+
+#[test]
+fn mnbt_only_when_set() {
+    let with = VLLM.replace("limit_mm", "max_num_batched_tokens: 8192, limit_mm");
+    let a = container_spec(&dep("vllm", &with)).args;
+    let i = a
+        .iter()
+        .position(|x| x == "--max-num-batched-tokens")
+        .unwrap();
+    assert_eq!(a[i + 1], "8192");
+    assert_eq!(a[i + 2], "--limit-mm-per-prompt");
+    assert!(
+        !container_spec(&dep("vllm", VLLM))
+            .args
+            .contains(&"--max-num-batched-tokens".to_string())
+    );
+}
+
+#[test]
+fn pero_args_start_with_the_port() {
+    let s = container_spec(&dep(
+        "pero",
+        "{gpu_memory_mib: 2000, args: [--x], env: {A: b}, mounts: [{host_path: /h, container_path: /models}]}",
+    ));
+    assert_eq!(s.args, ["8000", "--x"]);
+    assert_eq!(s.env["A"], "b");
+    assert_eq!(s.mounts.len(), 1);
+}
+
+#[test]
+fn publish_uses_bind_and_port() {
+    let s = container_spec(&dep("vllm", VLLM));
+    assert_eq!(s.publish, Some(("127.0.0.1".parse().unwrap(), 8300, 8000)));
+    assert_eq!(s.gpu, 1);
+}
+
+#[test]
+fn label_and_name() {
+    let s = container_spec(&dep("vllm", VLLM));
+    assert_eq!(s.name, "archaic-deploy-d");
+    assert_eq!(s.labels[LABEL_DEPLOYMENT], "d");
+}

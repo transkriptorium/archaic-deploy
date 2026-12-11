@@ -1,0 +1,75 @@
+use std::collections::BTreeMap;
+use std::net::IpAddr;
+
+use serde::{Deserialize, Serialize};
+
+use crate::{Deployment, Mount, Settings};
+
+pub const LABEL_DEPLOYMENT: &str = "archaic-deploy.deployment";
+pub const CONTAINER_PORT: u16 = 8000;
+
+/// The agent's wire body. `publish` is (bind, host port, container port).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContainerSpec {
+    pub name: String,
+    pub image: String,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub labels: BTreeMap<String, String>,
+    pub publish: Option<(IpAddr, u16, u16)>,
+    pub gpu: u32,
+    pub mounts: Vec<Mount>,
+}
+
+pub fn container_spec(d: &Deployment) -> ContainerSpec {
+    let port = CONTAINER_PORT.to_string();
+    let (args, env, mounts) = match &d.settings {
+        Settings::Vllm(v) => {
+            let mut a: Vec<String> = [
+                "--model",
+                v.model.as_ref(),
+                "--host",
+                "0.0.0.0",
+                "--port",
+                &port,
+                "--max-model-len",
+                &v.max_model_len.to_string(),
+                "--gpu-memory-utilization",
+                &v.gpu_memory_utilization.to_string(),
+                "--max-num-seqs",
+                &v.max_num_seqs.to_string(),
+            ]
+            .map(String::from)
+            .into();
+            if let Some(n) = v.max_num_batched_tokens {
+                a.extend(["--max-num-batched-tokens".into(), n.to_string()]);
+            }
+            if !v.limit_mm_per_prompt.is_empty() {
+                let json = serde_json::to_string(&v.limit_mm_per_prompt).expect("string keys");
+                a.extend(["--limit-mm-per-prompt".into(), json]);
+            }
+            a.extend(["--generation-config".into(), "vllm".into()]);
+            a.extend(v.extra_args.iter().cloned());
+            (a, v.env.clone(), Vec::new())
+        }
+        Settings::Service(s) => {
+            let mut a = vec![port];
+            a.extend(s.args.iter().cloned());
+            (a, s.env.clone(), s.mounts.clone())
+        }
+    };
+    ContainerSpec {
+        name: format!("archaic-deploy-{}", d.name),
+        image: d.image.to_string(),
+        args,
+        env,
+        labels: BTreeMap::from([(LABEL_DEPLOYMENT.to_string(), d.name.to_string())]),
+        publish: Some((
+            d.placement.bind.ip(),
+            d.placement.port.into_inner(),
+            CONTAINER_PORT,
+        )),
+        gpu: d.placement.gpu,
+        mounts,
+    }
+}

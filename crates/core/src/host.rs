@@ -1,0 +1,102 @@
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+use crate::{DeploymentName, GpuInfo, Observed, ServiceKind, spec::ContainerSpec};
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ContainerId(pub String);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ContainerState {
+    Running,
+    Exited { code: i64 },
+    Missing,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagedContainer {
+    pub id: ContainerId,
+    pub deployment: DeploymentName,
+    pub state: ContainerState,
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum HostError {
+    #[error("host unreachable: {0}")]
+    Unreachable(String),
+    #[error("host refused: {0}")]
+    Refused(String),
+    #[error("{0}")]
+    Other(String),
+}
+
+#[async_trait]
+pub trait ContainerRuntime: Send + Sync {
+    async fn start(&self, spec: &ContainerSpec) -> Result<ContainerId, HostError>;
+    async fn stop(&self, id: &ContainerId) -> Result<(), HostError>;
+    async fn state(&self, id: &ContainerId) -> Result<ContainerState, HostError>;
+    async fn logs(&self, id: &ContainerId, tail: usize) -> Result<Vec<String>, HostError>;
+    async fn list_managed(&self) -> Result<Vec<ManagedContainer>, HostError>;
+}
+
+#[async_trait]
+pub trait GpuSource: Send + Sync {
+    async fn gpus(&self) -> Result<Vec<GpuInfo>, HostError>;
+}
+
+pub trait Host: ContainerRuntime + GpuSource {}
+impl<T: ContainerRuntime + GpuSource> Host for T {}
+
+/// A runtime and a GPU source that happen to live on different objects.
+pub struct CombinedHost<R, G> {
+    pub runtime: R,
+    pub gpus: G,
+}
+
+#[async_trait]
+impl<R: ContainerRuntime, G: Send + Sync> ContainerRuntime for CombinedHost<R, G> {
+    async fn start(&self, spec: &ContainerSpec) -> Result<ContainerId, HostError> {
+        self.runtime.start(spec).await
+    }
+    async fn stop(&self, id: &ContainerId) -> Result<(), HostError> {
+        self.runtime.stop(id).await
+    }
+    async fn state(&self, id: &ContainerId) -> Result<ContainerState, HostError> {
+        self.runtime.state(id).await
+    }
+    async fn logs(&self, id: &ContainerId, tail: usize) -> Result<Vec<String>, HostError> {
+        self.runtime.logs(id, tail).await
+    }
+    async fn list_managed(&self) -> Result<Vec<ManagedContainer>, HostError> {
+        self.runtime.list_managed().await
+    }
+}
+
+#[async_trait]
+impl<R: Send + Sync, G: GpuSource> GpuSource for CombinedHost<R, G> {
+    async fn gpus(&self) -> Result<Vec<GpuInfo>, HostError> {
+        self.gpus.gpus().await
+    }
+}
+
+/// Never errors: no answer is `None` in `Observed`.
+#[async_trait]
+pub trait Probe: Send + Sync {
+    async fn probe(&self, base: &Url, kind: ServiceKind) -> Observed;
+}
+
+pub trait Clock: Send + Sync {
+    /// Unix seconds.
+    fn now(&self) -> u64;
+}
+
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs())
+    }
+}
