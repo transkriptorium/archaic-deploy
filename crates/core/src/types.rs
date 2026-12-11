@@ -1,0 +1,243 @@
+use std::collections::BTreeMap;
+use std::net::IpAddr;
+use std::num::NonZeroU32;
+
+use nutype::nutype;
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+use crate::config::ConfigError;
+
+fn valid_name(s: &str) -> bool {
+    let mut chars = s.chars();
+    let ok =
+        |c: char, dash: bool| c.is_ascii_lowercase() || c.is_ascii_digit() || (dash && c == '-');
+    s.len() <= 63 && chars.next().is_some_and(|c| ok(c, false)) && chars.all(|c| ok(c, true))
+}
+
+#[nutype(
+    validate(greater_or_equal = 1024),
+    derive(
+        Debug,
+        Clone,
+        Copy,
+        PartialEq,
+        Eq,
+        Hash,
+        PartialOrd,
+        Ord,
+        Display,
+        AsRef,
+        Serialize,
+        Deserialize
+    )
+)]
+pub struct Port(u16);
+
+#[nutype(validate(finite, predicate = |v| *v > 0.0 && *v <= 1.0), derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Display, AsRef, Serialize, Deserialize))]
+pub struct GpuFraction(f32);
+
+#[nutype(
+    validate(greater_or_equal = 1),
+    derive(
+        Debug,
+        Clone,
+        Copy,
+        PartialEq,
+        Eq,
+        Hash,
+        PartialOrd,
+        Ord,
+        Display,
+        AsRef,
+        Serialize,
+        Deserialize
+    )
+)]
+pub struct MaxModelLen(u32);
+
+#[nutype(sanitize(trim), validate(predicate = |s| !s.is_empty() && !s.contains(char::is_whitespace)), derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Display, AsRef, Serialize, Deserialize))]
+pub struct ModelId(String);
+
+#[nutype(validate(predicate = |s| valid_name(s)), derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Display, AsRef, Serialize, Deserialize))]
+pub struct DeploymentName(String);
+
+#[nutype(validate(predicate = |s| valid_name(s)), derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Display, AsRef, Serialize, Deserialize))]
+pub struct HostName(String);
+
+#[nutype(sanitize(trim), validate(predicate = |s| !s.is_empty() && !s.contains(char::is_whitespace)), derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Display, AsRef, Serialize, Deserialize))]
+pub struct ImageRef(String);
+
+/// An address a service may listen on: loopback, RFC1918 or IPv6 unique-local.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "IpAddr", into = "IpAddr")]
+pub struct BindAddr(IpAddr);
+
+impl BindAddr {
+    pub fn new(ip: IpAddr) -> Result<Self, ConfigError> {
+        let ok = match ip {
+            IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
+            IpAddr::V6(v6) => v6.is_loopback() || v6.segments()[0] & 0xfe00 == 0xfc00,
+        };
+        if ok {
+            Ok(Self(ip))
+        } else {
+            Err(ConfigError::BindNotPrivate(ip))
+        }
+    }
+
+    pub fn ip(&self) -> IpAddr {
+        self.0
+    }
+}
+
+impl TryFrom<IpAddr> for BindAddr {
+    type Error = ConfigError;
+    fn try_from(ip: IpAddr) -> Result<Self, ConfigError> {
+        Self::new(ip)
+    }
+}
+
+impl From<BindAddr> for IpAddr {
+    fn from(b: BindAddr) -> IpAddr {
+        b.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ServiceKind {
+    Vllm,
+    Pero,
+    Layout,
+    Tatr,
+}
+
+fn default_max_num_seqs() -> u32 {
+    256
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VllmSettings {
+    pub model: ModelId,
+    pub max_model_len: MaxModelLen,
+    pub gpu_memory_utilization: GpuFraction,
+    #[serde(default = "default_max_num_seqs")]
+    pub max_num_seqs: u32,
+    #[serde(default)]
+    pub max_num_batched_tokens: Option<u32>,
+    #[serde(default)]
+    pub limit_mm_per_prompt: BTreeMap<String, u32>,
+    #[serde(default)]
+    pub extra_args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Mount {
+    pub host_path: String,
+    pub container_path: String,
+    #[serde(default = "default_true")]
+    pub read_only: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceSettings {
+    pub gpu_memory_mib: u32,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub mounts: Vec<Mount>,
+    #[serde(default)]
+    pub model: Option<ModelId>,
+}
+
+/// Which variant applies follows from `Deployment::service`; `from_yaml` checks they agree.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Settings {
+    Vllm(VllmSettings),
+    Service(ServiceSettings),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Placement {
+    pub host: HostName,
+    pub gpu: u32,
+    pub port: Port,
+    pub bind: BindAddr,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyKind {
+    AlwaysOn,
+    OnDemand,
+}
+
+/// Written as `always_on`, or as `{kind: on_demand, idle_stop_minutes: 30}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "PolicyRepr")]
+pub struct Policy {
+    pub kind: PolicyKind,
+    pub idle_stop_minutes: Option<NonZeroU32>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PolicyRepr {
+    Kind(PolicyKind),
+    Full {
+        kind: PolicyKind,
+        idle_stop_minutes: Option<NonZeroU32>,
+    },
+}
+
+impl TryFrom<PolicyRepr> for Policy {
+    type Error = ConfigError;
+    fn try_from(r: PolicyRepr) -> Result<Self, ConfigError> {
+        let (kind, idle_stop_minutes) = match r {
+            PolicyRepr::Kind(kind) => (kind, None),
+            PolicyRepr::Full {
+                kind,
+                idle_stop_minutes,
+            } => (kind, idle_stop_minutes),
+        };
+        if kind == PolicyKind::AlwaysOn && idle_stop_minutes.is_some() {
+            return Err(ConfigError::IdleStopNeedsOnDemand);
+        }
+        Ok(Self {
+            kind,
+            idle_stop_minutes,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Deployment {
+    pub name: DeploymentName,
+    pub service: ServiceKind,
+    pub image: ImageRef,
+    pub settings: Settings,
+    pub placement: Placement,
+    pub policy: Policy,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
+pub enum HostSpec {
+    Local,
+    Agent { url: Url, key_env: String },
+}

@@ -1,0 +1,20 @@
+hosts:
+  gpu1:
+    kind: agent
+    url: "http://10.0.0.5:7070"
+    key_env: ARCHAIC_DEPLOY_KEY_GPU1
+  here:
+    kind: local
+
+deployments:
+  - name: qwen-vl
+    service: vllm
+    image: "vllm/vllm-openai:v0.11.0"
+    settings:
+      model: Qwen/Qwen3-VL-8B-Instruct
+      max_model_len: 49152
+      gpu_memory_utilization: 0.55
+      max_num_seqs: 256
+      limit_mm_per_prompt: {image: 1}
+    placement: {host: gpu1, gpu: 0, port: 8300, bind: 10.0.0.5}
+    policy: always_on

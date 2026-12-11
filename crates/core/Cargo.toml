@@ -6,3 +6,8 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+nutype.workspace = true
+serde.workspace = true
+serde_yaml.workspace = true
+thiserror.workspace = true
+url.workspace = true
