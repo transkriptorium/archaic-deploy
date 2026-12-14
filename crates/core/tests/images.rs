@@ -62,7 +62,19 @@ fn images_lock_lists_every_dockerfile() {
             "{name}: lock base digest differs from the Dockerfile"
         );
     }
-    assert_eq!(rows.len(), 3);
+    // Our images match one Dockerfile each; pulled third-party images are pinned as <image> <tag> <digest>.
+    let ours = rows
+        .iter()
+        .filter(|r| r[0].contains("/archaic/deploy-"))
+        .count();
+    assert_eq!(ours, dockerfiles().len());
+    for r in rows.iter().filter(|r| !r[0].contains("/archaic/deploy-")) {
+        assert!(
+            r.len() == 3 && is_digest(r[2]),
+            "{}: want <image> <tag> <digest>",
+            r[0]
+        );
+    }
 }
 
 #[test]
