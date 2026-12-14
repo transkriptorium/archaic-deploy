@@ -7,6 +7,8 @@ COPY pero/requirements.txt /tmp/requirements.txt
 RUN python -m venv /opt/venv && /opt/venv/bin/pip install --no-cache-dir -r /tmp/requirements.txt
 # Fail the build, not the run, on a missing system library (libcuda comes from the NVIDIA runtime).
 RUN ls /opt/venv/lib/python3*/site-packages/torch/lib/libtorch_cpu.so && ! ldd /opt/venv/lib/python3*/site-packages/torch/lib/libtorch_*.so | grep "not found" | grep -v libcuda
+# pero-ocr 0.7.0 iterates a shapely MultiPolygon, which shapely 2 forbids ("'MultiPolygon' object is not iterable", HTTP 500).
+RUN f=$(ls /opt/venv/lib/python3*/site-packages/pero_ocr/layout_engines/cnn_layout_engine.py) && sed -i 's/for poly in region_poly:/for poly in region_poly.geoms:/' "$f" && grep -q "in region_poly.geoms:" "$f"
 ENV PATH=/opt/venv/bin:$PATH PRINTAIC_ROOT=/data HOME=/tmp
 ENV PERO_RSS_MAX_GB=30
 COPY models /app/models

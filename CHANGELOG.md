@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.1
+
+- pero image: pero-ocr 0.7.0 iterates a shapely MultiPolygon, which shapely 2 forbids, so some pages returned HTTP 500 (`'MultiPolygon' object is not iterable`). The Dockerfile now patches it to `.geoms` and fails the build if the patch does not apply; `images/tests/test_pero_multipolygon.py` checks it inside the image. The pero digest in the examples and `images.lock` is updated when the image is published.
+- vLLM: the examples use the official `vllm/vllm-openai:v0.33.0` (CUDA 13.0, runs on a CUDA 13.1 driver), pinned by digest. No image of ours.
+
 ## 0.1.0
 
 First release. The Rust crates are not published to crates.io; depend on them by git tag.
