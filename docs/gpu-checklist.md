@@ -16,7 +16,7 @@ docker build -f tatr/Dockerfile   -t registry.transkriptorium.ai/archaic/deploy-
 
 Expected: each build ends with `naming to registry.transkriptorium.ai/archaic/deploy-<name>:<tag>` and exit status 0. A failed `sed` or `grep -q "0.0.0.0"` line in a build is a bug, report it.
 
-Make `<data>/bne` writable by UID 1000 (`chown 1000:1000 <data>/bne`) and `docker pull vllm/vllm-openai:v0.11.0`.
+Make `<data>/bne` writable by UID 1000 (`chown 1000:1000 <data>/bne`) and `docker pull vllm/vllm-openai:v0.33.0@sha256:d825baf9ce4b1b6bfc5ecc7b79880c7e6748c65a72d697ce3d47607aafa84c6e`.
 
 ## 2. Fill `images/images.lock`
 
@@ -70,7 +70,7 @@ Add to `deployments.yaml` a second vLLM deployment that cannot fit beside the ot
 ```yaml
   - name: qwen-vl-b
     service: vllm
-    image: "vllm/vllm-openai:v0.11.0"
+    image: "vllm/vllm-openai:v0.33.0@sha256:d825baf9ce4b1b6bfc5ecc7b79880c7e6748c65a72d697ce3d47607aafa84c6e"
     settings: {model: Qwen/Qwen3-VL-8B-Instruct, max_model_len: 8192, gpu_memory_utilization: 0.40}
     placement: {host: gpu1, gpu: 0, port: 8310, bind: <ip>}
     policy: {kind: on_demand}

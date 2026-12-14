@@ -12,7 +12,7 @@ hosts:
 deployments:
   - name: qwen-vl
     service: vllm
-    image: "vllm/vllm-openai:v0.11.0"
+    image: "vllm/vllm-openai:v0.33.0@sha256:d825baf9ce4b1b6bfc5ecc7b79880c7e6748c65a72d697ce3d47607aafa84c6e"
     settings:
       model: Qwen/Qwen3-VL-8B-Instruct
       max_model_len: 49152
