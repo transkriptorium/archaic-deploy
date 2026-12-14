@@ -36,7 +36,7 @@ deployments:
 
   - name: pero-8401
     service: pero
-    image: "registry.transkriptorium.ai/archaic/deploy-pero@sha256:54a4a3518a761e1c002c74acc022b2325358d8315f4d2ee648625eeb1c681f56"
+    image: "registry.transkriptorium.ai/archaic/deploy-pero@sha256:d3ad1cc23f87f03ee487b99e9585059f910609a258f8ab22388534af929bb884"
     settings:
       gpu_memory_mib: 2500
       mounts: [{host_path: /srv/printaic, container_path: /data, read_only: false}]
@@ -45,7 +45,7 @@ deployments:
 
   - name: pero-8402
     service: pero
-    image: "registry.transkriptorium.ai/archaic/deploy-pero@sha256:54a4a3518a761e1c002c74acc022b2325358d8315f4d2ee648625eeb1c681f56"
+    image: "registry.transkriptorium.ai/archaic/deploy-pero@sha256:d3ad1cc23f87f03ee487b99e9585059f910609a258f8ab22388534af929bb884"
     settings:
       gpu_memory_mib: 2500
       mounts: [{host_path: /srv/printaic, container_path: /data, read_only: false}]
@@ -54,7 +54,7 @@ deployments:
 
   - name: pero-8403
     service: pero
-    image: "registry.transkriptorium.ai/archaic/deploy-pero@sha256:54a4a3518a761e1c002c74acc022b2325358d8315f4d2ee648625eeb1c681f56"
+    image: "registry.transkriptorium.ai/archaic/deploy-pero@sha256:d3ad1cc23f87f03ee487b99e9585059f910609a258f8ab22388534af929bb884"
     settings:
       gpu_memory_mib: 2500
       mounts: [{host_path: /srv/printaic, container_path: /data, read_only: false}]
