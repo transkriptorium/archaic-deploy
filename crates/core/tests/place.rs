@@ -14,9 +14,9 @@ fn cat(entries: &str) -> Catalogue {
     Catalogue::from_yaml(&format!("vllm:\n{entries}")).unwrap()
 }
 
-fn vllm(model: &str, tiers: &str, replicas: u32, policy: &str, extra: &str) -> String {
+fn vllm(model: &str, tiers: &str, replicas: u32, _policy: &str, extra: &str) -> String {
     format!(
-        "  {model}:\n    image: \"v/v:1@{D}\"\n    default_max_model_len: 4096\n    fractions: {tiers}\n    replicas: {replicas}\n    policy: {policy}\n{extra}"
+        "  {model}:\n    image: \"v/v:1@{D}\"\n    default_max_model_len: 4096\n    fractions: {tiers}\n    replicas: {replicas}\n{extra}"
     )
 }
 
