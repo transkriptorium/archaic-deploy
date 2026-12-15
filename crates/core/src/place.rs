@@ -135,7 +135,7 @@ fn pick(cards: &[Card], w: &Wanted, ok: &dyn Fn(&Card) -> bool) -> Option<usize>
     best.map(|(i, _)| i)
 }
 
-/// (smallest request, largest room) over the eligible cards a tier applies to.
+/// (need, room) of the eligible card with the smallest positive shortfall.
 fn shortfall(
     cards: &[Card],
     w: &Wanted,
@@ -146,19 +146,25 @@ fn shortfall(
     if it.peek().is_none() {
         return Err(PlaceError::NoCards { name });
     }
-    let (mut need, mut best) = (u64::MAX, 0);
+    let mut best: Option<(u64, u64)> = None;
+    let mut tier = false;
     for c in it {
-        if let Some(r) = want(w, c.total) {
-            need = need.min(r);
-            best = best.max(c.room(w.service == ServiceKind::Vllm));
+        if let Some(need) = want(w, c.total) {
+            tier = true;
+            let room = c.room(w.service == ServiceKind::Vllm);
+            if need > room && best.is_none_or(|(n, r)| need - room < n - r) {
+                best = Some((need, room));
+            }
         }
     }
-    match (need, &w.model) {
-        (u64::MAX, Some(model)) => Err(PlaceError::NoTier {
+    match (best, &w.model) {
+        (Some(b), _) => Ok(b),
+        (None, Some(model)) if !tier => Err(PlaceError::NoTier {
             name,
             model: model.clone(),
         }),
-        _ => Ok((need, best)),
+        // Not reached when a pick failed: some tier card is short.
+        (None, _) => Err(PlaceError::NoCards { name }),
     }
 }
 
@@ -293,7 +299,17 @@ pub fn place(
             return Err(PlaceError::PinConflict {
                 name: wanted[i].name.clone(),
                 host: p.host.clone(),
-                reason: format!("port {port} is pinned twice"),
+                reason: {
+                    let n = pins
+                        .iter()
+                        .filter(|q| q.is_some_and(|q| std::ptr::eq(q, *p)))
+                        .count();
+                    if n > 1 {
+                        format!("pin with port matches {n} replicas; add replica:")
+                    } else {
+                        format!("port {port} is pinned twice")
+                    }
+                },
             });
         }
     }
@@ -325,60 +341,66 @@ pub fn place(
         put(&mut cards, &mut used, &mut at, i, c, port);
     }
 
-    // Keep what runs now where it still fits.
-    for &i in &order {
-        let w = &wanted[i];
-        if at[i].is_some() {
-            continue;
+    // Always-on is settled (kept, then fitted) before on-demand, so a re-plan
+    // cannot fail where a fresh plan passes.
+    for class in [true, false] {
+        // Keep what runs now where it still fits.
+        for &i in order.iter().filter(|&&i| is_always(&wanted[i]) == class) {
+            let w = &wanted[i];
+            if at[i].is_some() {
+                continue;
+            }
+            let Some(cur) = current
+                .iter()
+                .find(|d| d.name == w.name && d.service == w.service)
+            else {
+                continue;
+            };
+            let p = &cur.placement;
+            let Some(c) = cards
+                .iter()
+                .position(|c| c.host == p.host && c.gpu == p.gpu)
+            else {
+                continue;
+            };
+            let in_range = fleet
+                .hosts
+                .get(&p.host)
+                .is_some_and(|h| h.ports.from <= p.port && p.port <= h.ports.to);
+            let taken = used.get(&p.host).is_some_and(|s| s.contains(&p.port));
+            let room = cards[c].room(w.service == ServiceKind::Vllm);
+            if in_range && !taken && want(w, cards[c].total).is_some_and(|r| r <= room) {
+                put(&mut cards, &mut used, &mut at, i, c, p.port);
+            }
         }
-        let Some(cur) = current
-            .iter()
-            .find(|d| d.name == w.name && d.service == w.service)
-        else {
-            continue;
-        };
-        let p = &cur.placement;
-        let Some(c) = cards
-            .iter()
-            .position(|c| c.host == p.host && c.gpu == p.gpu)
-        else {
-            continue;
-        };
-        let in_range = fleet
-            .hosts
-            .get(&p.host)
-            .is_some_and(|h| h.ports.from <= p.port && p.port <= h.ports.to);
-        let taken = used.get(&p.host).is_some_and(|s| s.contains(&p.port));
-        let room = cards[c].room(w.service == ServiceKind::Vllm);
-        if in_range && !taken && want(w, cards[c].total).is_some_and(|r| r <= room) {
-            put(&mut cards, &mut used, &mut at, i, c, p.port);
-        }
-    }
 
-    // First-fit decreasing: always-on before on-demand, largest request first.
-    let mut rest: Vec<usize> = order.iter().copied().filter(|&i| at[i].is_none()).collect();
-    let biggest = |i: usize| {
-        cards
+        // First-fit decreasing: always-on before on-demand, largest request first.
+        let mut rest: Vec<usize> = order
             .iter()
-            .filter_map(|c| want(&wanted[i], c.total))
-            .max()
-            .unwrap_or(0)
-    };
-    rest.sort_by_key(|&i| (!is_always(&wanted[i]), Reverse(biggest(i))));
-    for i in rest {
-        let w = &wanted[i];
-        let Some(c) = pick(&cards, w, &|_| true) else {
-            return Err(fits_error(&cards, w));
+            .copied()
+            .filter(|&i| at[i].is_none() && is_always(&wanted[i]) == class)
+            .collect();
+        let biggest = |i: usize| {
+            cards
+                .iter()
+                .filter_map(|c| want(&wanted[i], c.total))
+                .max()
+                .unwrap_or(0)
         };
-        let host = cards[c].host.clone();
-        let port =
-            lowest_free(fleet, &host, used.entry(host.clone()).or_default()).ok_or_else(|| {
-                PlaceError::PortsExhausted {
+        rest.sort_by_key(|&i| (!is_always(&wanted[i]), Reverse(biggest(i))));
+        for i in rest {
+            let w = &wanted[i];
+            let Some(c) = pick(&cards, w, &|_| true) else {
+                return Err(fits_error(&cards, w));
+            };
+            let host = cards[c].host.clone();
+            let port = lowest_free(fleet, &host, used.entry(host.clone()).or_default())
+                .ok_or_else(|| PlaceError::PortsExhausted {
                     name: w.name.clone(),
                     host,
-                }
-            })?;
-        put(&mut cards, &mut used, &mut at, i, c, port);
+                })?;
+            put(&mut cards, &mut used, &mut at, i, c, port);
+        }
     }
 
     // On-demand is not reserved, but it must be able to start beside the always-on set.

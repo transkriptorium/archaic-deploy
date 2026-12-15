@@ -378,3 +378,125 @@ fn ports_come_from_the_host_range_and_mounts_stay_in_roots() {
     ));
     assert!(place(&want(&c, &f, &[("org/a", None)]), &f, &[]).is_ok());
 }
+
+#[test]
+fn shortfall_is_reported_for_one_card() {
+    // Card A: need 900 (tier 0.9), room 100 after an always-on 0.9... use two cards of
+    // different size and a tier per size, so need differs per card.
+    let f = fleet(
+        "{index: 0, total_mib: 1000}, {index: 1, total_mib: 4000}",
+        "",
+    );
+    let c = cat(&(vllm(
+        "org/a",
+        "[{min_card_mib: 1, fraction: 0.875}]",
+        1,
+        "always_on",
+        "",
+    ) + &vllm(
+        "org/b",
+        "[{min_card_mib: 1, fraction: 0.5}, {min_card_mib: 4000, fraction: 0.75}]",
+        1,
+        "always_on",
+        "",
+    ) + &vllm(
+        "org/c",
+        "[{min_card_mib: 1, fraction: 0.5}, {min_card_mib: 4000, fraction: 0.75}]",
+        1,
+        "always_on",
+        "",
+    )));
+    // a takes card 0 (875, room 125); b first-fits card 1 (3000, room 1000); c: card 0 needs 500
+    // with room 125 (short 375), card 1 needs 3000 with room 1000 (short 2000).
+    let w = want(&c, &f, &[("org/a", None), ("org/b", None), ("org/c", None)]);
+    match place(&w, &f, &[]) {
+        Err(PlaceError::DoesNotFit {
+            name,
+            needs_mib,
+            best_remaining_mib,
+            short_by_mib,
+        }) => {
+            assert!(name.as_ref().contains("-c-"));
+            assert_eq!(
+                (needs_mib, best_remaining_mib, short_by_mib),
+                (500, 125, 375)
+            );
+        }
+        e => panic!("{e:?}"),
+    }
+}
+
+#[test]
+fn replan_with_on_demand_running_still_fits_always_on() {
+    let f = fleet(
+        "{index: 0, total_mib: 1000}, {index: 1, total_mib: 1000}",
+        OD,
+    );
+    let c = cat(&(vllm(
+        "org/a",
+        "[{min_card_mib: 1, fraction: 0.75}]",
+        1,
+        "always_on",
+        "",
+    ) + &vllm(
+        "org/b",
+        "[{min_card_mib: 1, fraction: 0.25}]",
+        1,
+        "on_demand",
+        "",
+    ) + &vllm(
+        "org/d",
+        "[{min_card_mib: 1, fraction: 0.5}]",
+        1,
+        "always_on",
+        "",
+    ) + &vllm(
+        "org/e",
+        "[{min_card_mib: 1, fraction: 0.5}]",
+        1,
+        "always_on",
+        "",
+    )));
+    let w = want(
+        &c,
+        &f,
+        &[
+            ("org/a", None),
+            ("org/b", None),
+            ("org/d", None),
+            ("org/e", None),
+        ],
+    );
+    let first = place(&w, &f, &[]).unwrap();
+    // b runs on card 1 now, where the always-on set needs the room: it must move, not block.
+    let mut cur = first.deployments.clone();
+    let b = cur
+        .iter_mut()
+        .find(|d| d.name.as_ref().contains("-b-"))
+        .unwrap();
+    b.placement.gpu = 1;
+    b.placement.port = Port::try_new(8305).unwrap();
+    assert_eq!(place(&w, &f, &cur).unwrap(), first);
+}
+
+#[test]
+fn a_port_pin_needs_a_replica_to_say_which() {
+    let f = fleet(
+        "{index: 0, total_mib: 1000}",
+        "pins:\n  - {service: vllm, model: org/a, host: gpu1, port: 8300}\n",
+    );
+    let c = cat(&vllm(
+        "org/a",
+        "[{min_card_mib: 1, fraction: 0.25}]",
+        2,
+        "always_on",
+        "",
+    ));
+    let w = want(&c, &f, &[("org/a", None)]);
+    match place(&w, &f, &[]) {
+        Err(PlaceError::PinConflict { reason, .. }) => {
+            assert_eq!(reason, "pin with port matches 2 replicas; add replica:");
+        }
+        e => panic!("{e:?}"),
+    }
+}
