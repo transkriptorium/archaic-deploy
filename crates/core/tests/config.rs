@@ -224,3 +224,15 @@ fn validate_deployment_checks_host_and_bind_at_runtime() {
         Err(ConfigError::LoopbackOnAgent { .. })
     ));
 }
+
+#[test]
+fn old_deployments_files_without_fleet_still_load() {
+    let f = DeploymentsFile::from_yaml(EXAMPLE).unwrap();
+    assert_eq!(f.fleet, None);
+    assert!(!serde_yaml::to_string(&f).unwrap().contains("fleet"));
+    let y = format!("fleet: f1\n{EXAMPLE}");
+    assert_eq!(
+        DeploymentsFile::from_yaml(&y).unwrap().fleet.as_deref(),
+        Some("f1")
+    );
+}

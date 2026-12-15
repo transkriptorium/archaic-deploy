@@ -203,20 +203,33 @@ impl ContainerRuntime for DockerRuntime {
             .map_err(host_err)?;
         let mut out = Vec::new();
         for c in listed {
-            let (Some(id), Some(label)) =
-                (c.id, c.labels.and_then(|mut l| l.remove(LABEL_DEPLOYMENT)))
-            else {
+            let labels: std::collections::BTreeMap<String, String> =
+                c.labels.unwrap_or_default().into_iter().collect();
+            let (Some(id), Some(label)) = (c.id, labels.get(LABEL_DEPLOYMENT).cloned()) else {
                 continue;
             };
             let Ok(deployment) = DeploymentName::try_new(label) else {
                 continue;
             };
+            let name = c
+                .names
+                .as_ref()
+                .and_then(|n| n.first())
+                .map(|n| n.trim_start_matches('/').to_string())
+                .unwrap_or_default();
             let id = ContainerId(id);
             let state = self.state(&id).await?;
             out.push(ManagedContainer {
+                name,
                 id,
                 deployment,
                 state,
+                labels,
+                image: c.image.unwrap_or_default(),
+                port: c
+                    .ports
+                    .as_ref()
+                    .and_then(|p| p.iter().find_map(|p| p.public_port)),
             });
         }
         Ok(out)

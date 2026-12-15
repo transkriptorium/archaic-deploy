@@ -406,3 +406,21 @@ async fn bearer_scheme_is_case_insensitive() {
         .unwrap();
     assert_eq!(app.oneshot(req).await.unwrap().status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn agent_list_returns_labels_and_image() {
+    let (app, _) = app();
+    call(&app, "POST", "/v1/containers", Some("k"), Some(spec())).await;
+    let (_, list) = call(&app, "GET", "/v1/containers", Some("k"), None).await;
+    assert_eq!(list[0]["labels"]["archaic-deploy.deployment"], "dep");
+    assert!(list[0]["image"].is_string());
+}
+
+#[test]
+fn old_agent_reply_without_labels_still_parses() {
+    let m: archaic_deploy_core::ManagedContainer = serde_json::from_value(
+        serde_json::json!({"id": "c", "deployment": "dep", "state": "Running"}),
+    )
+    .unwrap();
+    assert!(m.labels.is_empty() && m.image.is_empty());
+}

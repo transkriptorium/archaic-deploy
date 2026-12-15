@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 use crate::{Deployment, Mount, ServiceKind, Settings};
 
 pub const LABEL_DEPLOYMENT: &str = "archaic-deploy.deployment";
+pub const LABEL_FLEET: &str = "archaic-deploy.fleet";
+pub const LABEL_SPEC_HASH: &str = "archaic-deploy.spec-hash";
 pub const CONTAINER_PORT: u16 = 8000;
 
 /// The agent's wire body. `publish` is (bind, host port, container port).
@@ -21,7 +23,24 @@ pub struct ContainerSpec {
     pub mounts: Vec<Mount>,
 }
 
-pub fn container_spec(d: &Deployment) -> ContainerSpec {
+/// sha256 hex of the spec without its labels: what decides whether a container must be replaced.
+pub fn spec_hash(spec: &ContainerSpec) -> Result<String, serde_json::Error> {
+    use sha2::{Digest, Sha256};
+    let bare = ContainerSpec {
+        labels: BTreeMap::new(),
+        ..spec.clone()
+    };
+    let json = serde_json::to_vec(&bare)?;
+    Ok(Sha256::digest(json)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
+}
+
+pub fn container_spec(
+    d: &Deployment,
+    fleet: Option<&str>,
+) -> Result<ContainerSpec, serde_json::Error> {
     debug_assert_eq!(
         d.service == ServiceKind::Vllm,
         matches!(d.settings, Settings::Vllm(_)),
@@ -50,7 +69,7 @@ pub fn container_spec(d: &Deployment) -> ContainerSpec {
                 a.extend(["--max-num-batched-tokens".into(), n.to_string()]);
             }
             if !v.limit_mm_per_prompt.is_empty() {
-                let json = serde_json::to_string(&v.limit_mm_per_prompt).expect("string keys");
+                let json = serde_json::to_string(&v.limit_mm_per_prompt)?;
                 a.extend(["--limit-mm-per-prompt".into(), json]);
             }
             a.extend(["--generation-config".into(), "vllm".into()]);
@@ -63,7 +82,7 @@ pub fn container_spec(d: &Deployment) -> ContainerSpec {
             (a, s.env.clone(), s.mounts.clone())
         }
     };
-    ContainerSpec {
+    let mut spec = ContainerSpec {
         name: format!("archaic-deploy-{}", d.name),
         image: d.image.to_string(),
         args,
@@ -76,5 +95,11 @@ pub fn container_spec(d: &Deployment) -> ContainerSpec {
         )),
         gpu: d.placement.gpu,
         mounts,
+    };
+    let hash = spec_hash(&spec)?;
+    spec.labels.insert(LABEL_SPEC_HASH.to_string(), hash);
+    if let Some(f) = fleet {
+        spec.labels.insert(LABEL_FLEET.to_string(), f.to_string());
     }
+    Ok(spec)
 }

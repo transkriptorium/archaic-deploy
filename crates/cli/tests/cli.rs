@@ -1,6 +1,7 @@
 use std::os::unix::fs::PermissionsExt;
 use std::sync::{Arc, Mutex};
 
+use archaic_deploy_core::DeploymentName;
 use axum::{
     Json, Router,
     extract::{Path, State},
@@ -296,4 +297,14 @@ async fn up_ends_with_an_error_when_a_target_stays_stopped() {
     let (code, out) = cli(&url, &["--file", &file_naming("idle"), "up", "idle"]).await;
     assert_eq!(code, 1);
     assert!(out.contains("idle is stopped"), "{out}");
+}
+
+#[tokio::test]
+async fn read_leases_from_mock_server() {
+    let (url, m) = serve().await;
+    m.rows.lock().unwrap()[0]["leases"] = json!(2);
+    let r = archaic_deploy_cli::Remote::new(&url, KEY);
+    let l = archaic_deploy_cli::live::read_leases(&r).await.unwrap();
+    assert_eq!(l[&DeploymentName::try_new("qwen-vl").unwrap()], 2);
+    assert_eq!(l[&DeploymentName::try_new("idle").unwrap()], 0);
 }

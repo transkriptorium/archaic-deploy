@@ -17,7 +17,9 @@ serde_yaml.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
 axum.workspace = true
+url.workspace = true
 
 [lib]
 path = "src/lib.rs"

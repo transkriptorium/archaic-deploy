@@ -23,6 +23,7 @@ struct HostInner {
     containers: Vec<ManagedContainer>,
     logs: Vec<String>,
     calls: Vec<String>,
+    started: Vec<ContainerSpec>,
     down: bool,
     stop_fails: bool,
     start_gate: Option<std::sync::Arc<tokio::sync::Notify>>,
@@ -40,9 +41,13 @@ impl FakeHost {
     }
     pub fn add_container(&self, id: &str, deployment: &str, state: ContainerState) {
         self.0.lock().unwrap().containers.push(ManagedContainer {
+            name: String::new(),
             id: ContainerId(id.into()),
             deployment: DeploymentName::try_new(deployment).unwrap(),
             state,
+            labels: Default::default(),
+            image: String::new(),
+            port: None,
         });
     }
     pub fn set_container_state(&self, id: &str, state: ContainerState) {
@@ -66,6 +71,9 @@ impl FakeHost {
     pub fn set_stop_fails(&self, fails: bool) {
         self.0.lock().unwrap().stop_fails = fails;
     }
+    pub fn started(&self) -> Vec<ContainerSpec> {
+        self.0.lock().unwrap().started.clone()
+    }
     pub fn calls(&self) -> Vec<String> {
         self.0.lock().unwrap().calls.clone()
     }
@@ -80,13 +88,18 @@ impl ContainerRuntime for FakeHost {
                 return Err(HostError::Unreachable("down".into()));
             }
             g.calls.push(format!("start {}", spec.name));
+            g.started.push(spec.clone());
             let dep = &spec.labels[LABEL_DEPLOYMENT];
             let id = ContainerId(format!("c-{dep}"));
             g.containers.retain(|c| c.id != id);
             g.containers.push(ManagedContainer {
+                name: String::new(),
                 id: id.clone(),
                 deployment: DeploymentName::try_new(dep.as_str()).unwrap(),
                 state: ContainerState::Running,
+                labels: spec.labels.clone().into_iter().collect(),
+                image: spec.image.clone(),
+                port: None,
             });
             (id.clone(), g.start_gate.clone())
         };

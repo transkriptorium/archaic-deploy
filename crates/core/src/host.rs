@@ -18,7 +18,17 @@ pub enum ContainerState {
 pub struct ManagedContainer {
     pub id: ContainerId,
     pub deployment: DeploymentName,
+    /// The runtime's container name; empty when the runtime does not report one.
+    #[serde(default)]
+    pub name: String,
     pub state: ContainerState,
+    #[serde(default)]
+    pub labels: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub image: String,
+    /// Published host port, when the runtime reports one.
+    #[serde(default)]
+    pub port: Option<u16>,
 }
 
 #[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]

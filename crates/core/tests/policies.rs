@@ -395,6 +395,16 @@ async fn a_held_lease_keeps_the_model_past_idle_stop() {
 }
 
 #[tokio::test]
+async fn status_reports_active_leases() {
+    let r = rig();
+    ready(&r, "{kind: on_demand, idle_stop_minutes: 30}").await;
+    let lease = r.mgr.lease(&n("qwen"));
+    assert_eq!(st(&r).leases, 1);
+    drop(lease);
+    assert_eq!(st(&r).leases, 0);
+}
+
+#[tokio::test]
 async fn a_bad_edit_leaves_the_old_deployment_running() {
     let r = rig();
     r.mgr

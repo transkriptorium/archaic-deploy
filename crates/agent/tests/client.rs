@@ -47,6 +47,8 @@ async fn client_round_trips_against_the_real_router() {
     let list = c.list_managed().await.unwrap();
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].id, id);
+    assert_eq!(list[0].image, "registry.example/vllm:1");
+    assert_eq!(list[0].labels[LABEL_DEPLOYMENT], "dep");
     assert_eq!(c.logs(&id, 2).await.unwrap(), vec!["b", "c"]);
     c.stop(&id).await.unwrap();
     assert_eq!(c.state(&id).await.unwrap(), ContainerState::Missing);

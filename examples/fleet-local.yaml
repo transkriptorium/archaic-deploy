@@ -1,0 +1,13 @@
+fleet: local
+
+# Recipes whose services stay up (always_on); any other recipe's services start on demand.
+live_recipes: [pages-ocr]
+
+hosts:
+  here:
+    kind: local
+    gpus:
+      - {index: 0, total_mib: 24576}
+    bind: 127.0.0.1
+    ports: {from: 8300, to: 8499}
+    mount_roots: [/srv]

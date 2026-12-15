@@ -1,4 +1,3 @@
-# source: archAIc printed-docs pipeline, runners/bne/services/layout_service.py, copied verbatim
 """Persistent PP-DocLayout_plus-L service (venv: paddleocr). Loaded once. Usage: layout_service.py <port>
 POST /page body = page image bytes; header X-Page-Id. Exactly as layout_pass.py: PIL -> RGB, det.predict(BGR array, batch_size=1, layout_nms=True),
 regions = [{label, score (4 dp), bbox (1 dp)}]. Returns JSON {W, H, seconds, regions}. GET /health."""

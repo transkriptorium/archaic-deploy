@@ -637,3 +637,13 @@ async fn a_missing_host_handle_is_kept_in_last_failure() {
             .contains("here")
     );
 }
+
+#[tokio::test]
+async fn manager_launch_uses_the_files_fleet() {
+    let r = rig();
+    r.mgr.set_fleet(Some("f1".into()));
+    r.mgr.deploy(dep("qwen", 8300, "here")).await.unwrap();
+    let s = &r.host.started()[0];
+    assert_eq!(s.labels[LABEL_FLEET], "f1");
+    assert!(s.labels.contains_key(LABEL_SPEC_HASH));
+}
