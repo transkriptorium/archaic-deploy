@@ -3,6 +3,7 @@
 pub mod catalogue;
 pub mod config;
 pub mod fit;
+pub mod fleet;
 pub mod host;
 pub mod manager;
 pub mod need;
@@ -14,6 +15,7 @@ pub mod types;
 pub use catalogue::*;
 pub use config::*;
 pub use fit::*;
+pub use fleet::*;
 pub use host::*;
 pub use manager::*;
 pub use need::*;

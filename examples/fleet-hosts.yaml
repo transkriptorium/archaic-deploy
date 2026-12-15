@@ -1,0 +1,19 @@
+fleet: example
+
+# Recipes this fleet runs; the requirements of each decide what is deployed.
+live_recipes: [transcribe-pages]
+
+hosts:
+  gpu1:
+    kind: agent
+    url: "http://10.0.0.5:7070"
+    key_env: ARCHAIC_DEPLOY_KEY_GPU1
+    gpus:
+      - {index: 0, total_mib: 49152}
+    bind: 10.0.0.5
+    ports: {from: 8300, to: 8499}
+    mount_roots: [/srv]
+
+# Keep the layout service on card 0 at a fixed port.
+pins:
+  - {service: layout, host: gpu1, gpu: 0, port: 8310}
