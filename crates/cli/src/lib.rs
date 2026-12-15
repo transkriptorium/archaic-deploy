@@ -11,7 +11,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use archaic_deploy_core::{
-    Deployment, DeploymentName, DeploymentsFile, Manager, Need, PolicyKind, State, Status,
+    Deployment, DeploymentName, DeploymentsFile, Host, HostName, Manager, Need, PolicyKind, State,
+    Status, make_plan,
 };
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
@@ -87,6 +88,23 @@ enum Cmd {
         catalogue: Option<PathBuf>,
         #[arg(long, default_value = "archaic-recipes", env = "ARCHAIC_RECIPES_BIN")]
         engine: String,
+    },
+    /// Compare what the recipes derive with what runs; exit 3 when changes are pending.
+    Plan {
+        #[arg(long, num_args = 1.., required = true)]
+        recipes: Vec<PathBuf>,
+        #[arg(long)]
+        hosts: PathBuf,
+        #[arg(long)]
+        catalogue: Option<PathBuf>,
+        #[arg(long, default_value = "archaic-recipes", env = "ARCHAIC_RECIPES_BIN")]
+        engine: String,
+        /// Print the plan as JSON.
+        #[arg(long)]
+        json: bool,
+        /// Write the plan JSON here, for `apply --plan`.
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
 }
 
@@ -355,11 +373,13 @@ async fn wait_all(
     }
 }
 
-async fn exec(cli: &Cli, out: &mut dyn Write) -> R<i32> {
+type Hosts = Option<BTreeMap<HostName, Arc<dyn Host>>>;
+
+async fn exec(cli: &Cli, hosts: Hosts, out: &mut dyn Write) -> R<i32> {
     let poll = Duration::from_millis(cli.poll_ms.max(50));
     // Same validation as the server applies, before anything is touched.
     let file = match (&cli.cmd, &cli.server) {
-        (Cmd::Render { .. }, _) => None,
+        (Cmd::Render { .. } | Cmd::Plan { .. }, _) => None,
         (Cmd::Check | Cmd::Up { .. }, _) | (_, None) => Some(load(&cli.file)?),
         _ => None,
     };
@@ -374,6 +394,51 @@ async fn exec(cli: &Cli, out: &mut dyn Write) -> R<i32> {
             let d = fleet::derive_all(recipes, hosts, catalogue.as_deref(), engine)?;
             let yaml = serde_yaml::to_string(&d.file).map_err(|e| e.to_string())?;
             write!(out, "{yaml}").map_err(w)?;
+        }
+        Cmd::Plan {
+            recipes,
+            hosts: hosts_file,
+            catalogue,
+            engine,
+            json,
+            out: plan_out,
+        } => {
+            let d = fleet::derive_all(recipes, hosts_file, catalogue.as_deref(), engine)?;
+            let hosts = match hosts {
+                Some(h) => h,
+                None => {
+                    archaic_deploy_server::build_hosts(&d.file.hosts, &|k| std::env::var(k).ok())
+                        .map_err(|e| e.to_string())?
+                }
+            };
+            let live = live::read_live(&hosts).await?;
+            let leases = if cli.server.is_some() {
+                match backend(cli, None, false).await? {
+                    Backend::Remote(r) => Some(live::read_leases(&r).await?),
+                    Backend::Local(_) => None,
+                }
+            } else {
+                None
+            };
+            // shortcut: no NVML reading here, so the "used outside archaic-deploy" warning stays silent
+            let plan = make_plan(
+                &d.fleet.fleet.to_string(),
+                &d.placed,
+                &live,
+                leases.as_ref(),
+                &BTreeMap::new(),
+            )
+            .map_err(|e| e.to_string())?;
+            let text = serde_json::to_string_pretty(&plan).map_err(|e| e.to_string())?;
+            if let Some(p) = plan_out {
+                std::fs::write(p, &text).map_err(|e| format!("{}: {e}", p.display()))?;
+            }
+            if *json {
+                writeln!(out, "{text}").map_err(w)?;
+            } else {
+                fleet::write_plan(&plan, out).map_err(w)?;
+            }
+            return Ok(if plan.has_changes() { 3 } else { 0 });
         }
         Cmd::Check => {
             let f = file.unwrap();
@@ -505,8 +570,18 @@ async fn exec(cli: &Cli, out: &mut dyn Write) -> R<i32> {
     Ok(0)
 }
 
-/// Exit codes: 0 ok, 1 error, 2 usage.
+/// Exit codes: 0 ok, 1 error, 2 usage, 3 changes pending (`plan`).
 pub async fn run(args: Vec<String>, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    run_with(args, None, out, err).await
+}
+
+/// `run` with the hosts supplied (tests); `None` builds them from the hosts file.
+pub async fn run_with(
+    args: Vec<String>,
+    hosts: Hosts,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
     let cli = match Cli::try_parse_from(args) {
         Ok(c) => c,
         Err(e) => {
@@ -519,7 +594,7 @@ pub async fn run(args: Vec<String>, out: &mut dyn Write, err: &mut dyn Write) ->
             };
         }
     };
-    match exec(&cli, out).await {
+    match exec(&cli, hosts, out).await {
         Ok(code) => code,
         Err(e) => {
             let _ = writeln!(err, "error: {e}");

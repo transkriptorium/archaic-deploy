@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use archaic_deploy_core::{
-    Catalogue, DeploymentsFile, FleetFile, GpuInfo, Placed, PolicyKind, RecipeReqs, check_fit,
-    derive, place, requested_mib,
+    Action, Catalogue, DeploymentsFile, FleetFile, GpuInfo, Placed, Plan, PolicyKind, RecipeReqs,
+    check_fit, derive, place, requested_mib,
 };
 
 type R<T> = Result<T, String>;
@@ -91,4 +91,43 @@ pub fn derive_all(
         file,
         placed,
     })
+}
+
+/// The plan as a table: items, one line per card, warnings, foreign containers.
+pub fn write_plan(plan: &Plan, out: &mut dyn std::io::Write) -> std::io::Result<()> {
+    writeln!(
+        out,
+        "{:<7} {:<28} {:<10} {:<6} NOTE",
+        "ACTION", "NAME", "HOST:GPU", "PORT"
+    )?;
+    for i in &plan.items {
+        let p = i.to.as_ref().or(i.from.as_ref());
+        let (hg, port) = p.map_or((i.host.to_string(), "-".into()), |p| {
+            (format!("{}:{}", p.host, p.gpu), p.port.to_string())
+        });
+        let act = serde_json::to_value(i.action).ok();
+        let act = act.as_ref().and_then(|v| v.as_str()).unwrap_or("?");
+        writeln!(
+            out,
+            "{act:<7} {:<28} {hg:<10} {port:<6} {}",
+            i.name, i.reason
+        )?;
+    }
+    for b in &plan.budgets {
+        writeln!(
+            out,
+            "{} gpu{}: {} -> {} / {} MiB",
+            b.host, b.gpu, b.before_mib, b.after_mib, b.total_mib
+        )?;
+    }
+    for w in &plan.warnings {
+        writeln!(out, "warning: {w}")?;
+    }
+    for f in &plan.foreign {
+        writeln!(out, "foreign: {} on {} ({})", f.deployment, f.host, f.id.0)?;
+    }
+    if !plan.items.iter().any(|i| i.action != Action::Keep) {
+        writeln!(out, "no changes")?;
+    }
+    Ok(())
 }
