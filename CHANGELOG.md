@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- pero image, `/page/v2`: a line's matrix and its word alignment no longer stop at `logit_coords[1]` when PERO's greedy reading of the row has a non-blank frame after it (2.5% of lines on a 500-page set, nearly always a final `.`: PERO reads its text from the whole padded row, so the text had the mark and the matrix did not). The slice runs to that frame, at most the line's own 8 frames of right padding; `fx`/`fy` continue along the baseline at the frame spacing. `images/models/bne/tests/test_pero_compact.py` (CPU, pero-ocr on `PYTHONPATH`).
+
 ## 0.2.0
 
 - Deploy from recipes: `render`, `plan` and `apply` derive the deployments from the recipes' requirements, a hosts file and a model catalogue, and make the hosts match. See [docs/deploy-from-recipes.md](docs/deploy-from-recipes.md).
