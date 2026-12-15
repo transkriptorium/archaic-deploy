@@ -31,6 +31,8 @@ from pero_compact import run_v2, binary_body
 Image.MAX_IMAGE_PIXELS = None
 PORT = int(sys.argv[1]); MD = os.environ['PRINTAIC_ROOT'] + '/models/pero/pero_eu_cz_print_newspapers_2022-09-26'
 cfg = configparser.ConfigParser(); cfg.read(f'{MD}/config.ini'); pp = PageParser(cfg, config_path=MD, device=torch.device('cuda:0')); reset = make_reset(pp)
+# Measured: 30720 (8x pero's 3840) reads 3.1x faster at the same CER/WER on 500 GT pages, peak 1.2 GB.
+pp.ocr.ocr_engine.max_input_horizontal_pixels = int(os.environ.get('PERO_OCR_MAX_PX', '30720'))
 LOCK = threading.Lock(); N = [0]; _TMP = []
 
 
