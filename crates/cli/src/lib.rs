@@ -420,15 +420,10 @@ async fn exec(cli: &Cli, hosts: Hosts, out: &mut dyn Write) -> R<i32> {
             } else {
                 None
             };
-            // shortcut: no NVML reading here, so the "used outside archaic-deploy" warning stays silent
-            let plan = make_plan(
-                &d.fleet.fleet.to_string(),
-                &d.placed,
-                &live,
-                leases.as_ref(),
-                &BTreeMap::new(),
-            )
-            .map_err(|e| e.to_string())?;
+            let fleet_id = d.fleet.fleet.to_string();
+            let outside = live::read_outside_use(&hosts, &d.placed, &live, &fleet_id).await?;
+            let plan = make_plan(&fleet_id, &d.placed, &live, leases.as_ref(), &outside)
+                .map_err(|e| e.to_string())?;
             let text = serde_json::to_string_pretty(&plan).map_err(|e| e.to_string())?;
             if let Some(p) = plan_out {
                 std::fs::write(p, &text).map_err(|e| format!("{}: {e}", p.display()))?;

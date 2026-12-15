@@ -105,8 +105,14 @@ pub fn write_plan(plan: &Plan, out: &mut dyn std::io::Write) -> std::io::Result<
         let (hg, port) = p.map_or((i.host.to_string(), "-".into()), |p| {
             (format!("{}:{}", p.host, p.gpu), p.port.to_string())
         });
-        let act = serde_json::to_value(i.action).ok();
-        let act = act.as_ref().and_then(|v| v.as_str()).unwrap_or("?");
+        let act = match i.action {
+            Action::Create => "create",
+            Action::Keep => "keep",
+            Action::Update => "update",
+            Action::Move => "move",
+            Action::Adopt => "adopt",
+            Action::Delete => "delete",
+        };
         writeln!(
             out,
             "{act:<7} {:<28} {hg:<10} {port:<6} {}",
@@ -126,7 +132,7 @@ pub fn write_plan(plan: &Plan, out: &mut dyn std::io::Write) -> std::io::Result<
     for f in &plan.foreign {
         writeln!(out, "foreign: {} on {} ({})", f.deployment, f.host, f.id.0)?;
     }
-    if !plan.items.iter().any(|i| i.action != Action::Keep) {
+    if !plan.has_changes() {
         writeln!(out, "no changes")?;
     }
     Ok(())

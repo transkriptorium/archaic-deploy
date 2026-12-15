@@ -13,7 +13,7 @@ const HOSTS: &str = concat!(
     "/../../examples/fleet-hosts.yaml"
 );
 
-struct Fake(Result<Vec<ManagedContainer>, HostError>);
+struct Fake(Result<Vec<ManagedContainer>, HostError>, Vec<GpuInfo>);
 
 #[async_trait]
 impl ContainerRuntime for Fake {
@@ -37,7 +37,7 @@ impl ContainerRuntime for Fake {
 #[async_trait]
 impl GpuSource for Fake {
     async fn gpus(&self) -> Result<Vec<GpuInfo>, HostError> {
-        Ok(vec![])
+        Ok(self.1.clone())
     }
 }
 
@@ -96,14 +96,14 @@ async fn plan(extra: &[&str], h: Option<Hosts>) -> (i32, String, String) {
 
 #[tokio::test]
 async fn plan_on_applied_state_prints_no_changes_exit_0() {
-    let (code, out, err) = plan(&[], Some(hosts(Fake(Ok(applied()))))).await;
+    let (code, out, err) = plan(&[], Some(hosts(Fake(Ok(applied()), vec![])))).await;
     assert_eq!((code, err.as_str()), (0, ""));
     assert!(out.contains("no changes"), "{out}");
 }
 
 #[tokio::test]
 async fn plan_with_changes_exits_3_and_table_lists_actions() {
-    let (code, out, _) = plan(&[], Some(hosts(Fake(Ok(vec![]))))).await;
+    let (code, out, _) = plan(&[], Some(hosts(Fake(Ok(vec![]), vec![])))).await;
     assert_eq!(code, 3);
     assert!(out.starts_with("ACTION"), "{out}");
     assert!(out.contains("create  pero-0"), "{out}");
@@ -112,7 +112,7 @@ async fn plan_with_changes_exits_3_and_table_lists_actions() {
 
 #[tokio::test]
 async fn plan_json_is_valid_and_has_budgets() {
-    let (code, out, _) = plan(&["--json"], Some(hosts(Fake(Ok(vec![]))))).await;
+    let (code, out, _) = plan(&["--json"], Some(hosts(Fake(Ok(vec![]), vec![])))).await;
     assert_eq!(code, 3);
     let p: archaic_deploy_core::Plan = serde_json::from_str(&out).unwrap();
     assert!(!p.budgets.is_empty() && p.budgets[0].before_mib == 0 && p.budgets[0].after_mib > 0);
@@ -141,7 +141,7 @@ async fn plan_out_writes_the_json() {
         .map(String::from),
     );
     let (mut o, mut e) = (vec![], vec![]);
-    let code = run_with(args, Some(hosts(Fake(Ok(vec![])))), &mut o, &mut e).await;
+    let code = run_with(args, Some(hosts(Fake(Ok(vec![]), vec![]))), &mut o, &mut e).await;
     assert_eq!(code, 3);
     let p: archaic_deploy_core::Plan =
         serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
@@ -152,7 +152,7 @@ async fn plan_out_writes_the_json() {
 
 #[tokio::test]
 async fn unreachable_host_is_exit_1() {
-    let h = hosts(Fake(Err(HostError::Unreachable("down".into()))));
+    let h = hosts(Fake(Err(HostError::Unreachable("down".into())), vec![]));
     let (code, out, err) = plan(&[], Some(h)).await;
     assert_eq!(code, 1);
     assert!(err.contains("host gpu1"), "{err}");
@@ -185,10 +185,79 @@ async fn server_leases_flow_into_the_warning() {
     std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
     let (code, out, err) = plan(
         &["--server", &url, "--key-file", key.to_str().unwrap()],
-        Some(hosts(Fake(Ok(applied())))),
+        Some(hosts(Fake(Ok(applied()), vec![]))),
     )
     .await;
     std::fs::remove_file(&key).unwrap();
     assert_eq!((code, err.as_str()), (0, ""));
     assert!(out.contains("pero-0 holds 2 active lease(s)"), "{out}");
+}
+
+fn busy_card() -> Vec<GpuInfo> {
+    vec![GpuInfo {
+        index: 0,
+        total_mib: 49152,
+        free_mib: 1000,
+        holders: vec![GpuHolder {
+            pid: Some(7),
+            name: "other".into(),
+            used_mib: 40000,
+        }],
+    }]
+}
+
+#[tokio::test]
+async fn outside_use_warns_in_table_and_json() {
+    let h = || hosts(Fake(Ok(vec![]), busy_card()));
+    let (_, out, _) = plan(&[], Some(h())).await;
+    assert!(out.contains("MiB used outside archaic-deploy"), "{out}");
+    let (_, out, _) = plan(&["--json"], Some(h())).await;
+    let p: archaic_deploy_core::Plan = serde_json::from_str(&out).unwrap();
+    assert!(
+        p.warnings
+            .iter()
+            .any(|w| w.contains("used outside archaic-deploy"))
+    );
+}
+
+#[tokio::test]
+async fn our_own_containers_are_not_outside_use() {
+    let cards = vec![GpuInfo {
+        index: 0,
+        total_mib: 49152,
+        free_mib: 0,
+        holders: vec![],
+    }];
+    let (_, out, _) = plan(&[], Some(hosts(Fake(Ok(applied()), cards)))).await;
+    assert!(!out.contains("outside"), "{out}");
+}
+
+#[tokio::test]
+async fn foreign_container_is_listed() {
+    let mut c = applied();
+    c.push(ManagedContainer {
+        id: ContainerId("c-stray".into()),
+        deployment: DeploymentName::try_new("stray").unwrap(),
+        state: ContainerState::Running,
+        labels: BTreeMap::from([("archaic-deploy.fleet".into(), "other".into())]),
+        image: "x".into(),
+        port: Some(9999),
+    });
+    let (code, out, _) = plan(&[], Some(hosts(Fake(Ok(c), vec![])))).await;
+    assert_eq!(code, 0);
+    assert!(out.contains("foreign: stray on gpu1 (c-stray)"), "{out}");
+}
+
+#[tokio::test]
+async fn json_and_out_together() {
+    let f = std::env::temp_dir().join(format!("adeploy-plan-j-{}.json", std::process::id()));
+    let (code, out, _) = plan(
+        &["--json", "--out", f.to_str().unwrap()],
+        Some(hosts(Fake(Ok(vec![]), vec![]))),
+    )
+    .await;
+    let written = std::fs::read_to_string(&f).unwrap();
+    std::fs::remove_file(&f).unwrap();
+    assert_eq!(code, 3);
+    assert_eq!(out.trim(), written.trim());
 }
