@@ -137,6 +137,7 @@ def compact_page(pl, pid, W, H, fmt, trunc, engine, detail='words', dense=None, 
                     for w, c in zip(words, wb):
                         e = w.pop('end', None); w.update(_rect(c))
                         if w['wc'] is None: del w['wc']
+                        e = None if e is None else min(max(e, 0), W - 1)   # the SP HPOS as _clamp_box leaves it
                         if e is not None and e != c[0] + c[2]: w['x_end'] = e
                         if detail == 'lines': w.pop('chars', None)
                 d['words'] = words
@@ -177,3 +178,23 @@ def engine_info(model):
     """What create_ocr_processing_element writes to the ALTO OCRProcessing."""
     return dict(creator='Project PERO', name='PERO OCR', version='v0.1.0', model=model,
                 processed_at=datetime.now(timezone.utc).replace(tzinfo=None).isoformat())
+
+
+def run_v2(pp, img, pid, W, H, fmt, trunc, model, detail='words', want=False, k=3):
+    """The /page/v2 work after the image is decoded (caller holds the lock and has reset the parser): (body, blob), blob None unless the matrix is sent."""
+    from pero_ocr.core.layout import PageLayout
+    new = lambda: PageLayout(id=pid, page_size=(H, W))
+    cropper = pp.line_cropper; unavailable = None; dense = None
+    if want and not pp.ocr.provides_ctc_logits: unavailable = 'model_type transformer'
+    elif want and cropper is None: unavailable = 'no line cropper'
+    if want and unavailable is None:
+        with DenseTap(pp.ocr.ocr_engine) as tap: pl = pp.process_page(img, new())
+        ls = list(pl.lines_iterator())
+        if len(ls) == len(tap.slices): dense = dict(zip((l.id for l in ls), tap.slices))
+        else: unavailable = 'line/slice count mismatch'
+    else:
+        pl = pp.process_page(img, new())
+    blob = bytearray()
+    body = compact_page(pl, pid, W, H, fmt, trunc, engine_info(model), detail=detail, dense=dense, crop_engine=cropper.crop_engine if cropper else None,
+                        k=k, alphabet=pp.ocr.ocr_engine.characters if dense is not None else None, unavailable=unavailable, blob=blob)
+    return body, (blob if dense is not None else None)

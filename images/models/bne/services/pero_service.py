@@ -18,7 +18,7 @@ _LIBC = ctypes.CDLL('libc.so.6')
 
 def _rss():
     return int(open('/proc/self/statm').read().split()[1]) * os.sysconf('SC_PAGE_SIZE')
-HERE = os.path.dirname(os.path.abspath(__file__)); PIPE = os.path.dirname(HERE); sys.path.insert(0, os.path.dirname(PIPE)); sys.path.insert(0, PIPE)
+HERE = os.path.dirname(os.path.abspath(__file__)); BNE = os.path.dirname(HERE); sys.path.insert(0, os.path.dirname(BNE)); sys.path.insert(0, BNE)
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 import numpy as np, torch
 from PIL import Image
@@ -27,7 +27,7 @@ from img_safe import open_rgb   # 21 Nov: tolerate slightly corrupt JPEGs (logge
 from pero_ocr.core.layout import PageLayout
 from alto_poly import add_polygons
 from pero_state import make_reset
-from pero_compact import compact_page, engine_info, DenseTap, binary_body
+from pero_compact import run_v2, binary_body
 Image.MAX_IMAGE_PIXELS = None
 PORT = int(sys.argv[1]); MD = os.environ['PRINTAIC_ROOT'] + '/models/pero/pero_eu_cz_print_newspapers_2022-09-26'
 cfg = configparser.ConfigParser(); cfg.read(f'{MD}/config.ini'); pp = PageParser(cfg, config_path=MD, device=torch.device('cuda:0')); reset = make_reset(pp)
@@ -51,32 +51,27 @@ class H(BaseHTTPRequestHandler):
     def do_POST(self):
         if self.path not in ('/page', '/page/v2'): return self._send(404, {})
         v2 = self.path == '/page/v2'
+        try: k = min(8, max(1, int(self.headers.get('X-Logits-K', '3')))) if v2 else 3
+        except ValueError: return self._send(400, dict(error='X-Logits-K must be an integer from 1 to 8'))
         try:
             data = self.rfile.read(int(self.headers['Content-Length'])); pid = self.headers.get('X-Page-Id', 'page')
             im, fmt, trunc = open_rgb(data, pid); W, H = im.size
             with LOCK:
                 reset(); img = np.ascontiguousarray(np.asarray(im)[:, :, ::-1])
                 if v2:
-                    blob = bytearray(); k = min(8, max(1, int(self.headers.get('X-Logits-K', '3')))); ctc = pp.ocr.provides_ctc_logits; want = self.headers.get('X-Logits', '').lower() == 'true'
-                    if want and ctc:
-                        with DenseTap(pp.ocr.ocr_engine) as tap: pl = pp.process_page(img, PageLayout(id=pid, page_size=(H, W)))
-                        ls = list(pl.lines_iterator()); dense = dict(zip((l.id for l in ls), tap.slices)) if len(ls) == len(tap.slices) else {}
-                    else:
-                        pl = pp.process_page(img, PageLayout(id=pid, page_size=(H, W))); dense = None
-                    body = compact_page(pl, pid, W, H, fmt, trunc, engine_info(os.path.basename(MD)), detail='lines' if self.headers.get('X-Detail') == 'lines' else 'words',
-                                        dense=dense, crop_engine=pp.line_cropper.crop_engine, k=k, blob=blob, alphabet=pp.ocr.ocr_engine.characters,
-                                        unavailable='model_type transformer' if want and not ctc else None)
+                    body, blob = run_v2(pp, img, pid, W, H, fmt, trunc, os.path.basename(MD), 'lines' if self.headers.get('X-Detail') == 'lines' else 'words',
+                                        self.headers.get('X-Logits', '').lower() == 'true', k)
                 else:
                     pl = pp.process_page(img, PageLayout(id=pid, page_size=(H, W)))
                     ap = f'{_tmpdir()}/{pid}.alto.xml'; pl.to_altoxml(ap); add_polygons(ap, pl, W, H); alto = open(ap, encoding='utf-8').read(); os.remove(ap)
                 N[0] += 1
-            if v2 and dense is not None: self._send(200, None, raw=binary_body(body, blob))
+            if v2 and blob is not None: self._send(200, None, raw=binary_body(body, blob))
             elif v2: self._send(200, body, separators=(',', ':'))
             else:
                 raw = {l.id: l.transcription for r in pl.regions for l in r.lines if l.transcription and l.transcription.strip()}
                 ids = [l.id for r in pl.regions for l in r.lines if l.transcription and l.transcription.strip()]
                 self._send(200, dict(alto=alto, W=W, H=H, format=fmt, raw=raw, ids=ids, truncated=trunc))
-            del pl, im, data
+            del im, data
             if N[0] % TRIM_EVERY == 0 or _rss() > RSS_MAX: gc.collect(); _LIBC.malloc_trim(0)
             if _rss() > RSS_MAX and LOCK.acquire(timeout=600):   # recycle between requests (holding the lock: no page is mid-way)
                 print(time.strftime('%Y-%m-%d %H:%M:%S'), 'PERO_RSS_RECYCLE', PORT, round(_rss() / 1024 ** 3, 1), 'GB after', N[0], 'pages', file=sys.stderr, flush=True)
