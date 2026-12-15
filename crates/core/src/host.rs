@@ -19,6 +19,10 @@ pub struct ManagedContainer {
     pub id: ContainerId,
     pub deployment: DeploymentName,
     pub state: ContainerState,
+    #[serde(default)]
+    pub labels: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub image: String,
 }
 
 #[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]

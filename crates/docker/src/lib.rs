@@ -203,9 +203,9 @@ impl ContainerRuntime for DockerRuntime {
             .map_err(host_err)?;
         let mut out = Vec::new();
         for c in listed {
-            let (Some(id), Some(label)) =
-                (c.id, c.labels.and_then(|mut l| l.remove(LABEL_DEPLOYMENT)))
-            else {
+            let labels: std::collections::BTreeMap<String, String> =
+                c.labels.unwrap_or_default().into_iter().collect();
+            let (Some(id), Some(label)) = (c.id, labels.get(LABEL_DEPLOYMENT).cloned()) else {
                 continue;
             };
             let Ok(deployment) = DeploymentName::try_new(label) else {
@@ -217,6 +217,8 @@ impl ContainerRuntime for DockerRuntime {
                 id,
                 deployment,
                 state,
+                labels,
+                image: c.image.unwrap_or_default(),
             });
         }
         Ok(out)

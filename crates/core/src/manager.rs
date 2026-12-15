@@ -43,6 +43,8 @@ pub struct Status {
     pub last_used: Option<u64>,
     pub restarts: u32,
     pub host: HostName,
+    #[serde(default)]
+    pub leases: u32,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -137,6 +139,7 @@ impl Entry {
             last_used: self.last_used,
             restarts: self.restarts,
             host: self.d.placement.host.clone(),
+            leases: self.leases,
         }
     }
 }

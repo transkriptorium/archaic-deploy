@@ -59,7 +59,7 @@ async fn serve() -> (DockerRuntime, Calls) {
                     .into_response()
             }
             ("GET", "/containers/json") => axum::Json(json!([
-                {"Id": "run", "Labels": {"archaic-deploy.deployment": "qwen"}},
+                {"Id": "run", "Image": "img:1", "Labels": {"archaic-deploy.deployment": "qwen", "archaic-deploy.spec-hash": "h1"}},
                 {"Id": "dead", "Labels": {"archaic-deploy.deployment": "pero"}}
             ]))
             .into_response(),
@@ -275,4 +275,13 @@ async fn a_missing_image_is_refused() {
     assert!(
         matches!(err, archaic_deploy_core::HostError::Refused(m) if m.contains("No such image"))
     );
+}
+
+#[tokio::test]
+async fn docker_list_managed_fills_labels() {
+    let (rt, _) = serve().await;
+    let list = rt.list_managed().await.unwrap();
+    assert_eq!(list[0].image, "img:1");
+    assert_eq!(list[0].labels["archaic-deploy.spec-hash"], "h1");
+    assert!(list[1].labels.contains_key(LABEL_DEPLOYMENT) && list[1].image.is_empty());
 }

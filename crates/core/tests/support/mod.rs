@@ -44,6 +44,8 @@ impl FakeHost {
             id: ContainerId(id.into()),
             deployment: DeploymentName::try_new(deployment).unwrap(),
             state,
+            labels: Default::default(),
+            image: String::new(),
         });
     }
     pub fn set_container_state(&self, id: &str, state: ContainerState) {
@@ -92,6 +94,8 @@ impl ContainerRuntime for FakeHost {
                 id: id.clone(),
                 deployment: DeploymentName::try_new(dep.as_str()).unwrap(),
                 state: ContainerState::Running,
+                labels: spec.labels.clone().into_iter().collect(),
+                image: spec.image.clone(),
             });
             (id.clone(), g.start_gate.clone())
         };
