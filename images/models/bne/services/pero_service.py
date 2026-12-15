@@ -1,6 +1,6 @@
 # edited: private default paths replaced by env
 """Persistent PERO service (venv: pero). One process = one PERO model, loaded once. Usage: pero_service.py <port>
-POST /page/v2  same input; header X-Detail: lines drops per-char data, X-Logits: true adds the recognition matrix (docs/PERO_V2.md). Compact JSON, no ALTO, no temp file.
+POST /page/v2  same input; header X-Detail: lines drops per-char data, X-Logits: true (k from X-Logits-K, default 3, max 8) adds the recognition matrix as a binary part (application/x-pero-v2: u32 LE json length, json, blob; docs/PERO_V2.md). Compact JSON otherwise, no ALTO, no temp file.
 POST /page  body = the page image bytes as stored in the parquet; header X-Page-Id. Per request, exactly as run_bne3.py: PIL -> RGB -> BGR array,
 pero_state reset (ParseNet last_downsample + random/np seeding), PageParser.process_page, to_altoxml, add_polygons.
 Returns JSON {alto: str (PERO ALTO with polygons), W, H, format, raw: {line_id: transcription}, ids: [line ids in PERO order with text]}.
@@ -11,14 +11,14 @@ import sys, os, io, json, threading, tempfile, configparser, time, gc, ctypes
 # service re-execs itself (same PID, model reloaded) right after answering, between requests; clients retry while it reloads.
 if os.environ.get('MALLOC_ARENA_MAX') is None:
     os.environ['MALLOC_ARENA_MAX'] = '2'; os.execv(sys.executable, sys.orig_argv)
-TRIM_EVERY = max(1, int(os.environ.get('PERO_TRIM_EVERY', '8'))); K = int(os.environ.get('PERO_LOGITS_K', '4'))
+TRIM_EVERY = max(1, int(os.environ.get('PERO_TRIM_EVERY', '8')))
 RSS_MAX = float(os.environ.get('PERO_RSS_MAX_GB', '30')) * 1024 ** 3
 _LIBC = ctypes.CDLL('libc.so.6')
 
 
 def _rss():
     return int(open('/proc/self/statm').read().split()[1]) * os.sysconf('SC_PAGE_SIZE')
-HERE = os.path.dirname(os.path.abspath(__file__)); BNE = os.path.dirname(HERE); sys.path.insert(0, os.path.dirname(BNE)); sys.path.insert(0, BNE)
+HERE = os.path.dirname(os.path.abspath(__file__)); PIPE = os.path.dirname(HERE); sys.path.insert(0, os.path.dirname(PIPE)); sys.path.insert(0, PIPE)
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 import numpy as np, torch
 from PIL import Image
@@ -27,7 +27,7 @@ from img_safe import open_rgb   # 21 Nov: tolerate slightly corrupt JPEGs (logge
 from pero_ocr.core.layout import PageLayout
 from alto_poly import add_polygons
 from pero_state import make_reset
-from pero_compact import compact_page, engine_info, DenseTap
+from pero_compact import compact_page, engine_info, DenseTap, binary_body
 Image.MAX_IMAGE_PIXELS = None
 PORT = int(sys.argv[1]); MD = os.environ['PRINTAIC_ROOT'] + '/models/pero/pero_eu_cz_print_newspapers_2022-09-26'
 cfg = configparser.ConfigParser(); cfg.read(f'{MD}/config.ini'); pp = PageParser(cfg, config_path=MD, device=torch.device('cuda:0')); reset = make_reset(pp)
@@ -42,8 +42,8 @@ def _tmpdir():   # only /page writes a file; /page/v2 runs on a read-only filesy
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
 
-    def _send(self, code, obj, **kw):
-        b = json.dumps(obj, ensure_ascii=False, **kw).encode(); self.send_response(code); self.send_header('Content-Type', 'application/json'); self.send_header('Content-Length', str(len(b))); self.end_headers(); self.wfile.write(b)
+    def _send(self, code, obj, raw=None, **kw):
+        b = raw if raw is not None else json.dumps(obj, ensure_ascii=False, **kw).encode(); self.send_response(code); self.send_header('Content-Type', 'application/x-pero-v2' if raw is not None else 'application/json'); self.send_header('Content-Length', str(len(b))); self.end_headers(); self.wfile.write(b)
 
     def do_GET(self):
         self._send(200, dict(ok=True, pages=N[0], port=PORT, api=[1, 2], trim_every=TRIM_EVERY)) if self.path == '/health' else self._send(404, {})
@@ -57,20 +57,21 @@ class H(BaseHTTPRequestHandler):
             with LOCK:
                 reset(); img = np.ascontiguousarray(np.asarray(im)[:, :, ::-1])
                 if v2:
-                    ctc = pp.ocr.provides_ctc_logits; want = self.headers.get('X-Logits', '').lower() == 'true'
+                    blob = bytearray(); k = min(8, max(1, int(self.headers.get('X-Logits-K', '3')))); ctc = pp.ocr.provides_ctc_logits; want = self.headers.get('X-Logits', '').lower() == 'true'
                     if want and ctc:
                         with DenseTap(pp.ocr.ocr_engine) as tap: pl = pp.process_page(img, PageLayout(id=pid, page_size=(H, W)))
                         ls = list(pl.lines_iterator()); dense = dict(zip((l.id for l in ls), tap.slices)) if len(ls) == len(tap.slices) else {}
                     else:
                         pl = pp.process_page(img, PageLayout(id=pid, page_size=(H, W))); dense = None
                     body = compact_page(pl, pid, W, H, fmt, trunc, engine_info(os.path.basename(MD)), detail='lines' if self.headers.get('X-Detail') == 'lines' else 'words',
-                                        dense=dense, crop_engine=pp.line_cropper.crop_engine, k=K, alphabet=pp.ocr.ocr_engine.characters,
+                                        dense=dense, crop_engine=pp.line_cropper.crop_engine, k=k, blob=blob, alphabet=pp.ocr.ocr_engine.characters,
                                         unavailable='model_type transformer' if want and not ctc else None)
                 else:
                     pl = pp.process_page(img, PageLayout(id=pid, page_size=(H, W)))
                     ap = f'{_tmpdir()}/{pid}.alto.xml'; pl.to_altoxml(ap); add_polygons(ap, pl, W, H); alto = open(ap, encoding='utf-8').read(); os.remove(ap)
                 N[0] += 1
-            if v2: self._send(200, body, separators=(',', ':'))
+            if v2 and dense is not None: self._send(200, None, raw=binary_body(body, blob))
+            elif v2: self._send(200, body, separators=(',', ':'))
             else:
                 raw = {l.id: l.transcription for r in pl.regions for l in r.lines if l.transcription and l.transcription.strip()}
                 ids = [l.id for r in pl.regions for l in r.lines if l.transcription and l.transcription.strip()]
