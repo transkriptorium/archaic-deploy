@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use archaic_deploy_core::{
-    Action, Deployment, DeploymentsFile, Live, Manager, Plan, PlanItem, PolicyKind, SystemClock,
-    Timing,
+    Action, DeploymentsFile, Live, Manager, Plan, PlanItem, PolicyKind, SystemClock, Timing,
+    container_spec,
 };
 
 use crate::{Backend, Computed, Probe, R, wait_all};
@@ -20,36 +20,52 @@ pub(crate) struct Opts<'a> {
     pub poll: Duration,
 }
 
-/// The container an item replaces or removes. `None` for a create.
-fn victim<'a>(live: &'a [Live], it: &PlanItem, fleet: &str) -> Option<&'a Live> {
-    let from = it.from.as_ref();
-    match it.action {
-        Action::Delete => live
-            .iter()
-            .find(|l| l.is_ours(fleet) && l.deployment == it.name && l.host == it.host),
-        Action::Update | Action::Move => live.iter().find(|l| {
-            l.is_ours(fleet) && l.deployment == it.name && from.is_some_and(|f| l.host == f.host)
-        }),
-        Action::Adopt => live.iter().find(|l| {
-            l.fleet.is_none()
-                && l.spec_hash.is_none()
-                && from.is_some_and(|f| {
-                    l.host == f.host
-                        && (l.deployment == it.name || l.port == Some(f.port.into_inner()))
-                })
-        }),
-        Action::Create | Action::Keep => None,
+/// The exact container the plan recorded for an item, on the host it was read from.
+fn victim<'a>(live: &'a [Live], it: &PlanItem) -> Option<&'a Live> {
+    let host = it.from.as_ref().map_or(&it.host, |f| &f.host);
+    let id = it.container.as_ref()?;
+    live.iter().find(|l| l.id == *id && l.host == *host)
+}
+
+/// Stops each item's container, one by one; a failure names what is already down.
+async fn stop_items(
+    items: &[&PlanItem],
+    c: &Computed,
+    stopped: &mut Vec<String>,
+    out: &mut dyn Write,
+) -> R<()> {
+    for it in items {
+        let Some(l) = victim(&c.live, it) else {
+            continue;
+        };
+        // The fleet label must match, or it is an unlabelled adoption.
+        let adopt = it.action == Action::Adopt;
+        let r = if !(l.is_ours(&c.plan.fleet) || (adopt && l.fleet.is_none())) {
+            Err(format!("refused to stop {} (not this fleet's)", l.id.0))
+        } else {
+            match c.hosts.get(&l.host) {
+                Some(h) => h
+                    .stop(&l.id)
+                    .await
+                    .map_err(|e| format!("host {}: {e}", l.host)),
+                None => Err(format!("host {}: not configured", l.host)),
+            }
+        };
+        if let Err(e) = r {
+            return Err(if stopped.is_empty() {
+                e
+            } else {
+                format!("{e}; already stopped and down: {}", stopped.join(", "))
+            });
+        }
+        stopped.push(format!("{} on {}", it.name, l.host));
+        writeln!(out, "stopped {} on {}", it.name, l.host).map_err(|e| e.to_string())?;
     }
+    Ok(())
 }
 
 pub(crate) async fn apply(c: Computed, probe: Probe, o: &Opts<'_>, out: &mut dyn Write) -> R<i32> {
-    let Computed {
-        d,
-        hosts,
-        live,
-        plan,
-        ..
-    } = c;
+    let plan = &c.plan;
     if let Some(p) = o.saved {
         let text = std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?;
         let saved: Plan =
@@ -66,6 +82,20 @@ pub(crate) async fn apply(c: Computed, probe: Probe, o: &Opts<'_>, out: &mut dyn
         writeln!(out, "warning: {m}").map_err(w)?;
     }
     let fleet = plan.fleet.as_str();
+    let changing = |i: &&PlanItem| !matches!(i.action, Action::Keep | Action::Create);
+    let unknown: Vec<String> = plan
+        .items
+        .iter()
+        .filter(changing)
+        .filter(|i| i.leases.is_none())
+        .map(|i| i.name.to_string())
+        .collect();
+    if !unknown.is_empty() && !o.force_leases {
+        return Err(format!(
+            "lease counts unknown: run with --server or --force-leases (refused: {})",
+            unknown.join(", ")
+        ));
+    }
     let mut skipped = false;
     let (mut starts, mut deletes): (Vec<&PlanItem>, Vec<&PlanItem>) = (vec![], vec![]);
     for it in plan.items.iter().filter(|i| i.action != Action::Keep) {
@@ -91,8 +121,17 @@ pub(crate) async fn apply(c: Computed, probe: Probe, o: &Opts<'_>, out: &mut dyn
     // Nothing is touched when a start would land on a container that is not ours.
     for it in &starts {
         let Some(to) = &it.to else { continue };
+        let cname =
+            c.d.file
+                .deployments
+                .iter()
+                .find(|x| x.name == it.name)
+                .and_then(|x| container_spec(x, None).ok())
+                .map(|s| s.name);
         if let Some(f) = plan.foreign.iter().find(|f| {
-            f.deployment == it.name || (f.host == to.host && f.port == Some(to.port.into_inner()))
+            f.deployment == it.name
+                || cname.as_deref().is_some_and(|n| n == f.name)
+                || (f.host == to.host && f.port == Some(to.port.into_inner()))
         }) {
             return Err(format!(
                 "refused: {} on {}:{} collides with foreign container {} ({}); nothing was changed",
@@ -100,38 +139,36 @@ pub(crate) async fn apply(c: Computed, probe: Probe, o: &Opts<'_>, out: &mut dyn
             ));
         }
     }
-    // Every stop goes through here: the fleet label must match, or it is an unlabelled adoption.
-    let stop = |l: &Live, adopt: bool| {
-        let host = hosts.get(&l.host).cloned();
-        let ok = l.is_ours(fleet) || (adopt && l.fleet.is_none());
-        let id = l.id.clone();
-        let name = l.host.to_string();
-        async move {
-            if !ok {
-                return Err(format!("refused to stop {} (not this fleet's)", id.0));
-            }
-            let h = host.ok_or(format!("host {name}: not configured"))?;
-            h.stop(&id).await.map_err(|e| format!("host {name}: {e}"))
-        }
+    // A move to another host starts beside the old container; everything else shares the old
+    // container's name, so the old one must go first.
+    let cross = |i: &&PlanItem| {
+        i.action == Action::Move
+            && i.from
+                .as_ref()
+                .zip(i.to.as_ref())
+                .is_some_and(|(f, t)| f.host != t.host)
     };
-    for it in starts.iter().filter(|i| i.action != Action::Create) {
-        if let Some(l) = victim(&live, it, fleet) {
-            stop(l, it.action == Action::Adopt).await?;
-            writeln!(out, "stopped {} on {}", it.name, l.host).map_err(w)?;
+    let (beside, first): (Vec<&PlanItem>, Vec<&PlanItem>) = starts
+        .iter()
+        .copied()
+        .filter(|i| i.action != Action::Create)
+        .partition(cross);
+    let mut stopped = Vec::new();
+    stop_items(&first, &c, &mut stopped, out).await?;
+    let started: R<bool> = async {
+        if starts.is_empty() {
+            return Ok(true);
         }
-    }
-    let mut ready = true;
-    if !starts.is_empty() {
-        let deployments: Vec<Deployment> = d
-            .file
-            .deployments
-            .iter()
-            .filter(|x| starts.iter().any(|i| i.name == x.name))
-            .cloned()
-            .collect();
         let file = DeploymentsFile {
-            deployments,
-            ..d.file.clone()
+            deployments: c
+                .d
+                .file
+                .deployments
+                .iter()
+                .filter(|x| starts.iter().any(|i| i.name == x.name))
+                .cloned()
+                .collect(),
+            ..c.d.file.clone()
         };
         let probe = probe.unwrap_or_else(|| Arc::new(archaic_deploy_agent::HttpProbe::new()));
         let timing = Timing {
@@ -139,8 +176,8 @@ pub(crate) async fn apply(c: Computed, probe: Probe, o: &Opts<'_>, out: &mut dyn
             ..Timing::default()
         };
         let m = Arc::new(Manager::new(
-            hosts.clone(),
-            d.file.hosts.clone(),
+            c.hosts.clone(),
+            c.d.file.hosts.clone(),
             probe,
             Arc::new(SystemClock),
             timing,
@@ -161,18 +198,26 @@ pub(crate) async fn apply(c: Computed, probe: Probe, o: &Opts<'_>, out: &mut dyn
             .iter()
             .map(|x| x.name.to_string())
             .collect();
-        let b = Backend::Local(m);
-        ready = wait_all(&b, &names, o.poll, o.wait, out).await?;
+        wait_all(&Backend::Local(m), &names, o.poll, o.wait, out).await
     }
+    .await;
+    let ready = match started {
+        Ok(r) => r,
+        Err(e) => {
+            for it in &first {
+                writeln!(out, "{} is down: {e}", it.name).map_err(w)?;
+            }
+            return Err(e);
+        }
+    };
     if !ready {
-        writeln!(out, "starts are not ready: nothing was deleted").map_err(w)?;
+        for it in &first {
+            writeln!(out, "{} is down unless it reported ready above", it.name).map_err(w)?;
+        }
+        writeln!(out, "starts are not ready: nothing more was stopped").map_err(w)?;
         return Ok(1);
     }
-    for it in &deletes {
-        if let Some(l) = victim(&live, it, fleet) {
-            stop(l, false).await?;
-            writeln!(out, "deleted {} on {}", it.name, l.host).map_err(w)?;
-        }
-    }
+    let late: Vec<&PlanItem> = beside.into_iter().chain(deletes).collect();
+    stop_items(&late, &c, &mut stopped, out).await?;
     Ok(i32::from(skipped))
 }

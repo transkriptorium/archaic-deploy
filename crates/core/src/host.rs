@@ -18,6 +18,9 @@ pub enum ContainerState {
 pub struct ManagedContainer {
     pub id: ContainerId,
     pub deployment: DeploymentName,
+    /// The runtime's container name; empty when the runtime does not report one.
+    #[serde(default)]
+    pub name: String,
     pub state: ContainerState,
     #[serde(default)]
     pub labels: std::collections::BTreeMap<String, String>,

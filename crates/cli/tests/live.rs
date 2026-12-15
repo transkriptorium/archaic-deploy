@@ -35,6 +35,7 @@ impl GpuSource for Fake {
 
 fn one(dep: &str) -> ManagedContainer {
     ManagedContainer {
+        name: String::new(),
         id: ContainerId(format!("c-{dep}")),
         deployment: DeploymentName::try_new(dep).unwrap(),
         state: ContainerState::Running,

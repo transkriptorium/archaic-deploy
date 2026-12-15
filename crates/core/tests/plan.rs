@@ -27,6 +27,7 @@ fn live_of(p: &Placed, fleet: Option<&str>) -> Vec<Live> {
         .map(|(i, d)| {
             let s = container_spec(d, fleet).unwrap();
             Live {
+                name: String::new(),
                 host: d.placement.host.clone(),
                 id: ContainerId(format!("c{i}")),
                 deployment: d.name.clone(),

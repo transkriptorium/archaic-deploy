@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    Deployment, DeploymentName, GpuInfo, HostName, Live, Placed, Placement, PolicyKind,
-    container_spec, requested_mib, spec_hash,
+    ContainerId, Deployment, DeploymentName, GpuInfo, HostName, Live, Placed, Placement,
+    PolicyKind, container_spec, requested_mib, spec_hash,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,6 +28,9 @@ pub struct PlanItem {
     pub host: HostName,
     pub from: Option<Placement>,
     pub to: Option<Placement>,
+    /// The live container this item replaces or removes: the exact one, never re-matched.
+    #[serde(default)]
+    pub container: Option<ContainerId>,
     pub leases: Option<u32>,
     pub reason: String,
 }
@@ -118,8 +121,8 @@ pub fn make_plan(
                     })
                     .map(|i| (i, true))
             });
-        let (action, from, reason) = match found {
-            None => (Action::Create, None, "not running".to_string()),
+        let (action, from, reason, container) = match found {
+            None => (Action::Create, None, "not running".to_string(), None),
             Some((i, adopt)) => {
                 taken[i] = true;
                 let l = &live[i];
@@ -145,7 +148,7 @@ pub fn make_plan(
                 if matches!(a, Action::Keep | Action::Update | Action::Adopt) {
                     running.push(d.name.clone());
                 }
-                (a, Some(from), why.to_string())
+                (a, Some(from), why.to_string(), Some(l.id.clone()))
             }
         };
         items.push(PlanItem {
@@ -154,6 +157,7 @@ pub fn make_plan(
             host: d.placement.host.clone(),
             from,
             to: Some(d.placement.clone()),
+            container,
             leases: None,
             reason,
         });
@@ -170,6 +174,7 @@ pub fn make_plan(
                 host: l.host.clone(),
                 from: None,
                 to: None,
+                container: Some(l.id.clone()),
                 leases: None,
                 reason: "no longer required".into(),
             });

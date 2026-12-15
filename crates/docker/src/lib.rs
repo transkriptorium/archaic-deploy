@@ -211,9 +211,16 @@ impl ContainerRuntime for DockerRuntime {
             let Ok(deployment) = DeploymentName::try_new(label) else {
                 continue;
             };
+            let name = c
+                .names
+                .as_ref()
+                .and_then(|n| n.first())
+                .map(|n| n.trim_start_matches('/').to_string())
+                .unwrap_or_default();
             let id = ContainerId(id);
             let state = self.state(&id).await?;
             out.push(ManagedContainer {
+                name,
                 id,
                 deployment,
                 state,

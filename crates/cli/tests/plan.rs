@@ -59,6 +59,7 @@ fn applied() -> Vec<ManagedContainer> {
         .map(|dep| {
             let spec = container_spec(dep, Some("example")).unwrap();
             ManagedContainer {
+                name: String::new(),
                 id: ContainerId(format!("c-{}", dep.name)),
                 deployment: dep.name.clone(),
                 state: ContainerState::Running,
@@ -236,6 +237,7 @@ async fn our_own_containers_are_not_outside_use() {
 async fn foreign_container_is_listed() {
     let mut c = applied();
     c.push(ManagedContainer {
+        name: String::new(),
         id: ContainerId("c-stray".into()),
         deployment: DeploymentName::try_new("stray").unwrap(),
         state: ContainerState::Running,

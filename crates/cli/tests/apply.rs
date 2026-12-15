@@ -14,31 +14,66 @@ const HOSTS: &str = concat!(
     "/../../examples/fleet-hosts.yaml"
 );
 
+type Log = Arc<Mutex<Vec<String>>>;
+
 /// A host that keeps what it started, with the published port, and logs every call.
 #[derive(Default)]
-struct Fake(Mutex<(Vec<ManagedContainer>, Vec<String>)>);
+struct Fake {
+    st: Mutex<(Vec<ManagedContainer>, Vec<String>)>,
+    tag: String,
+    shared: Log,
+    fail_start: bool,
+    fail_stop: Option<String>,
+}
 
 impl Fake {
     fn with(c: Vec<ManagedContainer>) -> Arc<Fake> {
-        Arc::new(Fake(Mutex::new((c, vec![]))))
+        Arc::new(Fake {
+            st: Mutex::new((c, vec![])),
+            ..Fake::default()
+        })
+    }
+    fn tagged(c: Vec<ManagedContainer>, tag: &str, shared: &Log) -> Arc<Fake> {
+        Arc::new(Fake {
+            st: Mutex::new((c, vec![])),
+            tag: tag.into(),
+            shared: shared.clone(),
+            ..Fake::default()
+        })
+    }
+    fn failing(c: Vec<ManagedContainer>, start: bool, stop: Option<&str>) -> Arc<Fake> {
+        Arc::new(Fake {
+            st: Mutex::new((c, vec![])),
+            fail_start: start,
+            fail_stop: stop.map(String::from),
+            ..Fake::default()
+        })
     }
     fn calls(&self) -> Vec<String> {
-        self.0.lock().unwrap().1.clone()
+        self.st.lock().unwrap().1.clone()
     }
     fn containers(&self) -> Vec<ManagedContainer> {
-        self.0.lock().unwrap().0.clone()
+        self.st.lock().unwrap().0.clone()
     }
 }
 
 #[async_trait]
 impl ContainerRuntime for Fake {
     async fn start(&self, spec: &ContainerSpec) -> Result<ContainerId, HostError> {
-        let mut g = self.0.lock().unwrap();
+        if self.fail_start {
+            return Err(HostError::Other("no space left".into()));
+        }
+        let mut g = self.st.lock().unwrap();
         g.1.push(format!("start {}", spec.name));
+        self.shared
+            .lock()
+            .unwrap()
+            .push(format!("{} start {}", self.tag, spec.name));
         let dep = spec.labels[LABEL_DEPLOYMENT].clone();
         let id = ContainerId(format!("c-{dep}"));
         g.0.retain(|c| c.id != id);
         g.0.push(ManagedContainer {
+            name: spec.name.clone(),
             id: id.clone(),
             deployment: DeploymentName::try_new(dep).unwrap(),
             state: ContainerState::Running,
@@ -49,13 +84,20 @@ impl ContainerRuntime for Fake {
         Ok(id)
     }
     async fn stop(&self, id: &ContainerId) -> Result<(), HostError> {
-        let mut g = self.0.lock().unwrap();
+        if self.fail_stop.as_deref() == Some(id.0.as_str()) {
+            return Err(HostError::Other("stop refused".into()));
+        }
+        let mut g = self.st.lock().unwrap();
         g.1.push(format!("stop {}", id.0));
+        self.shared
+            .lock()
+            .unwrap()
+            .push(format!("{} stop {}", self.tag, id.0));
         g.0.retain(|c| c.id != *id);
         Ok(())
     }
     async fn state(&self, id: &ContainerId) -> Result<ContainerState, HostError> {
-        let g = self.0.lock().unwrap();
+        let g = self.st.lock().unwrap();
         Ok(g.0
             .iter()
             .find(|c| c.id == *id)
@@ -128,12 +170,27 @@ async fn run(
     f: &Arc<Fake>,
     ready: bool,
 ) -> (i32, String, String) {
+    run_on(cmd, recipe, extra, &[("gpu1", f)], ready).await
+}
+
+async fn run_on(
+    cmd: &str,
+    recipe: &str,
+    extra: &[&str],
+    fakes: &[(&str, &Arc<Fake>)],
+    ready: bool,
+) -> (i32, String, String) {
     let mut args = recipe_set(recipe, extra);
     args[3] = cmd.into();
-    let hosts: BTreeMap<HostName, Arc<dyn Host>> = BTreeMap::from([(
-        HostName::try_new("gpu1").unwrap(),
-        Arc::clone(f) as Arc<dyn Host>,
-    )]);
+    let hosts: BTreeMap<HostName, Arc<dyn Host>> = fakes
+        .iter()
+        .map(|(n, f)| {
+            (
+                HostName::try_new(*n).unwrap(),
+                Arc::clone(f) as Arc<dyn Host>,
+            )
+        })
+        .collect();
     let (mut o, mut e) = (vec![], vec![]);
     let code = run_with_probe(
         args,
@@ -178,6 +235,7 @@ fn mc(dep: &Deployment, fleet: Option<&str>, hash: bool) -> ManagedContainer {
         None => labels.remove(LABEL_FLEET),
     };
     ManagedContainer {
+        name: container_spec(dep, None).unwrap().name,
         id: ContainerId(format!("c-{}", dep.name)),
         deployment: dep.name.clone(),
         state: ContainerState::Running,
@@ -196,6 +254,7 @@ fn applied() -> Vec<ManagedContainer> {
 
 fn stray(name: &str, fleet: &str) -> ManagedContainer {
     ManagedContainer {
+        name: format!("hand-{name}"),
         id: ContainerId(format!("c-{name}")),
         deployment: DeploymentName::try_new(name).unwrap(),
         state: ContainerState::Running,
@@ -234,7 +293,7 @@ async fn delete_happens_after_creates_are_ready() {
     live.retain(|c| c.deployment != old.name);
     live.push(mc(&gone, Some("example"), true));
     let f = Fake::with(live);
-    let (code, out, _) = apply(&[], &f).await;
+    let (code, out, _) = apply(&["--force-leases"], &f).await;
     assert_eq!(code, 0, "{out}");
     let c = f.calls();
     assert!(
@@ -247,7 +306,7 @@ async fn delete_happens_after_creates_are_ready() {
     let (code, out, _) = run(
         "apply",
         "transcribe-pages",
-        &["--wait-secs", "1"],
+        &["--wait-secs", "1", "--force-leases"],
         &f,
         false,
     )
@@ -269,11 +328,11 @@ fn moved() -> Vec<ManagedContainer> {
 #[tokio::test]
 async fn move_is_skipped_without_allow_moves_and_done_with_it() {
     let f = Fake::with(moved());
-    let (code, out, _) = apply(&[], &f).await;
+    let (code, out, _) = apply(&["--force-leases"], &f).await;
     assert_eq!(code, 1);
     assert!(out.contains("needs --allow-moves"), "{out}");
     assert!(f.calls().is_empty(), "{:?}", f.calls());
-    let (code, out, _) = apply(&["--allow-moves"], &f).await;
+    let (code, out, _) = apply(&["--allow-moves", "--force-leases"], &f).await;
     assert_eq!(code, 0, "{out}");
     let c = f.calls();
     assert!(
@@ -288,10 +347,10 @@ async fn adopt_recreates_with_labels_under_allow_moves() {
     let mut live = applied();
     live[0] = mc(&d[0], None, false);
     let f = Fake::with(live);
-    let (code, _, _) = apply(&[], &f).await;
+    let (code, _, _) = apply(&["--force-leases"], &f).await;
     assert_eq!(code, 1);
     assert!(f.calls().is_empty());
-    let (code, out, _) = apply(&["--allow-moves"], &f).await;
+    let (code, out, _) = apply(&["--allow-moves", "--force-leases"], &f).await;
     assert_eq!(code, 0, "{out}");
     let c = f
         .containers()
@@ -349,7 +408,7 @@ async fn foreign_and_other_fleet_containers_are_never_stopped() {
     live.last_mut().unwrap().labels.clear();
     live.push(mc(&gone, Some("example"), true));
     let f = Fake::with(live);
-    let (code, out, _) = apply(&[], &f).await;
+    let (code, out, _) = apply(&["--force-leases"], &f).await;
     assert_eq!(code, 0, "{out}");
     assert_eq!(f.calls(), vec!["stop c-old-0".to_string()]);
 }
@@ -413,4 +472,124 @@ async fn apply_then_plan_is_no_changes() {
     let (code, out, err) = run("plan", "transcribe-pages", &[], &f, true).await;
     assert_eq!((code, err.as_str()), (0, ""), "{out}");
     assert!(out.contains("no changes"), "{out}");
+}
+
+#[tokio::test]
+async fn unknown_lease_counts_refuse_every_non_create_item() {
+    let mut live = applied();
+    live[0]
+        .labels
+        .insert(LABEL_SPEC_HASH.into(), "stale".into());
+    let f = Fake::with(live);
+    let (code, _, err) = apply(&[], &f).await;
+    assert_eq!(code, 1);
+    assert!(
+        err.contains("lease counts unknown: run with --server or --force-leases")
+            && err.contains(derived()[0].name.as_ref() as &str),
+        "{err}"
+    );
+    assert!(f.calls().is_empty());
+}
+
+#[tokio::test]
+async fn move_to_another_host_starts_first_and_stops_the_old_one_after() {
+    let d = derived();
+    let log: Log = Arc::default();
+    let old = Fake::tagged(vec![mc(&d[0], Some("example"), true)], "gpu2", &log);
+    let mut live = applied();
+    live.remove(0);
+    let new = Fake::tagged(live, "gpu1", &log);
+    let (code, out, err) = run_on(
+        "apply",
+        "transcribe-pages",
+        &["--allow-moves", "--force-leases", "--wait-secs", "5"],
+        &[("gpu1", &new), ("gpu2", &old)],
+        true,
+    )
+    .await;
+    assert_eq!((code, err.as_str()), (0, ""), "{out}");
+    let l = log.lock().unwrap().clone();
+    assert!(
+        pos(&l, &format!("gpu1 start archaic-deploy-{}", d[0].name))
+            < pos(&l, &format!("gpu2 stop c-{}", d[0].name)),
+        "{l:?}"
+    );
+    // The replacement never became ready: the old container stays.
+    let log: Log = Arc::default();
+    let old = Fake::tagged(vec![mc(&d[0], Some("example"), true)], "gpu2", &log);
+    let new = Fake::tagged(vec![], "gpu1", &log);
+    let (code, _, _) = run_on(
+        "apply",
+        "transcribe-pages",
+        &["--allow-moves", "--force-leases", "--wait-secs", "1"],
+        &[("gpu1", &new), ("gpu2", &old)],
+        false,
+    )
+    .await;
+    assert_eq!(code, 1);
+    assert!(old.calls().is_empty(), "{:?}", old.calls());
+}
+
+#[tokio::test]
+async fn update_that_fails_to_start_says_it_is_down() {
+    let d = derived();
+    let mut live = applied();
+    live[0]
+        .labels
+        .insert(LABEL_SPEC_HASH.into(), "stale".into());
+    let f = Fake::failing(live, true, None);
+    let (code, out, err) = apply(&["--force-leases"], &f).await;
+    assert_eq!(code, 1);
+    assert!(out.contains(&format!("{} is down: ", d[0].name)), "{out}");
+    assert!(err.contains("no space left"), "{err}");
+}
+
+#[tokio::test]
+async fn adopt_stops_the_exact_container_the_plan_matched() {
+    let d = derived();
+    let mut first = mc(&d[0], None, false);
+    first.id = ContainerId("c-first".into());
+    first.deployment = DeploymentName::try_new("aaa").unwrap();
+    first.image = "other-image".into();
+    let second = mc(&d[0], None, false);
+    let mut live = applied();
+    live[0] = second;
+    live.insert(0, first);
+    let f = Fake::with(live);
+    let (_, out, _) = run("plan", "transcribe-pages", &["--json"], &f, true).await;
+    let p: Plan = serde_json::from_str(&out).unwrap();
+    let it = p.items.iter().find(|i| i.name == d[0].name).unwrap();
+    assert_eq!(it.container, Some(ContainerId(format!("c-{}", d[0].name))));
+    // The other container shares the port, so the start is refused and nothing is stopped.
+    let (code, _, err) = apply(&["--allow-moves", "--force-leases"], &f).await;
+    assert_eq!(code, 1);
+    assert!(err.contains("foreign container c-first"), "{err}");
+    assert!(f.calls().is_empty());
+}
+
+#[tokio::test]
+async fn a_container_named_like_ours_is_foreign_whatever_its_label() {
+    let d = derived();
+    let mut other = stray("elsewhere", "other");
+    other.name = container_spec(&d[0], None).unwrap().name;
+    let f = Fake::with(vec![other]);
+    let (code, _, err) = apply(&[], &f).await;
+    assert_eq!(code, 1);
+    assert!(err.contains("foreign container c-elsewhere"), "{err}");
+    assert!(f.calls().is_empty());
+}
+
+#[tokio::test]
+async fn a_failed_stop_names_what_is_already_down() {
+    let d = derived();
+    let mut live = applied();
+    for n in ["old-0", "old-1"] {
+        let mut g = d[0].clone();
+        g.name = DeploymentName::try_new(n).unwrap();
+        live.push(mc(&g, Some("example"), true));
+    }
+    let f = Fake::failing(live, false, Some("c-old-1"));
+    let (code, _, err) = apply(&["--force-leases"], &f).await;
+    assert_eq!(code, 1);
+    assert!(err.contains("already stopped and down: old-0"), "{err}");
 }

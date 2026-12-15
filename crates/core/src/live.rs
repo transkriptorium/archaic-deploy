@@ -11,6 +11,8 @@ pub struct Live {
     pub host: HostName,
     pub id: ContainerId,
     pub deployment: DeploymentName,
+    #[serde(default)]
+    pub name: String,
     pub state: ContainerState,
     pub spec_hash: Option<String>,
     pub fleet: Option<String>,
@@ -21,6 +23,7 @@ pub struct Live {
 impl Live {
     pub fn from_managed(host: HostName, m: &ManagedContainer) -> Live {
         Live {
+            name: m.name.clone(),
             host,
             id: m.id.clone(),
             deployment: m.deployment.clone(),

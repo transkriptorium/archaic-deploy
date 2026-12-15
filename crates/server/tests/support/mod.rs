@@ -33,6 +33,7 @@ impl FakeHost {
     }
     pub fn add_container(&self, id: &str, deployment: &str, state: ContainerState) {
         self.0.lock().unwrap().containers.push(ManagedContainer {
+            name: String::new(),
             id: ContainerId(id.into()),
             deployment: DeploymentName::try_new(deployment).unwrap(),
             state,
@@ -85,6 +86,7 @@ impl ContainerRuntime for FakeHost {
             let id = ContainerId(format!("c-{dep}"));
             g.containers.retain(|c| c.id != id);
             g.containers.push(ManagedContainer {
+                name: String::new(),
                 id: id.clone(),
                 deployment: DeploymentName::try_new(dep.as_str()).unwrap(),
                 state: ContainerState::Running,
