@@ -1,0 +1,380 @@
+use archaic_deploy_core::*;
+
+const D: &str = "sha256:d825baf9ce4b1b6bfc5ecc7b79880c7e6748c65a72d697ce3d47607aafa84c6e";
+const OD: &str = "policies:\n  - {service: vllm, model: org/b, policy: {kind: on_demand, idle_stop_minutes: 30}}\n";
+
+fn fleet(gpus: &str, extra: &str) -> FleetFile {
+    FleetFile::from_yaml(&format!(
+        "fleet: f\nlive_recipes: [r0, r1, r2, r3]\nhosts:\n  gpu1:\n    kind: agent\n    url: \"http://10.0.0.5:7070\"\n    key_env: K\n    gpus: [{gpus}]\n    bind: 10.0.0.5\n    ports: {{from: 8300, to: 8305}}\n    mount_roots: [/models]\n{extra}"
+    ))
+    .unwrap()
+}
+
+fn cat(entries: &str) -> Catalogue {
+    Catalogue::from_yaml(&format!("vllm:\n{entries}")).unwrap()
+}
+
+fn vllm(model: &str, tiers: &str, replicas: u32, policy: &str, extra: &str) -> String {
+    format!(
+        "  {model}:\n    image: \"v/v:1@{D}\"\n    default_max_model_len: 4096\n    fractions: {tiers}\n    replicas: {replicas}\n    policy: {policy}\n{extra}"
+    )
+}
+
+fn want(c: &Catalogue, f: &FleetFile, models: &[(&str, Option<u64>)]) -> Vec<Wanted> {
+    let ms: Vec<String> = models
+        .iter()
+        .enumerate()
+        .map(|(i, (m, ctx))| {
+            let ctx = ctx.map_or(String::new(), |c| format!(r#","min_context":{c}"#));
+            format!(r#""k{i}":{{"model":"{m}"{ctx}}}"#)
+        })
+        .collect();
+    // keys other than "vllm" are refused, so one recipe per model
+    let rs: Vec<RecipeReqs> = ms
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            let m = m.replacen(&format!("k{i}"), "vllm", 1);
+            RecipeReqs::from_json(&format!(r#"{{"recipe":"r{i}","models":{{{m}}}}}"#)).unwrap()
+        })
+        .collect();
+    derive(&rs, c, f).unwrap()
+}
+
+fn free(d: &Deployment) -> (String, u32, u16) {
+    (
+        d.name.to_string(),
+        d.placement.gpu,
+        d.placement.port.into_inner(),
+    )
+}
+
+#[test]
+fn ffd_fills_the_card_then_the_next() {
+    let f = fleet(
+        "{index: 0, total_mib: 1000}, {index: 1, total_mib: 1000}",
+        "",
+    );
+    let c = cat(&(vllm(
+        "org/a",
+        "[{min_card_mib: 1, fraction: 0.75}]",
+        1,
+        "always_on",
+        "",
+    ) + &vllm(
+        "org/b",
+        "[{min_card_mib: 1, fraction: 0.25}]",
+        1,
+        "always_on",
+        "",
+    ) + &vllm(
+        "org/c",
+        "[{min_card_mib: 1, fraction: 0.5}]",
+        1,
+        "always_on",
+        "",
+    )));
+    let w = want(&c, &f, &[("org/a", None), ("org/b", None), ("org/c", None)]);
+    let p = place(&w, &f, &[]).unwrap();
+    let gpu = |n: &str| {
+        p.deployments
+            .iter()
+            .find(|d| d.name.as_ref().contains(n))
+            .unwrap()
+            .placement
+            .gpu
+    };
+    // a (750) then c (500) does not fit beside it, so c opens card 1; b (250) first-fits card 0.
+    assert_eq!((gpu("-a-"), gpu("-c-"), gpu("-b-")), (0, 1, 0));
+    assert_eq!(p.budgets[0].always_on_mib, 1000);
+    assert_eq!(p.budgets[1].always_on_mib, 500);
+}
+
+#[test]
+fn pin_wins_and_reserves_its_port() {
+    let f = fleet(
+        "{index: 0, total_mib: 1000}, {index: 1, total_mib: 1000}",
+        "pins:\n  - {service: vllm, model: org/b, host: gpu1, gpu: 1, port: 8300}\n",
+    );
+    let c = cat(&(vllm(
+        "org/a",
+        "[{min_card_mib: 1, fraction: 0.3}]",
+        1,
+        "always_on",
+        "",
+    ) + &vllm(
+        "org/b",
+        "[{min_card_mib: 1, fraction: 0.3}]",
+        1,
+        "always_on",
+        "",
+    )));
+    let w = want(&c, &f, &[("org/a", None), ("org/b", None)]);
+    let p = place(&w, &f, &[]).unwrap();
+    let b = p
+        .deployments
+        .iter()
+        .find(|d| d.name.as_ref().contains("-b-"))
+        .unwrap();
+    let a = p
+        .deployments
+        .iter()
+        .find(|d| d.name.as_ref().contains("-a-"))
+        .unwrap();
+    assert_eq!((b.placement.gpu, b.placement.port.into_inner()), (1, 8300));
+    assert_eq!((a.placement.gpu, a.placement.port.into_inner()), (0, 8301));
+}
+
+#[test]
+fn running_placement_is_kept_when_it_still_fits() {
+    let f = fleet(
+        "{index: 0, total_mib: 1000}, {index: 1, total_mib: 1000}",
+        "",
+    );
+    let c = cat(&(vllm(
+        "org/a",
+        "[{min_card_mib: 1, fraction: 0.3}]",
+        2,
+        "always_on",
+        "",
+    ) + &vllm(
+        "org/b",
+        "[{min_card_mib: 1, fraction: 0.6}]",
+        1,
+        "always_on",
+        "",
+    )));
+    let w = want(&c, &f, &[("org/a", None), ("org/b", None)]);
+    let first = place(&w, &f, &[]).unwrap();
+    assert_eq!(first, place(&w, &f, &[]).unwrap());
+    let again = place(&w, &f, &first.deployments).unwrap();
+    assert_eq!(first, again);
+    // A running deployment on a card with a port other than the lowest stays put.
+    let mut cur = first.deployments.clone();
+    cur[0].placement.gpu = 1;
+    cur[0].placement.port = Port::try_new(8305).unwrap();
+    let kept = place(&w, &f, &cur).unwrap();
+    assert_eq!(
+        free(&kept.deployments[0]),
+        (cur[0].name.to_string(), 1, 8305)
+    );
+}
+
+#[test]
+fn too_big_names_shortfall() {
+    let f = fleet(
+        "{index: 0, total_mib: 1000}, {index: 1, total_mib: 800}",
+        "",
+    );
+    let c = cat(&vllm(
+        "org/a",
+        "[{min_card_mib: 1, fraction: 0.9}]",
+        1,
+        "always_on",
+        "",
+    ));
+    let c = Catalogue::from_yaml(&format!(
+        "services:\n  pero:\n    image: \"p/p:1@{D}\"\n    gpu_memory_mib: 1500\n    policy: always_on\n"
+    ))
+    .unwrap()
+    .overlay(c);
+    let rs = [
+        RecipeReqs::from_json(r#"{"recipe":"r","services":{"pero":{"concurrency":1}}}"#).unwrap(),
+    ];
+    let w = derive(&rs, &c, &f).unwrap();
+    match place(&w, &f, &[]) {
+        Err(PlaceError::DoesNotFit {
+            name,
+            needs_mib,
+            best_remaining_mib,
+            short_by_mib,
+        }) => {
+            assert_eq!(name.as_ref(), "pero-0");
+            assert_eq!(
+                (needs_mib, best_remaining_mib, short_by_mib),
+                (1500, 1000, 500)
+            );
+        }
+        e => panic!("{e:?}"),
+    }
+}
+
+#[test]
+fn cards_that_fit_only_if_pins_are_ignored_are_an_error() {
+    let f = fleet(
+        "{index: 0, total_mib: 1000}",
+        "pins:\n  - {service: vllm, model: org/a, host: gpu1}\n",
+    );
+    let c = cat(&(vllm(
+        "org/a",
+        "[{min_card_mib: 1, fraction: 0.7}]",
+        1,
+        "always_on",
+        "",
+    ) + &vllm(
+        "org/b",
+        "[{min_card_mib: 1, fraction: 0.5}]",
+        1,
+        "always_on",
+        "",
+    )));
+    let w = want(&c, &f, &[("org/a", None), ("org/b", None)]);
+    match place(&w, &f, &[]) {
+        Err(PlaceError::DoesNotFit {
+            name,
+            needs_mib,
+            best_remaining_mib,
+            short_by_mib,
+        }) => {
+            assert!(name.as_ref().contains("-b-"));
+            assert_eq!(
+                (needs_mib, best_remaining_mib, short_by_mib),
+                (500, 300, 200)
+            );
+        }
+        e => panic!("{e:?}"),
+    }
+    // A pin that cannot fit is a PinConflict naming the shortfall.
+    let f = fleet(
+        "{index: 0, total_mib: 1000}",
+        "pins:\n  - {service: vllm, model: org/a, host: gpu1}\n  - {service: vllm, model: org/b, host: gpu1}\n",
+    );
+    match place(&w, &f, &[]) {
+        Err(PlaceError::PinConflict { reason, .. }) => assert!(reason.contains("short by 200 MiB")),
+        e => panic!("{e:?}"),
+    }
+}
+
+#[test]
+fn on_demand_is_reported_fits_when_started_not_reserved() {
+    let f = fleet("{index: 0, total_mib: 1000}", OD);
+    let c = cat(&(vllm(
+        "org/a",
+        "[{min_card_mib: 1, fraction: 0.75}]",
+        1,
+        "always_on",
+        "",
+    ) + &vllm(
+        "org/b",
+        "[{min_card_mib: 1, fraction: 0.25}]",
+        1,
+        "on_demand",
+        "",
+    )));
+    let w = want(&c, &f, &[("org/a", None), ("org/b", None)]);
+    let p = place(&w, &f, &[]).unwrap();
+    assert_eq!(p.budgets[0].always_on_mib, 750);
+    assert_eq!(p.budgets[0].on_demand.len(), 1);
+    assert_eq!(p.budgets[0].on_demand[0].1, 250);
+    assert!(p.budgets[0].on_demand[0].2);
+    // Bigger than what the always-on set leaves: an error, not a silent drop.
+    let c = cat(&(vllm(
+        "org/a",
+        "[{min_card_mib: 1, fraction: 0.875}]",
+        1,
+        "always_on",
+        "",
+    ) + &vllm(
+        "org/b",
+        "[{min_card_mib: 1, fraction: 0.25}]",
+        1,
+        "on_demand",
+        "",
+    )));
+    let w = want(&c, &f, &[("org/a", None), ("org/b", None)]);
+    assert!(matches!(
+        place(&w, &f, &[]),
+        Err(PlaceError::DoesNotFit {
+            short_by_mib: 125,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn vllm_fractions_per_card_never_exceed_one() {
+    let f = fleet(
+        "{index: 0, total_mib: 1000}, {index: 1, total_mib: 2000}",
+        "",
+    );
+    // Tiers are by value: the 2000 card takes the 0.4 tier, the 1000 card the 0.5 tier.
+    let c = cat(&(vllm(
+        "org/a",
+        "[{min_card_mib: 1, fraction: 0.5}, {min_card_mib: 2000, fraction: 0.4}]",
+        4,
+        "always_on",
+        "",
+    )));
+    let w = want(&c, &f, &[("org/a", Some(8192))]);
+    let p = place(&w, &f, &[]).unwrap();
+    for g in [0, 1] {
+        let sum: f64 = p
+            .deployments
+            .iter()
+            .filter(|d| d.placement.gpu == g)
+            .map(|d| match &d.settings {
+                Settings::Vllm(v) => f64::from(v.gpu_memory_utilization.into_inner()),
+                _ => 0.0,
+            })
+            .sum();
+        assert!(sum <= 1.0 + 1e-6, "card {g}: {sum}");
+    }
+    let Settings::Vllm(v) = &p.deployments[0].settings else {
+        panic!()
+    };
+    assert_eq!(v.max_model_len.into_inner(), 8192);
+    let by_gpu = |g| {
+        p.deployments
+            .iter()
+            .filter(|d| d.placement.gpu == g)
+            .count()
+    };
+    assert_eq!((by_gpu(0), by_gpu(1)), (2, 2));
+}
+
+#[test]
+fn ports_come_from_the_host_range_and_mounts_stay_in_roots() {
+    let f = fleet("{index: 0, total_mib: 1000}", "");
+    let c = cat(&vllm(
+        "org/a",
+        "[{min_card_mib: 1, fraction: 0.2}]",
+        3,
+        "always_on",
+        "",
+    ));
+    let w = want(&c, &f, &[("org/a", None)]);
+    let p = place(&w, &f, &[]).unwrap();
+    let ports: Vec<u16> = p
+        .deployments
+        .iter()
+        .map(|d| d.placement.port.into_inner())
+        .collect();
+    assert_eq!(ports, [8300, 8301, 8302]);
+    assert!(
+        p.deployments
+            .iter()
+            .all(|d| d.placement.bind.ip().to_string() == "10.0.0.5")
+    );
+    let mount = "    mounts:\n      - {host_path: /elsewhere/m, container_path: /m}\n";
+    let c = cat(&vllm(
+        "org/a",
+        "[{min_card_mib: 1, fraction: 0.2}]",
+        1,
+        "always_on",
+        mount,
+    ));
+    let w = want(&c, &f, &[("org/a", None)]);
+    assert!(matches!(
+        place(&w, &f, &[]),
+        Err(PlaceError::MountOutsideRoots { .. })
+    ));
+    let mount = "    mounts:\n      - {host_path: /models/m, container_path: /m}\n";
+    let c = cat(&vllm(
+        "org/a",
+        "[{min_card_mib: 1, fraction: 0.2}]",
+        1,
+        "always_on",
+        mount,
+    ));
+    assert!(place(&want(&c, &f, &[("org/a", None)]), &f, &[]).is_ok());
+}

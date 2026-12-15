@@ -1,0 +1,450 @@
+//! Placement: which card and port each wanted deployment gets.
+
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Component, Path};
+
+use crate::{
+    ConfigError, Deployment, DeploymentName, FleetFile, GpuFraction, HostName, MaxModelLen,
+    ModelId, Mount, Placement, PolicyKind, Port, ServiceKind, ServiceSettings, Settings, VllmEntry,
+    VllmSettings, Wanted, WantedEntry, validate_deployment,
+};
+
+#[derive(Debug, thiserror::Error)]
+pub enum PlaceError {
+    #[error(
+        "{name} needs {needs_mib} MiB but the best card has {best_remaining_mib} MiB left, short by {short_by_mib} MiB"
+    )]
+    DoesNotFit {
+        name: DeploymentName,
+        needs_mib: u64,
+        best_remaining_mib: u64,
+        short_by_mib: u64,
+    },
+    #[error("pin for {name} on {host}: {reason}")]
+    PinConflict {
+        name: DeploymentName,
+        host: HostName,
+        reason: String,
+    },
+    #[error("{name}: no card in the hosts file")]
+    NoCards { name: DeploymentName },
+    #[error("{name}: no fraction tier of {model} applies to any candidate card")]
+    NoTier {
+        name: DeploymentName,
+        model: ModelId,
+    },
+    #[error("{name}: a vllm deployment without a model, or a service without its entry")]
+    BadWanted { name: DeploymentName },
+    #[error("{name}: mount {path} is outside the mount roots of {host}")]
+    MountOutsideRoots {
+        name: DeploymentName,
+        host: HostName,
+        path: String,
+    },
+    #[error("{name}: no free port in the range of {host}")]
+    PortsExhausted {
+        name: DeploymentName,
+        host: HostName,
+    },
+    #[error("{name}: a context of {tokens} tokens is not representable")]
+    ContextTooLarge { name: DeploymentName, tokens: u64 },
+    #[error(transparent)]
+    Invalid(#[from] ConfigError),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CardBudget {
+    pub host: HostName,
+    pub gpu: u32,
+    pub total_mib: u64,
+    pub always_on_mib: u64,
+    /// (name, request, fits when started alone beside the always-on set)
+    pub on_demand: Vec<(DeploymentName, u64, bool)>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Placed {
+    pub deployments: Vec<Deployment>,
+    pub budgets: Vec<CardBudget>,
+}
+
+/// The tier with the largest `min_card_mib <= total` wins, by value.
+fn fraction_for(e: &VllmEntry, total: u64) -> Option<GpuFraction> {
+    e.fractions
+        .iter()
+        .filter(|t| t.min_card_mib <= total)
+        .max_by_key(|t| t.min_card_mib)
+        .map(|t| t.fraction)
+}
+
+fn want(w: &Wanted, total: u64) -> Option<u64> {
+    match &w.entry {
+        WantedEntry::Vllm(e) => {
+            fraction_for(e, total).map(|f| (f64::from(f.into_inner()) * total as f64).ceil() as u64)
+        }
+        WantedEntry::Service(s) => Some(u64::from(s.gpu_memory_mib)),
+    }
+}
+
+/// vLLM: `ceil(fraction x total)` for the tier of that card (as `fit::requested_mib`);
+/// services: `gpu_memory_mib`. A card no tier applies to gives `u64::MAX`: nothing fits.
+pub fn request_mib(w: &Wanted, card_total_mib: u64) -> u64 {
+    want(w, card_total_mib).unwrap_or(u64::MAX)
+}
+
+struct Card {
+    host: HostName,
+    gpu: u32,
+    total: u64,
+    always: u64,
+    vllm: u64,
+    on_demand: Vec<(DeploymentName, u64)>,
+}
+
+impl Card {
+    fn room(&self, is_vllm: bool) -> u64 {
+        let r = self.total.saturating_sub(self.always);
+        if is_vllm {
+            r.min(self.total.saturating_sub(self.vllm))
+        } else {
+            r
+        }
+    }
+}
+
+fn is_always(w: &Wanted) -> bool {
+    w.policy.kind == PolicyKind::AlwaysOn
+}
+
+/// First fit for always-on, the most room for on-demand.
+fn pick(cards: &[Card], w: &Wanted, ok: &dyn Fn(&Card) -> bool) -> Option<usize> {
+    let mut best: Option<(usize, u64)> = None;
+    for (i, c) in cards.iter().enumerate().filter(|(_, c)| ok(c)) {
+        let room = c.room(w.service == ServiceKind::Vllm);
+        if want(w, c.total).is_none_or(|r| r > room) {
+            continue;
+        }
+        if is_always(w) {
+            return Some(i);
+        }
+        if best.is_none_or(|(_, b)| room > b) {
+            best = Some((i, room));
+        }
+    }
+    best.map(|(i, _)| i)
+}
+
+/// (smallest request, largest room) over the eligible cards a tier applies to.
+fn shortfall(
+    cards: &[Card],
+    w: &Wanted,
+    ok: &dyn Fn(&Card) -> bool,
+) -> Result<(u64, u64), PlaceError> {
+    let name = w.name.clone();
+    let mut it = cards.iter().filter(|c| ok(c)).peekable();
+    if it.peek().is_none() {
+        return Err(PlaceError::NoCards { name });
+    }
+    let (mut need, mut best) = (u64::MAX, 0);
+    for c in it {
+        if let Some(r) = want(w, c.total) {
+            need = need.min(r);
+            best = best.max(c.room(w.service == ServiceKind::Vllm));
+        }
+    }
+    match (need, &w.model) {
+        (u64::MAX, Some(model)) => Err(PlaceError::NoTier {
+            name,
+            model: model.clone(),
+        }),
+        _ => Ok((need, best)),
+    }
+}
+
+fn fits_error(cards: &[Card], w: &Wanted) -> PlaceError {
+    match shortfall(cards, w, &|_| true) {
+        Ok((needs_mib, best_remaining_mib)) => PlaceError::DoesNotFit {
+            name: w.name.clone(),
+            needs_mib,
+            best_remaining_mib,
+            short_by_mib: needs_mib.saturating_sub(best_remaining_mib),
+        },
+        Err(e) => e,
+    }
+}
+
+fn lowest_free(fleet: &FleetFile, host: &HostName, used: &BTreeSet<Port>) -> Option<Port> {
+    let r = fleet.hosts.get(host)?.ports;
+    (r.from.into_inner()..=r.to.into_inner())
+        .filter_map(|p| Port::try_new(p).ok())
+        .find(|p| !used.contains(p))
+}
+
+fn inside(m: &Mount, roots: &[String]) -> bool {
+    let p = Path::new(&m.host_path);
+    !p.components().any(|c| c == Component::ParentDir) && roots.iter().any(|r| p.starts_with(r))
+}
+
+fn settings(w: &Wanted, total: u64) -> Result<Settings, PlaceError> {
+    Ok(match &w.entry {
+        WantedEntry::Vllm(e) => {
+            let default = e.default_max_model_len.into_inner();
+            let len = match w.min_context {
+                Some(c) => u32::try_from(c).map(|c| c.max(default)).map_err(|_| {
+                    PlaceError::ContextTooLarge {
+                        name: w.name.clone(),
+                        tokens: c,
+                    }
+                })?,
+                None => default,
+            };
+            let bad = || PlaceError::BadWanted {
+                name: w.name.clone(),
+            };
+            Settings::Vllm(VllmSettings {
+                model: w.model.clone().ok_or_else(bad)?,
+                max_model_len: MaxModelLen::try_new(len).expect("at least the default"),
+                gpu_memory_utilization: fraction_for(e, total).ok_or_else(bad)?,
+                max_num_seqs: e.max_num_seqs.unwrap_or(256),
+                max_num_batched_tokens: None,
+                limit_mm_per_prompt: e.limit_mm_per_prompt.clone(),
+                extra_args: e.extra_args.clone(),
+                env: e.env.clone(),
+                mounts: e.mounts.clone(),
+            })
+        }
+        WantedEntry::Service(s) => Settings::Service(ServiceSettings {
+            gpu_memory_mib: s.gpu_memory_mib,
+            args: s.args.clone(),
+            env: s.env.clone(),
+            mounts: s.mounts.clone(),
+            model: None,
+        }),
+    })
+}
+
+pub fn place(
+    wanted: &[Wanted],
+    fleet: &FleetFile,
+    current: &[Deployment],
+) -> Result<Placed, PlaceError> {
+    let mut cards: Vec<Card> = fleet
+        .hosts
+        .iter()
+        .flat_map(|(h, fh)| {
+            let mut g: Vec<_> = fh.gpus.iter().collect();
+            g.sort_by_key(|g| g.index);
+            g.into_iter().map(|g| Card {
+                host: h.clone(),
+                gpu: g.index,
+                total: g.total_mib,
+                always: 0,
+                vllm: 0,
+                on_demand: vec![],
+            })
+        })
+        .collect();
+    let mut used: BTreeMap<HostName, BTreeSet<Port>> = BTreeMap::new();
+    let mut at: Vec<Option<(usize, Port)>> = vec![None; wanted.len()];
+
+    // Always-on first, then by name (the order `derive` gives).
+    let mut order: Vec<usize> = (0..wanted.len()).collect();
+    order.sort_by_key(|&i| !is_always(&wanted[i]));
+
+    let pins: Vec<_> = wanted
+        .iter()
+        .map(|w| {
+            fleet.pins.iter().find(|p| {
+                p.service == w.service
+                    && p.model.as_ref().is_none_or(|m| Some(m) == w.model.as_ref())
+                    && p.replica.is_none_or(|r| r == w.replica)
+            })
+        })
+        .collect();
+
+    let put = |cards: &mut Vec<Card>,
+               used: &mut BTreeMap<HostName, BTreeSet<Port>>,
+               at: &mut Vec<Option<(usize, Port)>>,
+               i: usize,
+               c: usize,
+               port: Port| {
+        let w = &wanted[i];
+        let req = request_mib(w, cards[c].total);
+        let card = &mut cards[c];
+        if w.service == ServiceKind::Vllm {
+            card.vllm += req;
+        }
+        if is_always(w) {
+            card.always += req;
+        } else {
+            card.on_demand.push((w.name.clone(), req));
+        }
+        used.entry(card.host.clone()).or_default().insert(port);
+        at[i] = Some((c, port));
+    };
+
+    // Pinned ports are reserved before anything is placed.
+    for (i, pin) in pins.iter().enumerate() {
+        if let Some(p) = pin
+            && let Some(port) = p.port
+            && !used.entry(p.host.clone()).or_default().insert(port)
+        {
+            return Err(PlaceError::PinConflict {
+                name: wanted[i].name.clone(),
+                host: p.host.clone(),
+                reason: format!("port {port} is pinned twice"),
+            });
+        }
+    }
+    for &i in &order {
+        let (w, Some(pin)) = (&wanted[i], pins[i]) else {
+            continue;
+        };
+        let ok = |c: &Card| c.host == pin.host && pin.gpu.is_none_or(|g| g == c.gpu);
+        let conflict = |reason: String| PlaceError::PinConflict {
+            name: w.name.clone(),
+            host: pin.host.clone(),
+            reason,
+        };
+        let Some(c) = pick(&cards, w, &ok) else {
+            let (need, best) = shortfall(&cards, w, &ok)?;
+            return Err(conflict(format!(
+                "needs {need} MiB, best card has {best} MiB left, short by {} MiB",
+                need.saturating_sub(best)
+            )));
+        };
+        let port = match pin.port {
+            Some(p) => p,
+            None => lowest_free(fleet, &pin.host, used.entry(pin.host.clone()).or_default())
+                .ok_or_else(|| PlaceError::PortsExhausted {
+                    name: w.name.clone(),
+                    host: pin.host.clone(),
+                })?,
+        };
+        put(&mut cards, &mut used, &mut at, i, c, port);
+    }
+
+    // Keep what runs now where it still fits.
+    for &i in &order {
+        let w = &wanted[i];
+        if at[i].is_some() {
+            continue;
+        }
+        let Some(cur) = current
+            .iter()
+            .find(|d| d.name == w.name && d.service == w.service)
+        else {
+            continue;
+        };
+        let p = &cur.placement;
+        let Some(c) = cards
+            .iter()
+            .position(|c| c.host == p.host && c.gpu == p.gpu)
+        else {
+            continue;
+        };
+        let in_range = fleet
+            .hosts
+            .get(&p.host)
+            .is_some_and(|h| h.ports.from <= p.port && p.port <= h.ports.to);
+        let taken = used.get(&p.host).is_some_and(|s| s.contains(&p.port));
+        let room = cards[c].room(w.service == ServiceKind::Vllm);
+        if in_range && !taken && want(w, cards[c].total).is_some_and(|r| r <= room) {
+            put(&mut cards, &mut used, &mut at, i, c, p.port);
+        }
+    }
+
+    // First-fit decreasing: always-on before on-demand, largest request first.
+    let mut rest: Vec<usize> = order.iter().copied().filter(|&i| at[i].is_none()).collect();
+    let biggest = |i: usize| {
+        cards
+            .iter()
+            .filter_map(|c| want(&wanted[i], c.total))
+            .max()
+            .unwrap_or(0)
+    };
+    rest.sort_by_key(|&i| (!is_always(&wanted[i]), Reverse(biggest(i))));
+    for i in rest {
+        let w = &wanted[i];
+        let Some(c) = pick(&cards, w, &|_| true) else {
+            return Err(fits_error(&cards, w));
+        };
+        let host = cards[c].host.clone();
+        let port =
+            lowest_free(fleet, &host, used.entry(host.clone()).or_default()).ok_or_else(|| {
+                PlaceError::PortsExhausted {
+                    name: w.name.clone(),
+                    host,
+                }
+            })?;
+        put(&mut cards, &mut used, &mut at, i, c, port);
+    }
+
+    // On-demand is not reserved, but it must be able to start beside the always-on set.
+    let mut budgets = Vec::new();
+    for c in &cards {
+        let on_demand = c
+            .on_demand
+            .iter()
+            .map(|(n, r)| (n.clone(), *r, *r <= c.total - c.always))
+            .collect::<Vec<_>>();
+        if let Some((n, _, _)) = on_demand.iter().find(|(_, _, f)| !f) {
+            let w = wanted
+                .iter()
+                .find(|w| &w.name == n)
+                .expect("placed from wanted");
+            return Err(PlaceError::DoesNotFit {
+                name: n.clone(),
+                needs_mib: request_mib(w, c.total),
+                best_remaining_mib: c.total - c.always,
+                short_by_mib: request_mib(w, c.total) - (c.total - c.always),
+            });
+        }
+        budgets.push(CardBudget {
+            host: c.host.clone(),
+            gpu: c.gpu,
+            total_mib: c.total,
+            always_on_mib: c.always,
+            on_demand,
+        });
+    }
+
+    let hosts = fleet.hosts_map();
+    let mut deployments: Vec<Deployment> = Vec::new();
+    for (i, w) in wanted.iter().enumerate() {
+        let (c, port) = at[i].expect("every wanted deployment was placed");
+        let card = &cards[c];
+        let fh = &fleet.hosts[&card.host];
+        let mounts = match &w.entry {
+            WantedEntry::Vllm(e) => &e.mounts,
+            WantedEntry::Service(s) => &s.mounts,
+        };
+        if let Some(m) = mounts.iter().find(|m| !inside(m, &fh.mount_roots)) {
+            return Err(PlaceError::MountOutsideRoots {
+                name: w.name.clone(),
+                host: card.host.clone(),
+                path: m.host_path.clone(),
+            });
+        }
+        let d = Deployment {
+            name: w.name.clone(),
+            service: w.service,
+            image: w.image.clone(),
+            settings: settings(w, card.total)?,
+            placement: Placement {
+                host: card.host.clone(),
+                gpu: card.gpu,
+                port,
+                bind: fh.bind,
+            },
+            policy: w.policy.clone(),
+        };
+        validate_deployment(&hosts, &deployments, &d)?;
+        deployments.push(d);
+    }
+    Ok(Placed {
+        deployments,
+        budgets,
+    })
+}
