@@ -37,12 +37,16 @@ def log_softmax(x):
 
 def frame_xy(coords, heights, T, W, H):
     """Page pixel of the centre of frame t on the baseline. coords: the cropper's map (rows, cols, 2) crop pixel -> page (x, y);
-    the baseline is the row where the vertical coordinate linspace(-h0, h1) is 0; frame t (tight slice) centres on crop column 4t+2."""
+    the baseline is the row where the vertical coordinate linspace(-h0, h1) is 0; frame t (tight slice) centres on crop column 4t+2.
+    Frames past the crop's last column are extrapolated along the baseline."""
     rows, cols = coords.shape[:2]
     r = heights[0] / (heights[0] + heights[1]) * (rows - 1); r0 = min(int(r), rows - 2) if rows > 1 else 0; f = r - r0
     base = coords[r0] * (1 - f) + coords[min(r0 + 1, rows - 1)] * f
-    c = np.clip(4 * np.arange(T) + 2, 0, cols - 1)
-    return (np.clip(base[c, 0], 0, W - 1).round().astype(int).tolist(), np.clip(base[c, 1], 0, H - 1).round().astype(int).tolist())
+    c = 4 * np.arange(T) + 2; ci = np.clip(c, 0, cols - 1)
+    # frames past the crop (slice_end extended the slice into the right padding) continue along the baseline at the same spacing
+    step = (base[cols - 1] - base[max(cols - 5, 0)]) / max(min(4, cols - 1), 1)
+    xy = base[ci] + np.maximum(c - (cols - 1), 0)[:, None] * step
+    return (np.clip(xy[:, 0], 0, W - 1).round().astype(int).tolist(), np.clip(xy[:, 1], 0, H - 1).round().astype(int).tolist())
 
 
 def top_k(lp, k):
@@ -51,6 +55,20 @@ def top_k(lp, k):
     idx[~(idx == lp.shape[1] - 1).any(1), -1] = lp.shape[1] - 1
     q = np.rint(np.clip(-np.take_along_axis(lp, idx, 1) * 16, 0, 255)).astype(np.uint8)
     return idx.astype('<u2').tobytes(), q.tobytes(), k
+
+
+def slice_end(row, co):
+    """Where a line's frames end: logit_coords[1], or later when the greedy reading of the row has a non-blank frame past it (PERO decodes its
+    text from the whole padded row, so a final "." can sit in the right padding), never past the line's own right padding (co[1] + co[0]:
+    the 32 px either side, 8 frames)."""
+    valid = min(row.shape[0], co[1] + co[0])
+    nb = np.nonzero(np.asarray(row[:valid]).argmax(1) != row.shape[1] - 1)[0]
+    return max(co[1], int(nb[-1]) + 1) if nb.size else co[1]
+
+
+def tap_slice(row, co):
+    """The line's matrix as sent: the frames from logit_coords[0] to slice_end, and the tight count (logit_coords) the cropper map covers."""
+    return np.asarray(row[co[0]:slice_end(row, co)]).copy(), co[1] - co[0]
 
 
 class DenseTap:
@@ -67,7 +85,7 @@ class DenseTap:
         def process_lines(lines, sparse_logits=True, tight_crop_logits=False, no_logits=False):
             tr, lg, co = orig(lines, sparse_logits=False)
             for i, l in enumerate(lg):
-                self.slices.append(l[co[i][0]:co[i][1]].copy())
+                self.slices.append(tap_slice(l, co[i]))
                 if sparse_logits:
                     l[softmax(l, axis=1) < 0.0001] = 0; lg[i] = sparse.csc_matrix(l)
             return tr, lg, co
@@ -88,8 +106,9 @@ def _words(line, W, H, text_box):
     try:
         char_to_num = {c: i for i, c in enumerate(line.characters)}; blank_idx = line.logits.shape[1] - 1
         label = [0 if char_to_num.get(c, blank_idx) >= blank_idx else char_to_num[c] for c in t]
-        logits = line.get_dense_logits()[line.logit_coords[0]:line.logit_coords[1]]
-        logprobs = line.get_full_logprobs()[line.logit_coords[0]:line.logit_coords[1]]
+        co = line.logit_coords; dense = line.get_dense_logits(); end = slice_end(dense, co)
+        logits = dense[co[0]:end]
+        logprobs = line.get_full_logprobs()[co[0]:end]
         aligned = align_text(-logprobs, np.array(label), blank_idx)
     except (ValueError, IndexError, TypeError):   # to_altoxml's fallback: equal-width words, confidence 0 (it writes no WC; v2 needs one)
         avg = (lx + lw) / len(parts)
@@ -97,7 +116,7 @@ def _words(line, W, H, text_box):
     coords = EngineLineCropper(poly=2).get_crop_inputs(line.baseline, line.heights, 16)
     sp = [-1] + [p for p, c in enumerate(t) if c == ' '] + [len(aligned)]
     spans = [[aligned[sp[i] + 1], aligned[sp[i + 1] - 1]] for i in range(len(sp) - 1) if sp[i] != sp[i + 1] - 1]
-    lm = coords.shape[1] / logits.shape[0]
+    lm = coords.shape[1] / max(co[1] - co[0], 1)   # the crop spans the tight frames; frames past them (slice_end) map past its end
     conf = get_line_confidence(line, np.array(label), aligned, logprobs); lconf = np.quantile(conf, .5)
     arabic = ArabicHelper(); is_ar = arabic.is_arabic_line(t); out = []; n = 0
     for w, (a, b) in enumerate(spans):
@@ -117,7 +136,7 @@ def _words(line, W, H, text_box):
 
 
 def compact_page(pl, pid, W, H, fmt, trunc, engine, detail='words', dense=None, crop_engine=None, k=3, alphabet=None, unavailable=None, blob=None):
-    """pl: the PageLayout after process_page. dense: {line id: raw dense logits (tight slice)} when the matrix was asked for (needs crop_engine, alphabet, blob: a bytearray the matrices are appended to; logits carry off/len into it)."""
+    """pl: the PageLayout after process_page. dense: {line id: (raw dense logits from logit_coords[0] to slice_end, tight frame count)} when the matrix was asked for (needs crop_engine, alphabet, blob: a bytearray the matrices are appended to; logits carry off/len into it)."""
     ps_v, ps_h, ps_hh, ps_ww = H, W, 0, 0; regions = []
     for ri, r in enumerate(pl.regions):
         bh, bw, bv, bx = _hwvh(r.polygon)
@@ -155,13 +174,14 @@ def compact_page(pl, pid, W, H, fmt, trunc, engine, detail='words', dense=None, 
     return out
 
 
-def _matrix(line, raw, crop_engine, k, W, H, blob):
+def _matrix(line, tapped, crop_engine, k, W, H, blob):
+    raw, tight = tapped
     try:
         coords = crop_engine.get_crop_inputs(line.baseline, line.heights, crop_engine.line_height)
     except Exception:
         return None
     T = raw.shape[0]
-    if T < 1 or (32 + coords.shape[1]) // 4 - 8 != T: return None   # the crop the engine saw was not this one (failed crop)
+    if tight < 1 or (32 + coords.shape[1]) // 4 - 8 != tight: return None   # the crop the engine saw was not this one (failed crop)
     fx, fy = frame_xy(coords, [h * crop_engine.scale for h in line.heights], T, W, H)
     idx, lp, kk = top_k(log_softmax(raw), k)
     off = len(blob); blob += idx + lp
