@@ -1,7 +1,8 @@
 """The PERO v2 reply (docs/PERO_V2.md), built straight from the PageLayout: no ALTO, no temp file.
 Coordinates match `to_altoxml` + `alto_poly.add_polygons`: the same word-boundary code (align_text, get_line_confidence, the cropper),
 the same integer truncation, the same clamp rule. pero_ocr is imported lazily so the pure parts run without torch."""
-import base64
+import json
+import struct
 from datetime import datetime, timezone
 
 import numpy as np
@@ -45,11 +46,11 @@ def frame_xy(coords, heights, T, W, H):
 
 
 def top_k(lp, k):
-    """Per frame the k best classes (best first), the blank (last index) always kept; u16 LE index and u8 quantised -ln p * 16, base64."""
+    """Per frame the k best classes (best first), the blank (last index) always kept; u16 LE index bytes and u8 quantised -ln p * 16 bytes."""
     k = min(k, lp.shape[1]); idx = np.argsort(-lp, axis=1, kind='stable')[:, :k]
     idx[~(idx == lp.shape[1] - 1).any(1), -1] = lp.shape[1] - 1
     q = np.rint(np.clip(-np.take_along_axis(lp, idx, 1) * 16, 0, 255)).astype(np.uint8)
-    return base64.b64encode(idx.astype('<u2').tobytes()).decode(), base64.b64encode(q.tobytes()).decode(), k
+    return idx.astype('<u2').tobytes(), q.tobytes(), k
 
 
 class DenseTap:
@@ -115,8 +116,8 @@ def _words(line, W, H, text_box):
     return out, np.round(conf, 3).tolist(), float(lconf)
 
 
-def compact_page(pl, pid, W, H, fmt, trunc, engine, detail='words', dense=None, crop_engine=None, k=4, alphabet=None, unavailable=None):
-    """pl: the PageLayout after process_page. dense: {line id: raw dense logits (tight slice)} when the matrix was asked for (needs crop_engine, alphabet)."""
+def compact_page(pl, pid, W, H, fmt, trunc, engine, detail='words', dense=None, crop_engine=None, k=3, alphabet=None, unavailable=None, blob=None):
+    """pl: the PageLayout after process_page. dense: {line id: raw dense logits (tight slice)} when the matrix was asked for (needs crop_engine, alphabet, blob: a bytearray the matrices are appended to; logits carry off/len into it)."""
     ps_v, ps_h, ps_hh, ps_ww = H, W, 0, 0; regions = []
     for ri, r in enumerate(pl.regions):
         bh, bw, bv, bx = _hwvh(r.polygon)
@@ -141,7 +142,7 @@ def compact_page(pl, pid, W, H, fmt, trunc, engine, detail='words', dense=None, 
                 d['words'] = words
                 if detail != 'lines': d['char_conf'] = cc
                 if dense is not None and l.id in dense and crop_engine is not None:
-                    m = _matrix(l, dense[l.id], crop_engine, k, W, H)
+                    m = _matrix(l, dense[l.id], crop_engine, k, W, H, blob)
                     if m: d['logits'] = m
             lines.append(d)
         rb = clamp_boxes([[int(bx), int(bv), int(bw), int(bh)]], W, H)[0]
@@ -153,7 +154,7 @@ def compact_page(pl, pid, W, H, fmt, trunc, engine, detail='words', dense=None, 
     return out
 
 
-def _matrix(line, raw, crop_engine, k, W, H):
+def _matrix(line, raw, crop_engine, k, W, H, blob):
     try:
         coords = crop_engine.get_crop_inputs(line.baseline, line.heights, crop_engine.line_height)
     except Exception:
@@ -162,7 +163,14 @@ def _matrix(line, raw, crop_engine, k, W, H):
     if T < 1 or (32 + coords.shape[1]) // 4 - 8 != T: return None   # the crop the engine saw was not this one (failed crop)
     fx, fy = frame_xy(coords, [h * crop_engine.scale for h in line.heights], T, W, H)
     idx, lp, kk = top_k(log_softmax(raw), k)
-    return dict(frames=T, k=kk, fx=fx, fy=fy, idx=idx, lp=lp)
+    off = len(blob); blob += idx + lp
+    return dict(frames=T, k=kk, fx=fx, fy=fy, off=off, len=len(idx) + len(lp))
+
+
+def binary_body(body, blob):
+    """The X-Logits reply: u32 LE json length, the JSON, the blob."""
+    j = json.dumps(body, ensure_ascii=False, separators=(',', ':')).encode()
+    return struct.pack('<I', len(j)) + j + bytes(blob)
 
 
 def engine_info(model):
