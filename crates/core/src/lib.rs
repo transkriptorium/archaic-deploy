@@ -1,5 +1,6 @@
 //! Shared types for archaic-deploy: the deployment model and `deployments.yaml`.
 
+pub mod catalogue;
 pub mod config;
 pub mod fit;
 pub mod host;
@@ -10,6 +11,7 @@ pub mod spec;
 pub mod state;
 pub mod types;
 
+pub use catalogue::*;
 pub use config::*;
 pub use fit::*;
 pub use host::*;
