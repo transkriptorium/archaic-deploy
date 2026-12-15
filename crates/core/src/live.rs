@@ -1,10 +1,12 @@
+use serde::{Deserialize, Serialize};
+
 use crate::{
     ContainerId, ContainerState, DeploymentName, HostName, LABEL_FLEET, LABEL_SPEC_HASH,
     ManagedContainer,
 };
 
 /// A labelled container as read from a host.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Live {
     pub host: HostName,
     pub id: ContainerId,
@@ -13,6 +15,7 @@ pub struct Live {
     pub spec_hash: Option<String>,
     pub fleet: Option<String>,
     pub image: String,
+    pub port: Option<u16>,
 }
 
 impl Live {
@@ -25,6 +28,7 @@ impl Live {
             spec_hash: m.labels.get(LABEL_SPEC_HASH).cloned(),
             fleet: m.labels.get(LABEL_FLEET).cloned(),
             image: m.image.clone(),
+            port: m.port,
         }
     }
 

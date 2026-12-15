@@ -23,6 +23,9 @@ pub struct ManagedContainer {
     pub labels: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     pub image: String,
+    /// Published host port, when the runtime reports one.
+    #[serde(default)]
+    pub port: Option<u16>,
 }
 
 #[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]

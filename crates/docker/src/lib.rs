@@ -219,6 +219,10 @@ impl ContainerRuntime for DockerRuntime {
                 state,
                 labels,
                 image: c.image.unwrap_or_default(),
+                port: c
+                    .ports
+                    .as_ref()
+                    .and_then(|p| p.iter().find_map(|p| p.public_port)),
             });
         }
         Ok(out)

@@ -39,6 +39,7 @@ fn one(dep: &str) -> ManagedContainer {
         deployment: DeploymentName::try_new(dep).unwrap(),
         state: ContainerState::Running,
         labels: Default::default(),
+        port: None,
         image: String::new(),
     }
 }
