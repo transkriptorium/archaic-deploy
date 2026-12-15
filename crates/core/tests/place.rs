@@ -469,11 +469,13 @@ fn replan_with_on_demand_running_still_fits_always_on() {
     );
     let first = place(&w, &f, &[]).unwrap();
     // b runs on card 1 now, where the always-on set needs the room: it must move, not block.
-    let mut cur = first.deployments.clone();
-    let b = cur
-        .iter_mut()
-        .find(|d| d.name.as_ref().contains("-b-"))
-        .unwrap();
+    let mut cur: Vec<Deployment> = first
+        .deployments
+        .iter()
+        .filter(|d| d.name.as_ref().contains("-b-"))
+        .cloned()
+        .collect();
+    let b = &mut cur[0];
     b.placement.gpu = 1;
     b.placement.port = Port::try_new(8305).unwrap();
     assert_eq!(place(&w, &f, &cur).unwrap(), first);
