@@ -2,7 +2,7 @@
 
 Starts, configures and watches the model servers that archaic-recipes need: a vLLM server, a layout detector, PERO text recognition and an optional table-structure service. You declare them in one YAML file; archaic-deploy checks that they fit on the GPU, starts them as containers, waits until they answer, restarts the ones that die and stops the idle ones.
 
-Version 0.1.0. Licence: PolyForm Noncommercial 1.0.0, see [Licence](#licence).
+Version 0.2.0. Licence: PolyForm Noncommercial 1.0.0, see [Licence](#licence).
 
 ## Quick start
 
@@ -45,6 +45,26 @@ Version 0.1.0. Licence: PolyForm Noncommercial 1.0.0, see [Licence](#licence).
 Other commands: `ls` (one row per deployment), `status <name>` (JSON), `stop <name>`, `logs <name> [--tail N]`, `url <name> [--wait-secs N]`. Errors go to stderr as `error: ...`, results to stdout, so `$(archaic-deploy need ...)` is safe. Exit codes: 0 ok, 1 error or not ready, 2 usage.
 
 A one-shot `archaic-deploy up` starts containers and exits; it does not keep watching them. To have deployments restarted, idle ones stopped and `need` served over HTTP, run `archaic-deploy-server` and point the CLI at it with `--server`.
+
+## From recipes
+
+Instead of writing `deployments.yaml`, derive it from what the recipes need. `archaic-recipes requirements` supplies the needs, the shipped catalogue (`catalogue/catalogue.yaml`) the images and sizes, and a hosts file your machines and cards.
+
+```
+archaic-deploy render --recipes transcribe-pages --hosts hosts.yaml > deployments.yaml   # prints, touches nothing
+archaic-deploy plan  --recipes transcribe-pages --hosts hosts.yaml                        # exit 0 nothing to do, 3 changes pending, 1 error
+archaic-deploy apply --recipes transcribe-pages --hosts hosts.yaml                        # make the hosts match
+```
+
+`plan --json` and `plan --out plan.json` save the plan; `apply --plan plan.json` refuses when anything changed since. Safety rules: `apply` only stops containers carrying this fleet's label (the exact ones the plan names), never replaces a foreign container, moves and adoptions need `--allow-moves`, and deployments with active leases are left alone unless `--force-leases`. With `--server`, only lease counts are read from the server (they cover that server's own manager only); `apply` acts on the hosts, so restart the server on the rendered file afterwards.
+
+One machine with one GPU:
+
+```
+archaic-deploy render --recipes printed-docs.yaml --hosts local.yaml > deployments.yaml && archaic-deploy up
+```
+
+with `local.yaml` like `examples/fleet-local.yaml`. Schemas, naming, placement and policy rules: [docs/deploy-from-recipes.md](docs/deploy-from-recipes.md). A real fleet's hosts file and catalogue overlay live outside this repo.
 
 ## Crates
 

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.0
+
+- Deploy from recipes: `render`, `plan` and `apply` derive the deployments from the recipes' requirements, a hosts file and a model catalogue, and make the hosts match. See [docs/deploy-from-recipes.md](docs/deploy-from-recipes.md).
+- `plan` exits 3 when changes are pending; `--json` and `--out` for a saved plan. `apply` never stops a container without this fleet's label, moves only with `--allow-moves`, and touches deployments with active leases only with `--force-leases`.
+- Optional top-level `fleet` key in `deployments.yaml`; containers carry `archaic-deploy.fleet` and `archaic-deploy.spec-hash` labels.
+- Shipped catalogue in `catalogue/catalogue.yaml`; examples `examples/fleet-hosts.yaml` and `examples/fleet-local.yaml`.
+
 ## 0.1.1
 
 - pero image: pero-ocr 0.7.0 iterates a shapely MultiPolygon, which shapely 2 forbids, so some pages returned HTTP 500 (`'MultiPolygon' object is not iterable`). The Dockerfile now patches it to `.geoms` and fails the build if the patch does not apply; `images/tests/test_pero_multipolygon.py` checks it inside the image. The pero digest in the examples and `images.lock` is updated when the image is published.

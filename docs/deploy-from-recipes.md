@@ -1,0 +1,75 @@
+# Deploy from recipes
+
+`archaic-deploy` can derive `deployments.yaml` from what the recipes need, instead of you writing it. Three inputs go in: the recipes' requirements (read from `archaic-recipes requirements <recipe>`, never from the recipe files), a model catalogue, and a hosts file that says which machines and cards exist. Three commands work on them: `render`, `plan`, `apply`.
+
+## The hosts file
+
+```yaml
+fleet: example            # names this fleet; every container it starts carries it as a label
+live_recipes: [printed-docs]   # services of these recipes are always_on; all others are on_demand
+hosts:
+  gpu1:
+    kind: agent           # or `local` (this machine). An agent host also needs url and key_env.
+    url: "http://10.0.0.5:7070"
+    key_env: ARCHAIC_DEPLOY_KEY_GPU1
+    gpus:
+      - {index: 0, total_mib: 49152}
+    bind: 10.0.0.5        # private address only
+    ports: {from: 8300, to: 8499}
+    mount_roots: [/srv]
+pins:                     # optional: fix a service to a host, card, replica or port
+  - {service: layout, host: gpu1, gpu: 0, port: 8310}
+policies:                 # optional: override the derived policy for a service (and model)
+  - {service: pero, policy: always_on}
+```
+
+Examples: `examples/fleet-hosts.yaml` (one agent host) and `examples/fleet-local.yaml` (one local GPU).
+
+## The catalogue
+
+`catalogue/catalogue.yaml` ships with the tool. It has two maps.
+
+- `vllm`: per model id, the `image` (pinned by digest), `default_max_model_len`, `fractions` (a list of `{min_card_mib, fraction}`; the entry with the largest `min_card_mib` not above the card size wins), optional `max_num_seqs`, `limit_mm_per_prompt`, `env`, `mounts`, `extra_args`, `replicas` and `policy`. The context length is the larger of the default and the largest context a recipe asks for.
+- `services`: per service (`pero`, `layout`, `tatr`), the `image`, `gpu_memory_mib`, `replicas`, `mounts`, `env`, `args` and `policy`.
+
+`--catalogue <file>` replaces entries of the shipped catalogue, entry by entry; use it for your own models or mount paths. Unknown keys are refused.
+
+## Naming, placement, policy
+
+- Names are `<service>-<slug>-<n>`: for vLLM the slug is the model id lowercased with other characters turned into `-`; for the other services it is omitted (`pero-0`). At most 63 characters.
+- Placement is deterministic: `always_on` first, then `on_demand` on the card with the most room left. vLLM fractions on one card must sum to at most 1.0; other services count their fixed `gpu_memory_mib`. An `on_demand` deployment is accepted if it fits in what is left after every `always_on` one. If something does not fit, the command fails and says what and where.
+- Policy: a service needed by a recipe in `live_recipes` is `always_on`; otherwise `on_demand` with a 30 minute idle stop. `policies` overrides it.
+- The same inputs always give the same output, byte for byte.
+
+## Commands
+
+All three take `--recipes <r>...`, `--hosts <file>`, optional `--catalogue <file>` and `--engine <path>` (default `archaic-recipes`, or `ARCHAIC_RECIPES_BIN`).
+
+- `render` prints the derived `deployments.yaml` to stdout. It touches nothing.
+- `plan` reads what runs on each host and prints the difference: `create`, `keep`, `update`, `move`, `adopt`, `delete`, one line per card with the memory in use, warnings, and foreign containers it saw. Exit 0 means nothing to do, 3 means changes are pending, 1 is an error. `--json` prints the plan as JSON; `--out <file>` saves it. It warns when memory on a card is used by processes that are not this fleet's.
+- `apply` makes the hosts match. Exit 0 only when everything was done; 1 when anything failed or was skipped. `--plan <file>` applies a saved plan and refuses if the derived or live state has changed since. `--wait-secs N` bounds the wait for readiness.
+
+## Safety rules
+
+- `apply` stops or replaces only containers that carry this fleet's `archaic-deploy.fleet` label, and only the exact container the plan recorded. Anything else is reported as foreign and left alone. A container of a planned name that is not this fleet's stops the apply.
+- A move to another card or host, and the one-time adoption of a pre-existing container (it is recreated with labels, a brief outage), happen only with `--allow-moves`. A move across hosts starts the new container first, then stops the old one.
+- A deployment with active leases is not touched; the plan says so. `--force-leases` overrides this. With `--server`, lease counts come from the server; if they cannot be read, `apply` refuses everything except creating new deployments.
+- Images are never pulled: pull them on each host first. Nothing running is stopped to make room.
+- Containers that are already right (same spec hash) are kept.
+
+## `--server`
+
+With `--server`, `plan` and `apply` read lease counts from a running `archaic-deploy-server` (`GET /v1/deployments`), and nothing else. `apply` always acts on the hosts directly, so restart the server on the rendered file afterwards. Lease counts reflect only that server's own manager: leases held through another manager are invisible.
+
+## One machine, one GPU
+
+```
+archaic-deploy render --recipes printed-docs.yaml --hosts local.yaml > deployments.yaml
+archaic-deploy up
+```
+
+`local.yaml` is a hosts file with one `local` host, like `examples/fleet-local.yaml`. `up` reads `deployments.yaml` and starts the `always_on` services; list the recipe under `live_recipes` so its services are `always_on`.
+
+## Outside this repository
+
+The hosts file and catalogue overlay of a real fleet belong in your own configuration repository, not here.
