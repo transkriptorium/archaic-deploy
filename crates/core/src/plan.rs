@@ -96,6 +96,7 @@ pub fn make_plan(
     let mut items = Vec::new();
     // (host, gpu) of deployments already running as planned, for the "before" budget
     let mut running = Vec::new();
+    let mut unknown_port = Vec::new();
     for (d, (_, hash)) in deps.iter().zip(&want) {
         let ours =
             |i: &usize| live[*i].is_ours(fleet) && live[*i].deployment == d.name && !taken[*i];
@@ -108,6 +109,7 @@ pub fn make_plan(
                     .find(|i| {
                         let l = &live[*i];
                         l.fleet.is_none()
+                            && l.spec_hash.is_none()
                             && !taken[*i]
                             && (l.deployment == d.name
                                 || (l.host == d.placement.host
@@ -121,6 +123,9 @@ pub fn make_plan(
             Some((i, adopt)) => {
                 taken[i] = true;
                 let l = &live[i];
+                if l.port.is_none() {
+                    unknown_port.push(l.deployment.to_string());
+                }
                 // shortcut: gpu and bind are not observable, so `from` assumes the planned ones
                 let mut from = d.placement.clone();
                 from.host = l.host.clone();
@@ -176,6 +181,26 @@ pub fn make_plan(
     foreign.sort_by(|a, b| (&a.host, &a.deployment).cmp(&(&b.host, &b.deployment)));
 
     let mut warnings = Vec::new();
+    for n in &unknown_port {
+        warnings.push(format!(
+            "{n}: port unknown (old agent), moves cannot be detected"
+        ));
+    }
+    for it in items.iter().filter(|i| i.action == Action::Create) {
+        let Some(to) = &it.to else { continue };
+        for f in foreign.iter().filter(|f| {
+            f.deployment == it.name || (f.host == to.host && f.port == Some(to.port.into_inner()))
+        }) {
+            let owner = f
+                .fleet
+                .as_ref()
+                .map_or("not archaic-deploy".to_string(), |x| format!("fleet {x}"));
+            warnings.push(format!(
+                "create {} on {}:{} conflicts with foreign container {} ({owner})",
+                it.name, to.host, to.port, f.id.0
+            ));
+        }
+    }
     match leases {
         None => warnings.push("leases cannot be checked (no --server)".to_string()),
         Some(m) => {

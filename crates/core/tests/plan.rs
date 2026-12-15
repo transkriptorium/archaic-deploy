@@ -92,6 +92,7 @@ fn port_change_is_move() {
 fn unlabelled_container_same_name_is_adopt() {
     let p = placed("v/v:1", 8300, "0.5");
     let mut l = live_of(&p, None);
+    l[0].spec_hash = None;
     l[0].port = None;
     l[0].image = "other".into();
     let pl = plan(&p, &l);
@@ -103,6 +104,7 @@ fn unlabelled_container_same_name_is_adopt() {
 fn unlabelled_container_same_host_port_image_is_adopt() {
     let p = placed("v/v:1", 8300, "0.5");
     let mut l = live_of(&p, None);
+    l[0].spec_hash = None;
     l[0].deployment = DeploymentName::try_new("legacy").unwrap();
     let pl = plan(&p, &l);
     assert_eq!(actions(&pl), [Action::Adopt]);
@@ -205,4 +207,52 @@ fn plan_round_trips_json() {
     let pl = plan(&p, &l);
     let back: Plan = serde_json::from_str(&serde_json::to_string(&pl).unwrap()).unwrap();
     assert_eq!(back, pl);
+}
+
+#[test]
+fn create_conflicting_with_a_foreign_container_warns_and_touches_nothing() {
+    let p = placed("v/v:1", 8300, "0.5");
+    let by_name = live_of(&p, Some("other"));
+    let pl = plan(&p, &by_name);
+    assert_eq!(actions(&pl), [Action::Create]);
+    assert!(pl.warnings.iter().any(|w| w.contains("conflicts with foreign container c0") && w.contains("fleet other")));
+    let mut by_port = live_of(&p, None);
+    by_port[0].deployment = DeploymentName::try_new("legacy").unwrap();
+    by_port[0].port = Some(8300);
+    let pl = plan(&p, &by_port);
+    assert!(pl.warnings.iter().any(|w| w.contains("not archaic-deploy")));
+    assert_eq!(pl.foreign.len(), 1);
+}
+
+#[test]
+fn unlabelled_container_with_a_spec_hash_is_not_adopted() {
+    let p = placed("v/v:1", 8300, "0.5");
+    let pl = plan(&p, &live_of(&p, None));
+    assert_eq!(actions(&pl), [Action::Create]);
+    assert_eq!(pl.foreign.len(), 1);
+}
+
+#[test]
+fn unknown_live_port_warns() {
+    let p = placed("v/v:1", 8300, "0.5");
+    let mut l = live_of(&p, Some(F));
+    l[0].port = None;
+    let pl = plan(&p, &l);
+    assert_eq!(actions(&pl), [Action::Keep]);
+    assert!(
+        pl.warnings
+            .iter()
+            .any(|w| w.contains("moves cannot be detected"))
+    );
+}
+
+#[test]
+fn gpu_change_is_update() {
+    let old = placed("v/v:1", 8300, "0.5");
+    let mut new = old.clone();
+    new.deployments[0].placement.gpu = 1;
+    assert_eq!(
+        actions(&plan(&new, &live_of(&old, Some(F)))),
+        [Action::Update]
+    );
 }
