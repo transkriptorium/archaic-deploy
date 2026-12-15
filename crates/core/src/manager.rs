@@ -514,8 +514,10 @@ impl Manager {
             }
         };
         let fleet = self.fleet.lock().ok().and_then(|g| g.clone());
+        let spec = container_spec(d, fleet.as_deref())
+            .map_err(|e| self.host_failed(name, HostError::Other(e.to_string())))?;
         let id = host
-            .start(&container_spec(d, fleet.as_deref()))
+            .start(&spec)
             .await
             .map_err(|e| self.host_failed(name, e))?;
         let now = self.clock.now();

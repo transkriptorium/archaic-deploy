@@ -11,8 +11,12 @@ fn dep(service: &str, settings: &str) -> Deployment {
         .remove(0)
 }
 
+fn hash(s: &ContainerSpec) -> String {
+    spec_hash(s).unwrap()
+}
+
 fn cs(d: &Deployment) -> ContainerSpec {
-    container_spec(d, None)
+    container_spec(d, None).unwrap()
 }
 
 const VLLM: &str = "{model: Qwen/Qwen3-VL-8B-Instruct, max_model_len: 49152, gpu_memory_utilization: 0.55, limit_mm_per_prompt: {image: 1}}";
@@ -111,33 +115,33 @@ fn empty_limit_mm_is_omitted() {
 #[test]
 fn hash_is_stable_and_ignores_labels() {
     let s = cs(&dep("vllm", VLLM));
-    assert_eq!(spec_hash(&s), spec_hash(&cs(&dep("vllm", VLLM))));
+    assert_eq!(hash(&s), hash(&cs(&dep("vllm", VLLM))));
     let mut l = s.clone();
     l.labels.insert("x".into(), "y".into());
-    assert_eq!(spec_hash(&s), spec_hash(&l));
-    assert_eq!(s.labels[LABEL_SPEC_HASH], spec_hash(&s));
-    assert_eq!(spec_hash(&s).len(), 64);
+    assert_eq!(hash(&s), hash(&l));
+    assert_eq!(s.labels[LABEL_SPEC_HASH], hash(&s));
+    assert_eq!(hash(&s).len(), 64);
 }
 
 #[test]
 fn hash_changes_with_image_port_env_mount_gpu() {
     let base = cs(&dep("vllm", VLLM));
-    let h = spec_hash(&base);
+    let h0 = hash(&base);
     let mut m = base.clone();
     m.image = "v/v:2".into();
-    assert_ne!(spec_hash(&m), h);
+    assert_ne!(hash(&m), h0);
     let mut m = base.clone();
     m.publish = Some(("127.0.0.1".parse().unwrap(), 8301, 8000));
-    assert_ne!(spec_hash(&m), h);
+    assert_ne!(hash(&m), h0);
     let mut m = base.clone();
     m.env.insert("A".into(), "b".into());
-    assert_ne!(spec_hash(&m), h);
+    assert_ne!(hash(&m), h0);
     let mut m = base.clone();
     m.mounts.push(base_mount());
-    assert_ne!(spec_hash(&m), h);
+    assert_ne!(hash(&m), h0);
     let mut m = base.clone();
     m.gpu = 2;
-    assert_ne!(spec_hash(&m), h);
+    assert_ne!(hash(&m), h0);
 }
 
 fn base_mount() -> Mount {
@@ -146,17 +150,32 @@ fn base_mount() -> Mount {
 
 #[test]
 fn container_spec_carries_hash_and_fleet_labels() {
-    let s = container_spec(&dep("vllm", VLLM), Some("f1"));
+    let s = container_spec(&dep("vllm", VLLM), Some("f1")).unwrap();
     assert_eq!(s.labels[LABEL_FLEET], "f1");
     assert_eq!(s.labels[LABEL_DEPLOYMENT], "d");
     // The fleet label is outside the hash.
-    assert_eq!(
-        s.labels[LABEL_SPEC_HASH],
-        spec_hash(&cs(&dep("vllm", VLLM)))
-    );
+    assert_eq!(s.labels[LABEL_SPEC_HASH], hash(&cs(&dep("vllm", VLLM))));
 }
 
 #[test]
 fn fleet_label_absent_without_fleet() {
     assert!(!cs(&dep("vllm", VLLM)).labels.contains_key(LABEL_FLEET));
+}
+
+#[test]
+fn hash_golden_vector() {
+    let s = ContainerSpec {
+        name: "archaic-deploy-d".into(),
+        image: "v/v:1".into(),
+        args: vec!["--port".into(), "8000".into()],
+        env: [("A".to_string(), "b".to_string())].into(),
+        labels: Default::default(),
+        publish: Some(("127.0.0.1".parse().unwrap(), 8300, 8000)),
+        gpu: 1,
+        mounts: vec![base_mount()],
+    };
+    assert_eq!(
+        hash(&s),
+        "4e3398a0425dd3c9226c0a0f52d0927086469fe3377fe9140883e5b1cfe017ef"
+    );
 }

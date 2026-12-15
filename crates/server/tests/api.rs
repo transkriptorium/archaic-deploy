@@ -369,3 +369,32 @@ async fn resolve_maps_a_host_start_failure_like_start() {
     assert_eq!(s, StatusCode::BAD_GATEWAY, "{body}");
     assert_eq!(j(&body)["code"], "host_unreachable");
 }
+
+#[tokio::test]
+async fn build_manager_labels_containers_with_the_files_fleet() {
+    use archaic_deploy_agent::{AgentPolicy, router as agent_router};
+    let host = Arc::new(FakeHost::new());
+    host.set_gpus(vec![GpuInfo {
+        index: 0,
+        total_mib: 24000,
+        free_mib: 24000,
+        holders: vec![],
+    }]);
+    let policy = AgentPolicy::new(vec!["v/".into()], vec![std::env::temp_dir()]).unwrap();
+    let app = agent_router(host.clone(), "k".into(), policy);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let file = DeploymentsFile::from_yaml(&format!(
+        "fleet: f1\nhosts:\n  far: {{kind: agent, url: \"{url}\", key_env: ARCHAIC_DEPLOY_KEY_FAR}}\n\
+         deployments:\n  - {{name: qwen, service: vllm, image: \"v/v:1\", settings: {{model: {MODEL}, max_model_len: 49152, \
+         gpu_memory_utilization: 0.5}}, placement: {{host: far, gpu: 0, port: 8300, bind: 10.0.0.5}}, policy: always_on}}\n"
+    ))
+    .unwrap();
+    let (_m, applied) = build_manager(&file, &|_| Some("k".into()), true)
+        .await
+        .unwrap();
+    assert!(applied.is_none(), "{applied:?}");
+    let started = host.started();
+    assert_eq!(started[0].labels["archaic-deploy.fleet"], "f1");
+}

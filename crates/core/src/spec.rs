@@ -24,21 +24,23 @@ pub struct ContainerSpec {
 }
 
 /// sha256 hex of the spec without its labels: what decides whether a container must be replaced.
-pub fn spec_hash(spec: &ContainerSpec) -> String {
+pub fn spec_hash(spec: &ContainerSpec) -> Result<String, serde_json::Error> {
     use sha2::{Digest, Sha256};
     let bare = ContainerSpec {
         labels: BTreeMap::new(),
         ..spec.clone()
     };
-    // Plain structs and string-keyed maps always serialise.
-    let json = serde_json::to_vec(&bare).unwrap_or_default();
-    Sha256::digest(json)
+    let json = serde_json::to_vec(&bare)?;
+    Ok(Sha256::digest(json)
         .iter()
         .map(|b| format!("{b:02x}"))
-        .collect()
+        .collect())
 }
 
-pub fn container_spec(d: &Deployment, fleet: Option<&str>) -> ContainerSpec {
+pub fn container_spec(
+    d: &Deployment,
+    fleet: Option<&str>,
+) -> Result<ContainerSpec, serde_json::Error> {
     debug_assert_eq!(
         d.service == ServiceKind::Vllm,
         matches!(d.settings, Settings::Vllm(_)),
@@ -67,7 +69,7 @@ pub fn container_spec(d: &Deployment, fleet: Option<&str>) -> ContainerSpec {
                 a.extend(["--max-num-batched-tokens".into(), n.to_string()]);
             }
             if !v.limit_mm_per_prompt.is_empty() {
-                let json = serde_json::to_string(&v.limit_mm_per_prompt).expect("string keys");
+                let json = serde_json::to_string(&v.limit_mm_per_prompt)?;
                 a.extend(["--limit-mm-per-prompt".into(), json]);
             }
             a.extend(["--generation-config".into(), "vllm".into()]);
@@ -94,10 +96,10 @@ pub fn container_spec(d: &Deployment, fleet: Option<&str>) -> ContainerSpec {
         gpu: d.placement.gpu,
         mounts,
     };
-    let hash = spec_hash(&spec);
+    let hash = spec_hash(&spec)?;
     spec.labels.insert(LABEL_SPEC_HASH.to_string(), hash);
     if let Some(f) = fleet {
         spec.labels.insert(LABEL_FLEET.to_string(), f.to_string());
     }
-    spec
+    Ok(spec)
 }
