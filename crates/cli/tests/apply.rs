@@ -1,0 +1,416 @@
+use std::collections::BTreeMap;
+use std::os::unix::fs::PermissionsExt;
+use std::sync::{Arc, Mutex};
+
+use archaic_deploy_cli::{fleet::derive_all, run_with_probe};
+use archaic_deploy_core::*;
+use async_trait::async_trait;
+use serde_json::json;
+use url::Url;
+
+const ENGINE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/fake-recipes.sh");
+const HOSTS: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../examples/fleet-hosts.yaml"
+);
+
+/// A host that keeps what it started, with the published port, and logs every call.
+#[derive(Default)]
+struct Fake(Mutex<(Vec<ManagedContainer>, Vec<String>)>);
+
+impl Fake {
+    fn with(c: Vec<ManagedContainer>) -> Arc<Fake> {
+        Arc::new(Fake(Mutex::new((c, vec![]))))
+    }
+    fn calls(&self) -> Vec<String> {
+        self.0.lock().unwrap().1.clone()
+    }
+    fn containers(&self) -> Vec<ManagedContainer> {
+        self.0.lock().unwrap().0.clone()
+    }
+}
+
+#[async_trait]
+impl ContainerRuntime for Fake {
+    async fn start(&self, spec: &ContainerSpec) -> Result<ContainerId, HostError> {
+        let mut g = self.0.lock().unwrap();
+        g.1.push(format!("start {}", spec.name));
+        let dep = spec.labels[LABEL_DEPLOYMENT].clone();
+        let id = ContainerId(format!("c-{dep}"));
+        g.0.retain(|c| c.id != id);
+        g.0.push(ManagedContainer {
+            id: id.clone(),
+            deployment: DeploymentName::try_new(dep).unwrap(),
+            state: ContainerState::Running,
+            labels: spec.labels.clone(),
+            image: spec.image.clone(),
+            port: spec.publish.map(|p| p.1),
+        });
+        Ok(id)
+    }
+    async fn stop(&self, id: &ContainerId) -> Result<(), HostError> {
+        let mut g = self.0.lock().unwrap();
+        g.1.push(format!("stop {}", id.0));
+        g.0.retain(|c| c.id != *id);
+        Ok(())
+    }
+    async fn state(&self, id: &ContainerId) -> Result<ContainerState, HostError> {
+        let g = self.0.lock().unwrap();
+        Ok(g.0
+            .iter()
+            .find(|c| c.id == *id)
+            .map_or(ContainerState::Missing, |c| c.state))
+    }
+    async fn logs(&self, _: &ContainerId, _: usize) -> Result<Vec<String>, HostError> {
+        Ok(vec![])
+    }
+    async fn list_managed(&self) -> Result<Vec<ManagedContainer>, HostError> {
+        Ok(self.containers())
+    }
+}
+
+#[async_trait]
+impl GpuSource for Fake {
+    async fn gpus(&self) -> Result<Vec<GpuInfo>, HostError> {
+        Ok(vec![GpuInfo {
+            index: 0,
+            total_mib: 49152,
+            free_mib: 49152,
+            holders: vec![],
+        }])
+    }
+}
+
+struct Probing(bool);
+
+#[async_trait]
+impl Probe for Probing {
+    async fn probe(&self, _: &Url, _: ServiceKind) -> Observed {
+        if !self.0 {
+            return Observed::default();
+        }
+        Observed {
+            health: Some(HealthReport {
+                ok: true,
+                model: None,
+            }),
+            models: Some(vec![ModelEntry {
+                id: "Qwen/Qwen3-VL-8B-Instruct".into(),
+                max_model_len: Some(u32::MAX),
+            }]),
+        }
+    }
+}
+
+fn recipe_set(recipe: &str, extra: &[&str]) -> Vec<String> {
+    let mut a: Vec<String> = [
+        "archaic-deploy",
+        "--poll-ms",
+        "50",
+        "X",
+        "--engine",
+        ENGINE,
+        "--hosts",
+        HOSTS,
+        "--recipes",
+        recipe,
+    ]
+    .map(String::from)
+    .into();
+    a.extend(extra.iter().map(|s| s.to_string()));
+    a
+}
+
+async fn run(
+    cmd: &str,
+    recipe: &str,
+    extra: &[&str],
+    f: &Arc<Fake>,
+    ready: bool,
+) -> (i32, String, String) {
+    let mut args = recipe_set(recipe, extra);
+    args[3] = cmd.into();
+    let hosts: BTreeMap<HostName, Arc<dyn Host>> = BTreeMap::from([(
+        HostName::try_new("gpu1").unwrap(),
+        Arc::clone(f) as Arc<dyn Host>,
+    )]);
+    let (mut o, mut e) = (vec![], vec![]);
+    let code = run_with_probe(
+        args,
+        Some(hosts),
+        Some(Arc::new(Probing(ready))),
+        &mut o,
+        &mut e,
+    )
+    .await;
+    (
+        code,
+        String::from_utf8(o).unwrap(),
+        String::from_utf8(e).unwrap(),
+    )
+}
+
+async fn apply(extra: &[&str], f: &Arc<Fake>) -> (i32, String, String) {
+    run(
+        "apply",
+        "transcribe-pages",
+        &[extra, &["--wait-secs", "5"]].concat(),
+        f,
+        true,
+    )
+    .await
+}
+
+fn derived() -> Vec<Deployment> {
+    derive_all(&["transcribe-pages".into()], HOSTS.as_ref(), None, ENGINE)
+        .unwrap()
+        .placed
+        .deployments
+}
+
+fn mc(dep: &Deployment, fleet: Option<&str>, hash: bool) -> ManagedContainer {
+    let mut labels = container_spec(dep, Some("example")).unwrap().labels;
+    if !hash {
+        labels.remove(LABEL_SPEC_HASH);
+    }
+    match fleet {
+        Some(f) => labels.insert(LABEL_FLEET.into(), f.into()),
+        None => labels.remove(LABEL_FLEET),
+    };
+    ManagedContainer {
+        id: ContainerId(format!("c-{}", dep.name)),
+        deployment: dep.name.clone(),
+        state: ContainerState::Running,
+        labels,
+        image: container_spec(dep, None).unwrap().image,
+        port: Some(dep.placement.port.into_inner()),
+    }
+}
+
+fn applied() -> Vec<ManagedContainer> {
+    derived()
+        .iter()
+        .map(|d| mc(d, Some("example"), true))
+        .collect()
+}
+
+fn stray(name: &str, fleet: &str) -> ManagedContainer {
+    ManagedContainer {
+        id: ContainerId(format!("c-{name}")),
+        deployment: DeploymentName::try_new(name).unwrap(),
+        state: ContainerState::Running,
+        labels: BTreeMap::from([(LABEL_FLEET.into(), fleet.into())]),
+        image: "x".into(),
+        port: Some(9999),
+    }
+}
+
+fn pos(calls: &[String], what: &str) -> usize {
+    calls
+        .iter()
+        .position(|c| c == what)
+        .unwrap_or_else(|| panic!("{what} not in {calls:?}"))
+}
+
+#[tokio::test]
+async fn create_starts_and_waits() {
+    let f = Fake::with(vec![]);
+    let (code, out, err) = apply(&[], &f).await;
+    assert_eq!((code, err.as_str()), (0, ""), "{out}");
+    let n = derived().len();
+    assert_eq!(
+        f.calls().iter().filter(|c| c.starts_with("start ")).count(),
+        n
+    );
+    assert!(out.contains("pero-0: ready"), "{out}");
+}
+
+#[tokio::test]
+async fn delete_happens_after_creates_are_ready() {
+    let old = derived().remove(0);
+    let mut gone = old.clone();
+    gone.name = DeploymentName::try_new("old-0").unwrap();
+    let mut live = applied();
+    live.retain(|c| c.deployment != old.name);
+    live.push(mc(&gone, Some("example"), true));
+    let f = Fake::with(live);
+    let (code, out, _) = apply(&[], &f).await;
+    assert_eq!(code, 0, "{out}");
+    let c = f.calls();
+    assert!(
+        pos(&c, &format!("start archaic-deploy-{}", old.name)) < pos(&c, "stop c-old-0"),
+        "{c:?}"
+    );
+    // Not ready: the delete never happens.
+    let live2 = vec![mc(&gone, Some("example"), true)];
+    let f = Fake::with(live2);
+    let (code, out, _) = run(
+        "apply",
+        "transcribe-pages",
+        &["--wait-secs", "1"],
+        &f,
+        false,
+    )
+    .await;
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        !f.calls().iter().any(|c| c.starts_with("stop")),
+        "{:?}",
+        f.calls()
+    );
+}
+
+fn moved() -> Vec<ManagedContainer> {
+    let mut live = applied();
+    live[0].port = Some(9999);
+    live
+}
+
+#[tokio::test]
+async fn move_is_skipped_without_allow_moves_and_done_with_it() {
+    let f = Fake::with(moved());
+    let (code, out, _) = apply(&[], &f).await;
+    assert_eq!(code, 1);
+    assert!(out.contains("needs --allow-moves"), "{out}");
+    assert!(f.calls().is_empty(), "{:?}", f.calls());
+    let (code, out, _) = apply(&["--allow-moves"], &f).await;
+    assert_eq!(code, 0, "{out}");
+    let c = f.calls();
+    assert!(
+        pos(&c, &format!("stop c-{}", derived()[0].name))
+            < pos(&c, &format!("start archaic-deploy-{}", derived()[0].name))
+    );
+}
+
+#[tokio::test]
+async fn adopt_recreates_with_labels_under_allow_moves() {
+    let d = derived();
+    let mut live = applied();
+    live[0] = mc(&d[0], None, false);
+    let f = Fake::with(live);
+    let (code, _, _) = apply(&[], &f).await;
+    assert_eq!(code, 1);
+    assert!(f.calls().is_empty());
+    let (code, out, _) = apply(&["--allow-moves"], &f).await;
+    assert_eq!(code, 0, "{out}");
+    let c = f
+        .containers()
+        .into_iter()
+        .find(|c| c.deployment == d[0].name)
+        .unwrap();
+    assert_eq!(c.labels[LABEL_FLEET], "example");
+    assert!(c.labels.contains_key(LABEL_SPEC_HASH));
+}
+
+#[tokio::test]
+async fn leased_item_is_skipped_unless_force_leases() {
+    let d = derived();
+    let name = d[0].name.to_string();
+    let row = json!({"name": name, "service": "pero", "state": "ready", "url": null,
+        "started_at": null, "last_failure": null, "gpu_memory_mib": null, "last_used": null,
+        "restarts": 0, "host": "gpu1", "leases": 2});
+    let app = axum::Router::new().route(
+        "/v1/deployments",
+        axum::routing::get(move || async move { axum::Json(vec![row]) }),
+    );
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    let key = std::env::temp_dir().join(format!("adeploy-apply-key-{}", std::process::id()));
+    std::fs::write(&key, "k\n").unwrap();
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let k = key.to_str().unwrap();
+    let mut live = applied();
+    live[0]
+        .labels
+        .insert(LABEL_SPEC_HASH.into(), "stale".into());
+    let f = Fake::with(live);
+    let (code, out, _) = apply(&["--server", &url, "--key-file", k], &f).await;
+    assert_eq!(code, 1);
+    assert!(
+        out.contains("active lease(s), needs --force-leases"),
+        "{out}"
+    );
+    assert!(f.calls().is_empty());
+    let (code, out, _) = apply(&["--server", &url, "--key-file", k, "--force-leases"], &f).await;
+    std::fs::remove_file(&key).unwrap();
+    assert_eq!(code, 0, "{out}");
+    assert!(f.calls().contains(&format!("stop c-{name}")));
+}
+
+#[tokio::test]
+async fn foreign_and_other_fleet_containers_are_never_stopped() {
+    let d = derived();
+    let mut gone = d[0].clone();
+    gone.name = DeploymentName::try_new("old-0").unwrap();
+    let mut live = applied();
+    live.push(stray("stray", "other"));
+    live.push(stray("unowned", "x"));
+    live.last_mut().unwrap().labels.clear();
+    live.push(mc(&gone, Some("example"), true));
+    let f = Fake::with(live);
+    let (code, out, _) = apply(&[], &f).await;
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(f.calls(), vec!["stop c-old-0".to_string()]);
+}
+
+#[tokio::test]
+async fn create_colliding_with_a_foreign_container_is_refused() {
+    let d = derived();
+    let mut other = stray(d[0].name.as_ref(), "other");
+    other.id = ContainerId("c-theirs".into());
+    let f = Fake::with(vec![other]);
+    let (code, _, err) = apply(&[], &f).await;
+    assert_eq!(code, 1);
+    assert!(err.contains("foreign container c-theirs"), "{err}");
+    assert!(f.calls().is_empty());
+    // Same host:port under another name.
+    let mut other = stray("elsewhere", "other");
+    other.port = Some(d[0].placement.port.into_inner());
+    let f = Fake::with(vec![other]);
+    let (code, _, err) = apply(&[], &f).await;
+    assert_eq!(code, 1);
+    assert!(err.contains("foreign container"), "{err}");
+    assert!(f.calls().is_empty());
+}
+
+#[tokio::test]
+async fn stale_saved_plan_is_refused() {
+    let p = std::env::temp_dir().join(format!("adeploy-apply-plan-{}.json", std::process::id()));
+    let ps = p.to_str().unwrap();
+    let f = Fake::with(vec![]);
+    let (code, _, _) = run("plan", "transcribe-pages", &["--out", ps], &f, true).await;
+    assert_eq!(code, 3);
+    // Live changed.
+    let g = Fake::with(vec![stray("old-0", "example")]);
+    let (code, _, err) = apply(&["--plan", ps], &g).await;
+    assert_eq!(
+        (code, err.contains("plan is stale: live state changed")),
+        (1, true),
+        "{err}"
+    );
+    assert!(g.calls().is_empty());
+    // Derived changed.
+    let (code, _, err) = run("apply", "only-qwen", &["--plan", ps], &f, true).await;
+    assert_eq!(
+        (code, err.contains("plan is stale: derived state changed")),
+        (1, true),
+        "{err}"
+    );
+    assert!(f.calls().is_empty());
+    // Unchanged: applies.
+    let (code, out, _) = apply(&["--plan", ps], &f).await;
+    std::fs::remove_file(&p).unwrap();
+    assert_eq!(code, 0, "{out}");
+    assert!(!f.calls().is_empty());
+}
+
+#[tokio::test]
+async fn apply_then_plan_is_no_changes() {
+    let f = Fake::with(vec![]);
+    let (code, out, _) = apply(&[], &f).await;
+    assert_eq!(code, 0, "{out}");
+    let (code, out, err) = run("plan", "transcribe-pages", &[], &f, true).await;
+    assert_eq!((code, err.as_str()), (0, ""), "{out}");
+    assert!(out.contains("no changes"), "{out}");
+}

@@ -1,6 +1,7 @@
 //! The `archaic-deploy` command line. `run` is the whole program, so tests call it directly.
 //! Results go to `out`, errors and usage errors to `err`; keys are never printed.
 
+mod apply;
 pub mod fleet;
 pub mod live;
 
@@ -105,6 +106,28 @@ enum Cmd {
         /// Write the plan JSON here, for `apply --plan`.
         #[arg(long)]
         out: Option<PathBuf>,
+    },
+    /// Make what runs match what the recipes derive. Exit 1 when anything failed or was skipped.
+    Apply {
+        #[arg(long, num_args = 1.., required = true)]
+        recipes: Vec<PathBuf>,
+        #[arg(long)]
+        hosts: PathBuf,
+        #[arg(long)]
+        catalogue: Option<PathBuf>,
+        #[arg(long, default_value = "archaic-recipes", env = "ARCHAIC_RECIPES_BIN")]
+        engine: String,
+        /// A plan saved with `plan --out`; refused when derived or live state has changed.
+        #[arg(long)]
+        plan: Option<PathBuf>,
+        /// Allow moves and adoptions (the container is recreated).
+        #[arg(long)]
+        allow_moves: bool,
+        /// Touch deployments that hold active leases.
+        #[arg(long)]
+        force_leases: bool,
+        #[arg(long, default_value_t = 1200)]
+        wait_secs: u64,
     },
 }
 
@@ -375,11 +398,56 @@ async fn wait_all(
 
 type Hosts = Option<BTreeMap<HostName, Arc<dyn Host>>>;
 
-async fn exec(cli: &Cli, hosts: Hosts, out: &mut dyn Write) -> R<i32> {
+struct Computed {
+    d: fleet::Derived,
+    hosts: BTreeMap<HostName, Arc<dyn Host>>,
+    live: Vec<archaic_deploy_core::Live>,
+    plan: archaic_deploy_core::Plan,
+}
+
+/// Derive, read every host, and diff: the path `plan` and `apply` share.
+async fn compute(
+    cli: &Cli,
+    hosts: &Hosts,
+    recipes: &[PathBuf],
+    hosts_file: &std::path::Path,
+    catalogue: Option<&std::path::Path>,
+    engine: &str,
+) -> R<Computed> {
+    let d = fleet::derive_all(recipes, hosts_file, catalogue, engine)?;
+    let hosts = match hosts {
+        Some(h) => h.clone(),
+        None => archaic_deploy_server::build_hosts(&d.file.hosts, &|k| std::env::var(k).ok())
+            .map_err(|e| e.to_string())?,
+    };
+    let live = live::read_live(&hosts).await?;
+    let leases = if cli.server.is_some() {
+        match backend(cli, None, false).await? {
+            Backend::Remote(r) => Some(live::read_leases(&r).await?),
+            Backend::Local(_) => None,
+        }
+    } else {
+        None
+    };
+    let fleet_id = d.fleet.fleet.to_string();
+    let outside = live::read_outside_use(&hosts, &d.placed, &live, &fleet_id).await?;
+    let plan = make_plan(&fleet_id, &d.placed, &live, leases.as_ref(), &outside)
+        .map_err(|e| e.to_string())?;
+    Ok(Computed {
+        d,
+        hosts,
+        live,
+        plan,
+    })
+}
+
+type Probe = Option<Arc<dyn archaic_deploy_core::Probe>>;
+
+async fn exec(cli: &Cli, hosts: Hosts, probe: Probe, out: &mut dyn Write) -> R<i32> {
     let poll = Duration::from_millis(cli.poll_ms.max(50));
     // Same validation as the server applies, before anything is touched.
     let file = match (&cli.cmd, &cli.server) {
-        (Cmd::Render { .. } | Cmd::Plan { .. }, _) => None,
+        (Cmd::Render { .. } | Cmd::Plan { .. } | Cmd::Apply { .. }, _) => None,
         (Cmd::Check | Cmd::Up { .. }, _) | (_, None) => Some(load(&cli.file)?),
         _ => None,
     };
@@ -403,27 +471,16 @@ async fn exec(cli: &Cli, hosts: Hosts, out: &mut dyn Write) -> R<i32> {
             json,
             out: plan_out,
         } => {
-            let d = fleet::derive_all(recipes, hosts_file, catalogue.as_deref(), engine)?;
-            let hosts = match hosts {
-                Some(h) => h,
-                None => {
-                    archaic_deploy_server::build_hosts(&d.file.hosts, &|k| std::env::var(k).ok())
-                        .map_err(|e| e.to_string())?
-                }
-            };
-            let live = live::read_live(&hosts).await?;
-            let leases = if cli.server.is_some() {
-                match backend(cli, None, false).await? {
-                    Backend::Remote(r) => Some(live::read_leases(&r).await?),
-                    Backend::Local(_) => None,
-                }
-            } else {
-                None
-            };
-            let fleet_id = d.fleet.fleet.to_string();
-            let outside = live::read_outside_use(&hosts, &d.placed, &live, &fleet_id).await?;
-            let plan = make_plan(&fleet_id, &d.placed, &live, leases.as_ref(), &outside)
-                .map_err(|e| e.to_string())?;
+            let plan = compute(
+                cli,
+                &hosts,
+                recipes,
+                hosts_file,
+                catalogue.as_deref(),
+                engine,
+            )
+            .await?
+            .plan;
             let text = serde_json::to_string_pretty(&plan).map_err(|e| e.to_string())?;
             if let Some(p) = plan_out {
                 std::fs::write(p, &text).map_err(|e| format!("{}: {e}", p.display()))?;
@@ -434,6 +491,34 @@ async fn exec(cli: &Cli, hosts: Hosts, out: &mut dyn Write) -> R<i32> {
                 fleet::write_plan(&plan, out).map_err(w)?;
             }
             return Ok(if plan.has_changes() { 3 } else { 0 });
+        }
+        Cmd::Apply {
+            recipes,
+            hosts: hosts_file,
+            catalogue,
+            engine,
+            plan,
+            allow_moves,
+            force_leases,
+            wait_secs,
+        } => {
+            let c = compute(
+                cli,
+                &hosts,
+                recipes,
+                hosts_file,
+                catalogue.as_deref(),
+                engine,
+            )
+            .await?;
+            let o = apply::Opts {
+                saved: plan.as_deref(),
+                allow_moves: *allow_moves,
+                force_leases: *force_leases,
+                wait: Duration::from_secs(*wait_secs),
+                poll,
+            };
+            return apply::apply(c, probe, &o, out).await;
         }
         Cmd::Check => {
             let f = file.unwrap();
@@ -577,6 +662,17 @@ pub async fn run_with(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
+    run_with_probe(args, hosts, None, out, err).await
+}
+
+/// `run_with` with the readiness probe supplied too (tests); `None` probes over HTTP.
+pub async fn run_with_probe(
+    args: Vec<String>,
+    hosts: Hosts,
+    probe: Probe,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
     let cli = match Cli::try_parse_from(args) {
         Ok(c) => c,
         Err(e) => {
@@ -589,7 +685,7 @@ pub async fn run_with(
             };
         }
     };
-    match exec(&cli, hosts, out).await {
+    match exec(&cli, hosts, probe, out).await {
         Ok(code) => code,
         Err(e) => {
             let _ = writeln!(err, "error: {e}");
