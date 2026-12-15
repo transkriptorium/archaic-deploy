@@ -22,6 +22,8 @@ pub enum DeriveError {
     UnknownVllmServiceKey(String),
     #[error("deployments {0} and {1} need the same name {2}")]
     NameCollision(ModelId, ModelId, DeploymentName),
+    #[error("model id {0} has no letters or digits to name a deployment from")]
+    BadModelId(ModelId),
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -79,8 +81,8 @@ pub fn deployment_name(
     service: ServiceKind,
     model: Option<&ModelId>,
     replica: u32,
-) -> DeploymentName {
-    let svc = format!("{service:?}").to_lowercase();
+) -> Result<DeploymentName, DeriveError> {
+    let svc = key_of(service);
     let tail = format!("-{replica}");
     let name = match model {
         Some(m) if service == ServiceKind::Vllm => {
@@ -94,11 +96,24 @@ pub fn deployment_name(
             }
             let room = 63 - svc.len() - 1 - tail.len();
             slug.truncate(room);
+            if !slug.chars().any(|c| c.is_ascii_alphanumeric()) {
+                return Err(DeriveError::BadModelId(m.clone()));
+            }
             format!("{svc}-{}{tail}", slug.trim_matches('-'))
         }
         _ => format!("{svc}{tail}"),
     };
-    DeploymentName::try_new(name).expect("built from valid parts")
+    Ok(DeploymentName::try_new(name).expect("lowercase alphanumerics and dashes, at most 63"))
+}
+
+/// The lowercase key a recipe uses for a service; the inverse of `kind_of`.
+fn key_of(service: ServiceKind) -> &'static str {
+    match service {
+        ServiceKind::Vllm => "vllm",
+        ServiceKind::Pero => "pero",
+        ServiceKind::Layout => "layout",
+        ServiceKind::Tatr => "tatr",
+    }
 }
 
 fn kind_of(s: &str) -> Result<ServiceKind, DeriveError> {
@@ -148,7 +163,7 @@ pub fn derive(
                 let e = cat
                     .services
                     .get(&service)
-                    .ok_or_else(|| DeriveError::UnknownService(format!("{service:?}")))?;
+                    .ok_or_else(|| DeriveError::UnknownService(key_of(service).into()))?;
                 (WantedEntry::Service(e.clone()), e.replicas, e.image.clone())
             }
         };
@@ -176,7 +191,7 @@ pub fn derive(
         }
         for replica in 0..replicas {
             out.push(Wanted {
-                name: deployment_name(service, model.as_ref(), replica),
+                name: deployment_name(service, model.as_ref(), replica)?,
                 service,
                 model: model.clone(),
                 replica,

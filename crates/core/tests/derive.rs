@@ -73,7 +73,7 @@ fn names_are_stable_and_valid() {
         ]
     );
     let long = ModelId::try_new(format!("org/{}", "x".repeat(100))).unwrap();
-    let n = deployment_name(ServiceKind::Vllm, Some(&long), 12);
+    let n = deployment_name(ServiceKind::Vllm, Some(&long), 12).unwrap();
     assert_eq!(n.as_ref().len(), 63);
     assert!(n.as_ref().ends_with("-12"));
 }
@@ -138,4 +138,58 @@ fn unknown_model_names_the_model() {
     )
     .unwrap_err();
     assert!(matches!(e, DeriveError::UnknownService(s) if s == "nope"));
+}
+
+fn cat_with(models: &[&str]) -> Catalogue {
+    let mut y = String::from("vllm:\n");
+    for m in models {
+        y += &format!(
+            "  \"{m}\":\n    image: \"vllm/vllm-openai:v1@{D}\"\n    default_max_model_len: 4096\n    fractions: [{{min_card_mib: 1, fraction: 0.5}}]\n    policy: always_on\n"
+        );
+    }
+    Catalogue::from_yaml(&y).unwrap()
+}
+
+fn want(recipe: &str, model: &str) -> RecipeReqs {
+    RecipeReqs::from_json(&format!(
+        r#"{{"recipe":"{recipe}","models":{{"vllm":{{"model":"{model}"}}}},"services":{{}}}}"#
+    ))
+    .unwrap()
+}
+
+#[test]
+fn model_id_without_letters_or_digits_is_an_error_not_a_panic() {
+    let m = ModelId::try_new("///").unwrap();
+    let e = deployment_name(ServiceKind::Vllm, Some(&m), 0).unwrap_err();
+    assert!(matches!(e, DeriveError::BadModelId(_)));
+    let e = derive(&[want("a", "///")], &cat_with(&["///"]), &fleet("")).unwrap_err();
+    assert!(matches!(e, DeriveError::BadModelId(_)));
+}
+
+#[test]
+fn two_long_ids_sharing_a_truncated_slug_collide() {
+    let (a, b) = (
+        format!("org/{}a", "x".repeat(100)),
+        format!("org/{}b", "x".repeat(100)),
+    );
+    let e = derive(
+        &[want("r", &a), want("r", &b)],
+        &cat_with(&[&a, &b]),
+        &fleet(""),
+    )
+    .unwrap_err();
+    assert!(matches!(e, DeriveError::NameCollision(..)), "{e}");
+}
+
+#[test]
+fn some_and_none_min_context_mix_takes_the_largest_some() {
+    let cat = cat_with(&[QWEN]);
+    let ctx = |r, c| reqs(r, c, "");
+    for rs in [
+        [ctx("a", ""), ctx("b", r#","min_context":4096"#)],
+        [ctx("b", r#","min_context":4096"#), ctx("a", "")],
+    ] {
+        let w = derive(&rs, &cat, &fleet("")).unwrap();
+        assert_eq!(w[0].min_context, Some(4096));
+    }
 }
