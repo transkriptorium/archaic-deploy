@@ -1,6 +1,8 @@
 //! The `archaic-deploy` command line. `run` is the whole program, so tests call it directly.
 //! Results go to `out`, errors and usage errors to `err`; keys are never printed.
 
+pub mod fleet;
+
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::PathBuf;
@@ -72,6 +74,18 @@ enum Cmd {
         min_context: Option<u32>,
         #[arg(long, default_value_t = 0)]
         wait_secs: u64,
+    },
+    /// Derive deployments.yaml from recipes and a hosts file; prints it to stdout.
+    Render {
+        #[arg(long, num_args = 1.., required = true)]
+        recipes: Vec<PathBuf>,
+        #[arg(long)]
+        hosts: PathBuf,
+        /// Catalogue entries that replace the shipped ones.
+        #[arg(long)]
+        catalogue: Option<PathBuf>,
+        #[arg(long, default_value = "archaic-recipes", env = "ARCHAIC_RECIPES_BIN")]
+        engine: String,
     },
 }
 
@@ -340,11 +354,22 @@ async fn exec(cli: &Cli, out: &mut dyn Write) -> R<i32> {
     let poll = Duration::from_millis(cli.poll_ms.max(50));
     // Same validation as the server applies, before anything is touched.
     let file = match (&cli.cmd, &cli.server) {
+        (Cmd::Render { .. }, _) => None,
         (Cmd::Check | Cmd::Up { .. }, _) | (_, None) => Some(load(&cli.file)?),
         _ => None,
     };
     let w = |e: std::io::Error| e.to_string();
     match &cli.cmd {
+        Cmd::Render {
+            recipes,
+            hosts,
+            catalogue,
+            engine,
+        } => {
+            let d = fleet::derive_all(recipes, hosts, catalogue.as_deref(), engine)?;
+            let yaml = serde_yaml::to_string(&d.file).map_err(|e| e.to_string())?;
+            write!(out, "{yaml}").map_err(w)?;
+        }
         Cmd::Check => {
             let f = file.unwrap();
             writeln!(

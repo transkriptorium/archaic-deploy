@@ -7,3 +7,4 @@ hosts:
       - {index: 0, total_mib: 24576}
     bind: 127.0.0.1
     ports: {from: 8300, to: 8499}
+    mount_roots: [/srv]
