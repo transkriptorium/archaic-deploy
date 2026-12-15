@@ -12,7 +12,7 @@ fn placed(image: &str, port_from: u16, tier: &str) -> Placed {
     ))
     .unwrap();
     let c = Catalogue::from_yaml(&format!(
-        "vllm:\n  org/a:\n    image: \"{image}@{D}\"\n    default_max_model_len: 4096\n    fractions: [{{min_card_mib: 1, fraction: {tier}}}]\n    policy: always_on\n"
+        "vllm:\n  org/a:\n    image: \"{image}@{D}\"\n    default_max_model_len: 4096\n    fractions: [{{min_card_mib: 1, fraction: {tier}}}]\n"
     ))
     .unwrap();
     let r =

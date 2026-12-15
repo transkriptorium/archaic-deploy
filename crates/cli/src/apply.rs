@@ -76,6 +76,19 @@ pub(crate) async fn apply(c: Computed, probe: Probe, o: &Opts<'_>, out: &mut dyn
         if saved.live_hash != plan.live_hash {
             return Err("plan is stale: live state changed".into());
         }
+        let bare = |p: &Plan| -> Vec<PlanItem> {
+            p.items
+                .iter()
+                .cloned()
+                .map(|mut i| {
+                    i.leases = None;
+                    i
+                })
+                .collect()
+        };
+        if bare(&saved) != bare(plan) {
+            return Err("plan is stale: the planned items differ".into());
+        }
     }
     let w = |e: std::io::Error| e.to_string();
     for m in &plan.warnings {
@@ -83,6 +96,19 @@ pub(crate) async fn apply(c: Computed, probe: Probe, o: &Opts<'_>, out: &mut dyn
     }
     let fleet = plan.fleet.as_str();
     let changing = |i: &&PlanItem| !matches!(i.action, Action::Keep | Action::Create);
+    let managed: Vec<String> = plan
+        .items
+        .iter()
+        .filter(changing)
+        .filter(|i| c.managed.contains(&i.name))
+        .map(|i| i.name.to_string())
+        .collect();
+    if !managed.is_empty() {
+        return Err(format!(
+            "a running server manages {}: stop it first (plan with --server to see leases, drain, stop the server, apply --force-leases, then start the server on the rendered file)",
+            managed.join(", ")
+        ));
+    }
     let unknown: Vec<String> = plan
         .items
         .iter()
@@ -117,6 +143,18 @@ pub(crate) async fn apply(c: Computed, probe: Probe, o: &Opts<'_>, out: &mut dyn
             None if it.action == Action::Delete => deletes.push(it),
             None => starts.push(it),
         }
+    }
+    let on_demand = |i: &PlanItem| {
+        c.d.file
+            .deployments
+            .iter()
+            .any(|x| x.name == i.name && x.policy.kind != PolicyKind::AlwaysOn)
+    };
+    let (left, starts): (Vec<&PlanItem>, Vec<&PlanItem>) = starts
+        .into_iter()
+        .partition(|i| i.action == Action::Create && on_demand(i));
+    for it in &left {
+        writeln!(out, "{}: left to start on demand", it.name).map_err(w)?;
     }
     // Nothing is touched when a start would land on a container that is not ours.
     for it in &starts {
@@ -217,7 +255,19 @@ pub(crate) async fn apply(c: Computed, probe: Probe, o: &Opts<'_>, out: &mut dyn
         writeln!(out, "starts are not ready: nothing more was stopped").map_err(w)?;
         return Ok(1);
     }
-    let late: Vec<&PlanItem> = beside.into_iter().chain(deletes).collect();
+    let mut late: Vec<&PlanItem> = beside.into_iter().chain(deletes).collect();
+    // Leases may have appeared while the new containers were starting.
+    if let (Some(r), false) = (&c.server, o.force_leases) {
+        let fresh = crate::live::read_leases(r).await?;
+        late.retain(|i| {
+            let n = fresh.get(&i.name).copied().unwrap_or(0);
+            if n > 0 {
+                skipped = true;
+                let _ = writeln!(out, "skipped stopping {}: {n} lease(s) appeared", i.name);
+            }
+            n == 0
+        });
+    }
     stop_items(&late, &c, &mut stopped, out).await?;
     Ok(i32::from(skipped))
 }

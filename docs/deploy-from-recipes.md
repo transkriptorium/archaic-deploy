@@ -6,7 +6,7 @@
 
 ```yaml
 fleet: example            # names this fleet; every container it starts carries it as a label
-live_recipes: [printed-docs]   # services of these recipes are always_on; all others are on_demand
+live_recipes: [transcribe-pages]   # services of these recipes are always_on; all others are on_demand
 hosts:
   gpu1:
     kind: agent           # or `local` (this machine). An agent host also needs url and key_env.
@@ -29,8 +29,8 @@ Examples: `examples/fleet-hosts.yaml` (one agent host) and `examples/fleet-local
 
 `catalogue/catalogue.yaml` ships with the tool. It has two maps.
 
-- `vllm`: per model id, the `image` (pinned by digest), `default_max_model_len`, `fractions` (a list of `{min_card_mib, fraction}`; the entry with the largest `min_card_mib` not above the card size wins), optional `max_num_seqs`, `limit_mm_per_prompt`, `env`, `mounts`, `extra_args`, `replicas` and `policy`. The context length is the larger of the default and the largest context a recipe asks for.
-- `services`: per service (`pero`, `layout`, `tatr`), the `image`, `gpu_memory_mib`, `replicas`, `mounts`, `env`, `args` and `policy`.
+- `vllm`: per model id, the `image` (pinned by digest), `default_max_model_len`, `fractions` (a list of `{min_card_mib, fraction}`; the entry with the largest `min_card_mib` not above the card size wins), optional `max_num_seqs`, `limit_mm_per_prompt`, `env`, `mounts`, `extra_args` and `replicas`. The context length is the larger of the default and the largest context a recipe asks for.
+- `services`: per service (`pero`, `layout`, `tatr`), the `image`, `gpu_memory_mib`, `replicas`, `mounts`, `env` and `args`.
 
 `--catalogue <file>` replaces entries of the shipped catalogue, entry by entry; use it for your own models or mount paths. Unknown keys are refused.
 
@@ -59,12 +59,14 @@ All three take `--recipes <r>...`, `--hosts <file>`, optional `--catalogue <file
 
 ## `--server`
 
-With `--server`, `plan` and `apply` read lease counts from a running `archaic-deploy-server` (`GET /v1/deployments`), and nothing else. `apply` always acts on the hosts directly, so restart the server on the rendered file afterwards. Lease counts reflect only that server's own manager: leases held through another manager are invisible.
+With `--server`, `plan` and `apply` read lease counts from a running `archaic-deploy-server` (`GET /v1/deployments`), and nothing else. `apply` always acts on the hosts directly, and a running server would not know it, so `apply` refuses every update, move, adoption or delete of a deployment that the server manages. To change those: plan with `--server` to see the leases, drain them, stop the server, run `apply --force-leases`, then start the server on the rendered file. Creates of new deployments are not affected. Lease counts reflect only that server's own manager: leases held through another manager are invisible. A server endpoint that applies the file itself is the proper follow-up; until then, stop the server first. Before stopping old containers (after a move, or a delete) `apply` reads the lease counts again and skips any stop whose deployment gained a lease.
+
+`on_demand` deployments that do not exist yet are not started by `apply`; they are listed as "left to start on demand" and start when a `need` asks for them (so `plan` keeps showing them as creates). An `on_demand` deployment that replaces a running container is started again.
 
 ## One machine, one GPU
 
 ```
-archaic-deploy render --recipes printed-docs.yaml --hosts local.yaml > deployments.yaml
+archaic-deploy render --recipes pages-ocr.yaml --hosts local.yaml > deployments.yaml
 archaic-deploy up
 ```
 

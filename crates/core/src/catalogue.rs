@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 
-use crate::{GpuFraction, ImageRef, MaxModelLen, ModelId, Mount, Policy, ServiceKind};
+use crate::{GpuFraction, ImageRef, MaxModelLen, ModelId, Mount, ServiceKind};
 
 #[derive(Debug, thiserror::Error)]
 pub enum CatalogueError {
@@ -49,7 +49,6 @@ pub struct VllmEntry {
     pub extra_args: Vec<String>,
     #[serde(default = "one")]
     pub replicas: u32,
-    pub policy: Policy,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -65,7 +64,6 @@ pub struct ServiceEntry {
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub args: Vec<String>,
-    pub policy: Policy,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]

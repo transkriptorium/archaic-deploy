@@ -56,12 +56,12 @@ archaic-deploy plan  --recipes transcribe-pages --hosts hosts.yaml              
 archaic-deploy apply --recipes transcribe-pages --hosts hosts.yaml                        # make the hosts match
 ```
 
-`plan --json` and `plan --out plan.json` save the plan; `apply --plan plan.json` refuses when anything changed since. Safety rules: `apply` only stops containers carrying this fleet's label (the exact ones the plan names), never replaces a foreign container, moves and adoptions need `--allow-moves`, and deployments with active leases are left alone unless `--force-leases`. With `--server`, only lease counts are read from the server (they cover that server's own manager only); `apply` acts on the hosts, so restart the server on the rendered file afterwards.
+`plan --json` and `plan --out plan.json` save the plan; `apply --plan plan.json` refuses when anything changed since. Safety rules: `apply` only stops containers carrying this fleet's label (the exact ones the plan names), never replaces a foreign container, moves and adoptions need `--allow-moves`, and deployments with active leases are left alone unless `--force-leases`. With `--server`, only lease counts are read from the server (they cover that server's own manager only); `apply` acts on the hosts and refuses to change deployments a running server manages, so stop the server first (a server endpoint that applies the file itself is the proper follow-up).
 
 One machine with one GPU:
 
 ```
-archaic-deploy render --recipes printed-docs.yaml --hosts local.yaml > deployments.yaml && archaic-deploy up
+archaic-deploy render --recipes pages-ocr.yaml --hosts local.yaml > deployments.yaml && archaic-deploy up
 ```
 
 with `local.yaml` like `examples/fleet-local.yaml`. Schemas, naming, placement and policy rules: [docs/deploy-from-recipes.md](docs/deploy-from-recipes.md). A real fleet's hosts file and catalogue overlay live outside this repo.

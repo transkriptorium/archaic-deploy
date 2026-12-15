@@ -23,7 +23,7 @@ async fn customer_flow_render_then_check() {
         "--engine",
         ENGINE,
         "--recipes",
-        "printed-docs",
+        "pages-ocr",
         "--hosts",
         &hosts,
     ];

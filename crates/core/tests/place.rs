@@ -174,7 +174,7 @@ fn too_big_names_shortfall() {
         "",
     ));
     let c = Catalogue::from_yaml(&format!(
-        "services:\n  pero:\n    image: \"p/p:1@{D}\"\n    gpu_memory_mib: 1500\n    policy: always_on\n"
+        "services:\n  pero:\n    image: \"p/p:1@{D}\"\n    gpu_memory_mib: 1500\n"
     ))
     .unwrap()
     .overlay(c);

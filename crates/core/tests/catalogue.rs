@@ -9,7 +9,7 @@ fn model() -> ModelId {
 
 fn one(image: &str, fractions: &str) -> String {
     format!(
-        "vllm:\n  m/x:\n    image: \"{image}\"\n    default_max_model_len: 4096\n    fractions: {fractions}\n    policy: always_on\n"
+        "vllm:\n  m/x:\n    image: \"{image}\"\n    default_max_model_len: 4096\n    fractions: {fractions}\n"
     )
 }
 
@@ -42,7 +42,7 @@ fn empty_fractions_are_refused() {
 #[test]
 fn overlay_replaces_one_entry_keeps_the_rest() {
     let over = Catalogue::from_yaml(&format!(
-        "services:\n  pero:\n    image: \"a/b@{D}\"\n    gpu_memory_mib: 1\n    replicas: 2\n    policy: always_on\n"
+        "services:\n  pero:\n    image: \"a/b@{D}\"\n    gpu_memory_mib: 1\n    replicas: 2\n"
     ))
     .unwrap();
     let c = Catalogue::shipped().overlay(over);

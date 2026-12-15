@@ -90,3 +90,31 @@ async fn single_local_host_one_recipe() {
     assert_eq!((code, err.as_str()), (0, ""));
     assert!(out.contains("qwen-qwen3-vl-8b-instruct-0"), "{out}");
 }
+
+#[tokio::test]
+async fn catalogue_overlay_replaces_a_shipped_entry() {
+    let o = std::env::temp_dir().join(format!("adeploy-overlay-{}.yaml", std::process::id()));
+    std::fs::write(&o, "services:\n  pero:\n    image: \"registry.transkriptorium.ai/archaic/deploy-pero@sha256:d3ad1cc23f87f03ee487b99e9585059f910609a258f8ab22388534af929bb884\"\n    gpu_memory_mib: 2500\n    replicas: 1\n").unwrap();
+    let args = |extra: &[&str]| -> Vec<String> {
+        let mut a: Vec<String> = ["archaic-deploy", "render", "--engine", ENGINE, "--hosts"]
+            .map(String::from)
+            .into();
+        a.push(hosts("fleet-hosts.yaml"));
+        a.extend(["--recipes", "transcribe-pages"].map(String::from));
+        a.extend(extra.iter().map(|s| s.to_string()));
+        a
+    };
+    let go = |a: Vec<String>| async move {
+        let (mut out, mut err) = (vec![], vec![]);
+        let code = archaic_deploy_cli::run(a, &mut out, &mut err).await;
+        (code, String::from_utf8(out).unwrap())
+    };
+    let (c0, plain) = go(args(&[])).await;
+    let (c1, over) = go(args(&["--catalogue", o.to_str().unwrap()])).await;
+    std::fs::remove_file(&o).unwrap();
+    assert_eq!((c0, c1), (0, 0));
+    assert!(
+        plain.contains("pero-2") && !over.contains("pero-2"),
+        "{over}"
+    );
+}

@@ -361,40 +361,103 @@ async fn adopt_recreates_with_labels_under_allow_moves() {
     assert!(c.labels.contains_key(LABEL_SPEC_HASH));
 }
 
-#[tokio::test]
-async fn leased_item_is_skipped_unless_force_leases() {
-    let d = derived();
-    let name = d[0].name.to_string();
-    let row = json!({"name": name, "service": "pero", "state": "ready", "url": null,
-        "started_at": null, "last_failure": null, "gpu_memory_mib": null, "last_used": null,
-        "restarts": 0, "host": "gpu1", "leases": 2});
+/// A server whose n-th answer to the deployments listing is `rounds[n]` (the last repeats).
+async fn serve(rounds: Vec<Vec<(String, u32)>>) -> (String, String) {
+    let n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let app = axum::Router::new().route(
         "/v1/deployments",
-        axum::routing::get(move || async move { axum::Json(vec![row]) }),
+        axum::routing::get(move || {
+            let i = n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let rows: Vec<_> = rounds[i.min(rounds.len() - 1)]
+                .iter()
+                .map(|(name, leases)| {
+                    json!({"name": name, "service": "pero", "state": "ready", "url": null,
+                    "started_at": null, "last_failure": null, "gpu_memory_mib": null,
+                    "last_used": null, "restarts": 0, "host": "gpu1", "leases": leases})
+                })
+                .collect();
+            async move { axum::Json(rows) }
+        }),
     );
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", l.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
-    let key = std::env::temp_dir().join(format!("adeploy-apply-key-{}", std::process::id()));
+    let key = std::env::temp_dir().join(format!(
+        "adeploy-apply-key-{}-{}",
+        std::process::id(),
+        url.rsplit(':').next().unwrap()
+    ));
     std::fs::write(&key, "k\n").unwrap();
     std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let k = key.to_str().unwrap();
+    (url, key.to_str().unwrap().to_string())
+}
+
+#[tokio::test]
+async fn a_deployment_the_server_manages_is_not_changed() {
+    let d = derived();
+    let name = d[0].name.to_string();
+    let (url, k) = serve(vec![vec![(name.clone(), 2)]]).await;
     let mut live = applied();
     live[0]
         .labels
         .insert(LABEL_SPEC_HASH.into(), "stale".into());
     let f = Fake::with(live);
-    let (code, out, _) = apply(&["--server", &url, "--key-file", k], &f).await;
-    assert_eq!(code, 1);
+    for extra in [vec![], vec!["--force-leases"]] {
+        let mut a = vec!["--server", url.as_str(), "--key-file", k.as_str()];
+        a.extend(extra);
+        let (code, _, err) = apply(&a, &f).await;
+        assert_eq!(code, 1);
+        assert!(
+            err.contains(&format!("a running server manages {name}: stop it first")),
+            "{err}"
+        );
+        assert!(f.calls().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_lease_that_appears_before_the_delete_skips_it() {
+    let d = derived();
+    let mut gone = d[0].clone();
+    gone.name = DeploymentName::try_new("old-0").unwrap();
+    let mut live = applied();
+    live.push(mc(&gone, Some("example"), true));
+    let (url, k) = serve(vec![vec![], vec![("old-0".into(), 1)]]).await;
+    let f = Fake::with(live);
+    let (code, out, _) = apply(&["--server", &url, "--key-file", &k], &f).await;
+    assert_eq!(code, 1, "{out}");
     assert!(
-        out.contains("active lease(s), needs --force-leases"),
+        out.contains("skipped stopping old-0: 1 lease(s) appeared"),
         "{out}"
     );
+    assert!(f.calls().is_empty(), "{:?}", f.calls());
+}
+
+#[tokio::test]
+async fn on_demand_creates_are_left_and_on_demand_replacements_restart() {
+    let f = Fake::with(vec![]);
+    let (code, out, err) = run("apply", "only-qwen", &["--wait-secs", "5"], &f, true).await;
+    assert_eq!((code, err.as_str()), (0, ""), "{out}");
+    assert!(out.contains("left to start on demand"), "{out}");
     assert!(f.calls().is_empty());
-    let (code, out, _) = apply(&["--server", &url, "--key-file", k, "--force-leases"], &f).await;
-    std::fs::remove_file(&key).unwrap();
+    // Running but stale: replaced, then started again.
+    let w = derive_all(&["only-qwen".into()], HOSTS.as_ref(), None, ENGINE)
+        .unwrap()
+        .placed
+        .deployments;
+    let mut c = mc(&w[0], Some("example"), true);
+    c.labels.insert(LABEL_SPEC_HASH.into(), "stale".into());
+    let f = Fake::with(vec![c]);
+    let (code, out, _) = run(
+        "apply",
+        "only-qwen",
+        &["--force-leases", "--wait-secs", "5"],
+        &f,
+        true,
+    )
+    .await;
     assert_eq!(code, 0, "{out}");
-    assert!(f.calls().contains(&format!("stop c-{name}")));
+    assert_eq!(f.calls().len(), 2, "{:?}", f.calls());
 }
 
 #[tokio::test]
@@ -449,6 +512,18 @@ async fn stale_saved_plan_is_refused() {
         "{err}"
     );
     assert!(g.calls().is_empty());
+    // Same hashes, different items.
+    let mut saved: Plan = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+    saved.items[0].reason = "edited".into();
+    let q = p.with_extension("edited");
+    std::fs::write(&q, serde_json::to_string(&saved).unwrap()).unwrap();
+    let (code, _, err) = apply(&["--plan", q.to_str().unwrap()], &f).await;
+    std::fs::remove_file(&q).unwrap();
+    assert_eq!(
+        (code, err.contains("the planned items differ")),
+        (1, true),
+        "{err}"
+    );
     // Derived changed.
     let (code, _, err) = run("apply", "only-qwen", &["--plan", ps], &f, true).await;
     assert_eq!(

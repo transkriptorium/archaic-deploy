@@ -39,7 +39,7 @@ fn reqs_json_parses_task1_output() {
 fn same_vllm_model_from_two_recipes_is_one_deployment_with_largest_context() {
     // The catalogue asks for two replicas; the recipes must not multiply them.
     let cat = Catalogue::from_yaml(&format!(
-        "vllm:\n  {QWEN}:\n    image: \"vllm/vllm-openai:v1@{D}\"\n    default_max_model_len: 4096\n    fractions: [{{min_card_mib: 1, fraction: 0.5}}]\n    replicas: 2\n    policy: always_on\n"
+        "vllm:\n  {QWEN}:\n    image: \"vllm/vllm-openai:v1@{D}\"\n    default_max_model_len: 4096\n    fractions: [{{min_card_mib: 1, fraction: 0.5}}]\n    replicas: 2\n"
     ))
     .unwrap();
     let rs = [
@@ -144,7 +144,7 @@ fn cat_with(models: &[&str]) -> Catalogue {
     let mut y = String::from("vllm:\n");
     for m in models {
         y += &format!(
-            "  \"{m}\":\n    image: \"vllm/vllm-openai:v1@{D}\"\n    default_max_model_len: 4096\n    fractions: [{{min_card_mib: 1, fraction: 0.5}}]\n    policy: always_on\n"
+            "  \"{m}\":\n    image: \"vllm/vllm-openai:v1@{D}\"\n    default_max_model_len: 4096\n    fractions: [{{min_card_mib: 1, fraction: 0.5}}]\n"
         );
     }
     Catalogue::from_yaml(&y).unwrap()

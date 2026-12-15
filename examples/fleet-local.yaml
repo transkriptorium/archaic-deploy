@@ -1,7 +1,7 @@
 fleet: local
 
 # Recipes whose services stay up (always_on); any other recipe's services start on demand.
-live_recipes: [printed-docs]
+live_recipes: [pages-ocr]
 
 hosts:
   here:

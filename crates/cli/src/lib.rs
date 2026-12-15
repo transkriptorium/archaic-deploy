@@ -403,6 +403,10 @@ struct Computed {
     hosts: BTreeMap<HostName, Arc<dyn Host>>,
     live: Vec<archaic_deploy_core::Live>,
     plan: archaic_deploy_core::Plan,
+    /// The server whose lease counts were read, when `--server` was given.
+    server: Option<Remote>,
+    /// Deployments that server manages.
+    managed: std::collections::BTreeSet<DeploymentName>,
 }
 
 /// Derive, read every host, and diff: the path `plan` and `apply` share.
@@ -421,23 +425,29 @@ async fn compute(
             .map_err(|e| e.to_string())?,
     };
     let live = live::read_live(&hosts).await?;
-    let leases = if cli.server.is_some() {
+    let (server, leases) = if cli.server.is_some() {
         match backend(cli, None, false).await? {
-            Backend::Remote(r) => Some(live::read_leases(&r).await?),
-            Backend::Local(_) => None,
+            Backend::Remote(r) => {
+                let l = live::read_leases(&r).await?;
+                (Some(r), Some(l))
+            }
+            Backend::Local(_) => (None, None),
         }
     } else {
-        None
+        (None, None)
     };
     let fleet_id = d.fleet.fleet.to_string();
     let outside = live::read_outside_use(&hosts, &d.placed, &live, &fleet_id).await?;
     let plan = make_plan(&fleet_id, &d.placed, &live, leases.as_ref(), &outside)
         .map_err(|e| e.to_string())?;
+    let managed = leases.iter().flat_map(|m| m.keys().cloned()).collect();
     Ok(Computed {
         d,
         hosts,
         live,
         plan,
+        server,
+        managed,
     })
 }
 
