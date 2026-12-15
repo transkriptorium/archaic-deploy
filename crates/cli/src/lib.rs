@@ -2,6 +2,7 @@
 //! Results go to `out`, errors and usage errors to `err`; keys are never printed.
 
 pub mod fleet;
+pub mod live;
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -91,13 +92,21 @@ enum Cmd {
 
 type R<T> = Result<T, String>;
 
-struct Remote {
+pub struct Remote {
     http: reqwest::Client,
     base: String,
     key: String,
 }
 
 impl Remote {
+    pub fn new(url: &str, key: &str) -> Remote {
+        Remote {
+            http: reqwest::Client::new(),
+            base: url.trim_end_matches('/').to_string(),
+            key: key.to_string(),
+        }
+    }
+
     async fn call(
         &self,
         method: reqwest::Method,
@@ -280,11 +289,7 @@ async fn backend(cli: &Cli, file: Option<&DeploymentsFile>, launch: bool) -> R<B
         if key.is_empty() {
             return Err("the server key is empty".into());
         }
-        return Ok(Backend::Remote(Remote {
-            http: reqwest::Client::new(),
-            base: url.trim_end_matches('/').to_string(),
-            key,
-        }));
+        return Ok(Backend::Remote(Remote::new(url, &key)));
     }
     let file = file.ok_or("a file is needed")?;
     let (m, applied) =

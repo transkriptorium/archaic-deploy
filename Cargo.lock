@@ -79,6 +79,7 @@ dependencies = [
  "archaic-deploy-agent",
  "archaic-deploy-core",
  "archaic-deploy-server",
+ "async-trait",
  "axum",
  "clap",
  "reqwest",

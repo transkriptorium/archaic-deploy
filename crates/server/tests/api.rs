@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use archaic_deploy_core::*;
-use archaic_deploy_server::{BuildError, build_manager, router};
+use archaic_deploy_server::{BuildError, build_hosts, build_manager, router};
 use axum::{
     Router,
     body::Body,
@@ -397,4 +397,14 @@ async fn build_manager_labels_containers_with_the_files_fleet() {
     assert!(applied.is_none(), "{applied:?}");
     let started = host.started();
     assert_eq!(started[0].labels["archaic-deploy.fleet"], "f1");
+}
+
+#[test]
+fn build_hosts_names_the_missing_key_variable() {
+    let file = DeploymentsFile::from_yaml(
+        "hosts:\n  far: {kind: agent, url: \"http://10.0.0.5:7070\", key_env: ARCHAIC_DEPLOY_KEY_FAR}\ndeployments: []\n",
+    )
+    .unwrap();
+    let e = build_hosts(&file.hosts, &|_| None).err().unwrap();
+    assert!(e.to_string().contains("ARCHAIC_DEPLOY_KEY_FAR"), "{e}");
 }
