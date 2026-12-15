@@ -79,6 +79,7 @@ pub fn derive_all(
         check_fit(d, &[card]).map_err(|e| format!("{}: {e}", d.name))?;
     }
     let file = DeploymentsFile {
+        fleet: Some(fleet.fleet.clone()),
         hosts: fleet.hosts_map(),
         deployments: placed.deployments.clone(),
     };

@@ -71,6 +71,7 @@ pub async fn build_manager(
         Timing::default(),
     ));
     manager.set_launch(launch);
+    manager.set_fleet(file.fleet.clone());
     let applied = if launch {
         manager.apply(file).await
     } else {

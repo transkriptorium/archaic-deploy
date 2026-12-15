@@ -185,6 +185,8 @@ pub struct Manager {
     clock: Arc<dyn Clock>,
     timing: Timing,
     inner: Mutex<Inner>,
+    /// The fleet id from the deployments file, labelled onto every container started.
+    fleet: Mutex<Option<String>>,
     /// Serialises reconcile passes, so two callers never act on stale snapshots.
     guard: tokio::sync::Mutex<()>,
     generations: std::sync::atomic::AtomicU64,
@@ -207,9 +209,16 @@ impl Manager {
             clock,
             timing,
             inner: Mutex::default(),
+            fleet: Mutex::default(),
             guard: tokio::sync::Mutex::new(()),
             generations: std::sync::atomic::AtomicU64::new(0),
             launch_policy: true.into(),
+        }
+    }
+
+    pub fn set_fleet(&self, fleet: Option<String>) {
+        if let Ok(mut g) = self.fleet.lock() {
+            *g = fleet;
         }
     }
 
@@ -504,8 +513,9 @@ impl Manager {
                 return Err(ManagerError::Fit(fe));
             }
         };
+        let fleet = self.fleet.lock().ok().and_then(|g| g.clone());
         let id = host
-            .start(&container_spec(d))
+            .start(&container_spec(d, fleet.as_deref()))
             .await
             .map_err(|e| self.host_failed(name, e))?;
         let now = self.clock.now();

@@ -1,3 +1,4 @@
+fleet: example
 hosts:
   gpu1:
     kind: agent
