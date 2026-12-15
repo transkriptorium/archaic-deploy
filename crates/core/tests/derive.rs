@@ -1,0 +1,141 @@
+use archaic_deploy_core::*;
+
+const D: &str = "sha256:d825baf9ce4b1b6bfc5ecc7b79880c7e6748c65a72d697ce3d47607aafa84c6e";
+const QWEN: &str = "Qwen/Qwen3-VL-8B-Instruct";
+
+fn fleet(extra: &str) -> FleetFile {
+    FleetFile::from_yaml(&format!(
+        "fleet: f\nhosts:\n  gpu1:\n    kind: agent\n    url: \"http://10.0.0.5:7070\"\n    key_env: K\n    gpus: [{{index: 0, total_mib: 49152}}]\n    bind: 10.0.0.5\n    ports: {{from: 8300, to: 8499}}\n{extra}"
+    ))
+    .unwrap()
+}
+
+fn reqs(recipe: &str, ctx: &str, svc: &str) -> RecipeReqs {
+    RecipeReqs::from_json(&format!(
+        r#"{{"recipe":"{recipe}","models":{{"vllm":{{"model":"{QWEN}"{ctx}}}}},"services":{{{svc}}}}}"#
+    ))
+    .unwrap()
+}
+
+#[test]
+fn reqs_json_parses_task1_output() {
+    let r = reqs(
+        "a",
+        r#","min_context":8192,"extra":1"#,
+        r#""pero":{"concurrency":4}"#,
+    );
+    assert_eq!(r.models["vllm"].min_context, Some(8192));
+    assert_eq!(r.services["pero"].concurrency, 4);
+    let e =
+        RecipeReqs::from_json(r#"{"recipe":"a","models":{"sglang":{"model":"m"}},"services":{}}"#);
+    assert!(matches!(e, Err(DeriveError::UnknownVllmServiceKey(k)) if k == "sglang"));
+    assert!(matches!(
+        RecipeReqs::from_json("{"),
+        Err(DeriveError::BadRequirementsJson(_))
+    ));
+}
+
+#[test]
+fn same_vllm_model_from_two_recipes_is_one_deployment_with_largest_context() {
+    // The catalogue asks for two replicas; the recipes must not multiply them.
+    let cat = Catalogue::from_yaml(&format!(
+        "vllm:\n  {QWEN}:\n    image: \"vllm/vllm-openai:v1@{D}\"\n    default_max_model_len: 4096\n    fractions: [{{min_card_mib: 1, fraction: 0.5}}]\n    replicas: 2\n    policy: always_on\n"
+    ))
+    .unwrap();
+    let rs = [
+        reqs("a", r#","min_context":8192"#, ""),
+        reqs("b", r#","min_context":32768"#, ""),
+        reqs("c", "", ""),
+    ];
+    let w = derive(&rs, &cat, &fleet("")).unwrap();
+    assert_eq!(w.len(), 2);
+    assert!(w.iter().all(|x| x.min_context == Some(32768)));
+    assert_eq!(w[1].name.as_ref(), "vllm-qwen-qwen3-vl-8b-instruct-1");
+}
+
+#[test]
+fn names_are_stable_and_valid() {
+    let cat = Catalogue::shipped();
+    let w = derive(
+        &[reqs("a", "", r#""pero":{"concurrency":1}"#)],
+        &cat,
+        &fleet(""),
+    )
+    .unwrap();
+    let names: Vec<_> = w.iter().map(|x| x.name.to_string()).collect();
+    assert_eq!(
+        names,
+        [
+            "pero-0",
+            "pero-1",
+            "pero-2",
+            "vllm-qwen-qwen3-vl-8b-instruct-0"
+        ]
+    );
+    let long = ModelId::try_new(format!("org/{}", "x".repeat(100))).unwrap();
+    let n = deployment_name(ServiceKind::Vllm, Some(&long), 12);
+    assert_eq!(n.as_ref().len(), 63);
+    assert!(n.as_ref().ends_with("-12"));
+}
+
+#[test]
+fn live_recipe_makes_always_on_others_on_demand_30() {
+    let cat = Catalogue::shipped();
+    let rs = [
+        reqs("a", "", ""),
+        RecipeReqs::from_json(
+            r#"{"recipe":"b","models":{},"services":{"layout":{"concurrency":1}}}"#,
+        )
+        .unwrap(),
+    ];
+    let w = derive(&rs, &cat, &fleet("live_recipes: [b]\n")).unwrap();
+    let p = |n: &str| {
+        w.iter()
+            .find(|x| x.name.as_ref() == n)
+            .unwrap()
+            .policy
+            .clone()
+    };
+    assert_eq!(p("layout-0").kind, PolicyKind::AlwaysOn);
+    assert_eq!(
+        p("vllm-qwen-qwen3-vl-8b-instruct-0").kind,
+        PolicyKind::OnDemand
+    );
+    assert_eq!(
+        p("vllm-qwen-qwen3-vl-8b-instruct-0")
+            .idle_stop_minutes
+            .unwrap()
+            .get(),
+        30
+    );
+}
+
+#[test]
+fn fleet_override_beats_default() {
+    let cat = Catalogue::shipped();
+    let f = fleet(&format!(
+        "policies:\n  - {{service: vllm, policy: always_on}}\n  - {{service: vllm, model: {QWEN}, policy: on_demand}}\n  - {{service: layout, policy: always_on}}\n"
+    ));
+    let rs = [reqs("a", "", r#""layout":{"concurrency":1}"#)];
+    let w = derive(&rs, &cat, &f).unwrap();
+    let k = |n: &str| w.iter().find(|x| x.name.as_ref() == n).unwrap().policy.kind;
+    assert_eq!(k("vllm-qwen-qwen3-vl-8b-instruct-0"), PolicyKind::OnDemand);
+    assert_eq!(k("layout-0"), PolicyKind::AlwaysOn);
+}
+
+#[test]
+fn unknown_model_names_the_model() {
+    let cat = Catalogue::from_yaml("{}").unwrap();
+    let e = derive(&[reqs("a", "", "")], &cat, &fleet("")).unwrap_err();
+    assert!(
+        matches!(&e, DeriveError::UnknownModel(m) if m.as_ref() == QWEN),
+        "{e}"
+    );
+    let e = derive(
+        &[reqs("a", "", r#""nope":{"concurrency":1}"#)],
+        &Catalogue::shipped(),
+        &fleet(""),
+    )
+    .unwrap_err();
+    assert!(matches!(e, DeriveError::UnknownService(s) if s == "nope"));
+}

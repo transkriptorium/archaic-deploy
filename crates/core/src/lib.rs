@@ -2,6 +2,7 @@
 
 pub mod catalogue;
 pub mod config;
+pub mod derive;
 pub mod fit;
 pub mod fleet;
 pub mod host;
@@ -14,6 +15,7 @@ pub mod types;
 
 pub use catalogue::*;
 pub use config::*;
+pub use derive::*;
 pub use fit::*;
 pub use fleet::*;
 pub use host::*;
