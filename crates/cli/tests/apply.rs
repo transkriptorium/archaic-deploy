@@ -593,3 +593,48 @@ async fn a_failed_stop_names_what_is_already_down() {
     assert_eq!(code, 1);
     assert!(err.contains("already stopped and down: old-0"), "{err}");
 }
+
+/// A hand-started container: only the deployment label, as in a pre-fleet file.
+fn legacy(d: &Deployment) -> ManagedContainer {
+    let mut c = mc(d, None, false);
+    c.labels.retain(|k, _| k == LABEL_DEPLOYMENT);
+    c
+}
+
+#[tokio::test]
+async fn legacy_fleet_two_applies() {
+    let d = derived();
+    let f = Fake::with(d.iter().map(legacy).collect());
+    let (code, out, _) = run("plan", "transcribe-pages", &[], &f, true).await;
+    assert_eq!(code, 3, "{out}");
+    assert_eq!(out.matches("adopt ").count(), d.len(), "{out}");
+    assert!(out.contains("no spec-hash label; recreated with labels on apply --allow-moves"));
+    let (code, out, _) = apply(&["--allow-moves", "--force-leases"], &f).await;
+    assert_eq!(code, 0, "{out}");
+    for c in f.containers() {
+        assert_eq!(c.labels[LABEL_FLEET], "example");
+        assert!(c.labels.contains_key(LABEL_SPEC_HASH));
+    }
+    let (code, out, _) = run("plan", "transcribe-pages", &[], &f, true).await;
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("no changes"), "{out}");
+}
+
+#[tokio::test]
+async fn legacy_container_with_no_match_is_foreign_not_deleted() {
+    let mut live = applied();
+    let mut odd = legacy(&derived()[0]);
+    odd.name = "hand-made".into();
+    odd.id = ContainerId("c-odd".into());
+    odd.deployment = DeploymentName::try_new("odd").unwrap();
+    odd.image = "other:1".into();
+    odd.port = Some(9999);
+    live.push(odd);
+    let f = Fake::with(live);
+    let (_, out, _) = run("plan", "transcribe-pages", &[], &f, true).await;
+    assert!(out.contains("foreign: odd on gpu1 (c-odd)"), "{out}");
+    let (code, out, _) = apply(&["--allow-moves", "--force-leases"], &f).await;
+    assert_eq!(code, 0, "{out}");
+    assert!(f.containers().iter().any(|c| c.id.0 == "c-odd"));
+    assert!(f.calls().is_empty(), "{:?}", f.calls());
+}

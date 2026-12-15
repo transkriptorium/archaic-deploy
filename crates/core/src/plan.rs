@@ -137,7 +137,10 @@ pub fn make_plan(
                 }
                 let moved = from.host != d.placement.host || from.port != d.placement.port;
                 let (a, why) = if adopt {
-                    (Action::Adopt, "running without this fleet's labels")
+                    (
+                        Action::Adopt,
+                        "no spec-hash label; recreated with labels on apply --allow-moves",
+                    )
                 } else if moved {
                     (Action::Move, "placement differs")
                 } else if l.spec_hash.as_deref() == Some(hash) {
