@@ -15,10 +15,10 @@ Weights are never baked in. They come from one host directory mounted at `/data`
 | `models/pero/pero_eu_cz_print_newspapers_2022-09-26/` | pero | PERO model directory (`config.ini`, `ParseNet_*.pt`, `OCR_*.pt`, `ocr_engine.json`) |
 | `models/paddlex/` | layout | PaddleX cache holding `official_models/PP-DocLayout_plus-L` |
 | `models/hf/` | tatr | Hugging Face cache holding `microsoft/table-transformer-structure-recognition-v1.1-all` (`HF_HUB_OFFLINE=1`, so it must be present before start) |
-| `bne/` | pero | scratch directory; pero creates a temporary directory here, so the mount for pero must be writable (`read_only: false`) |
+| `bne/` | pero | scratch directory for `/page` (the v1 ALTO reply) only; pero creates it on the first `/page` request. `/page/v2` writes no file, so a deployment that calls only v2 can mount `/data` read-only and run the container `--read-only` |
 
 layout and tatr may mount it read-only. Environment: `PERO_RSS_MAX_GB` (pero, default 30; the
-service restarts itself above it), `MALLOC_ARENA_MAX=2` is set by the service itself. tatr takes an
+service restarts itself above it), `PERO_TRIM_EVERY` (pero, default 8: `gc` and `malloc_trim` run every N pages, and always above the RSS limit; 1 is after every page), (a v2 request with `X-Logits: true` gets the recognition matrix as a binary part, `application/x-pero-v2`; `X-Logits-K` sets the classes kept per frame, default 3, at most 8), `MALLOC_ARENA_MAX=2` is set by the service itself. tatr takes an
 optional second argument (a different Hugging Face repo).
 
 The images run as a non-root user `svc` (UID/GID 1000; override with `--build-arg UID=... --build-arg GID=...`).
