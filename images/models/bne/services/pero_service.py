@@ -4,7 +4,11 @@ POST /page/v2  same input; header X-Detail: lines drops per-char data, X-Logits:
 POST /page  body = the page image bytes as stored in the parquet; header X-Page-Id. Per request, exactly as run_bne3.py: PIL -> RGB -> BGR array,
 pero_state reset (ParseNet last_downsample + random/np seeding), PageParser.process_page, to_altoxml, add_polygons.
 Returns JSON {alto: str (PERO ALTO with polygons), W, H, format, raw: {line_id: transcription}, ids: [line ids in PERO order with text]}.
-GET /health -> {"ok": true, "pages": n, "port": p, "api": [1, 2], "trim_every": n}. Requests are served one at a time per process (the model is not thread-safe)."""
+GET /health -> {"ok": true, "pages": n, "port": p, "api": [1, 2], "trim_every": n} (+ "readers": [ids] when PERO_READERS is set).
+Readers: PERO_READERS="id=path[,id=path...]" loads extra line-reader checkpoints (PERO's TorchScript format, same charset as the
+base model) once at start; a request picks one with the header X-Reader: <id> (both /page and /page/v2; X-Logits unchanged). No header, "base"
+or the base model's directory name = the base reader; an unknown id is a 400. The reader is swapped under LOCK, so requests never mix (requests
+for different readers serialise, as all requests do). A bad PERO_READERS stops the service at start with a one-line message (pero_readers.py). Requests are served one at a time per process (the model is not thread-safe)."""
 import sys, os, io, json, threading, tempfile, configparser, time, gc, ctypes
 # 24 Nov (RAM incident: 8403 grew to 204 GB RSS): one HTTP thread per request + glibc per-thread malloc arenas fragment the heap with page-size
 # buffers. Few arenas (re-exec once with MALLOC_ARENA_MAX=2), gc + malloc_trim every PERO_TRIM_EVERY pages (default 8; 1 = after every page; always above the RSS guard), and an RSS guard: above PERO_RSS_MAX_GB the
@@ -33,6 +37,18 @@ PORT = int(sys.argv[1]); MD = os.environ['PRINTAIC_ROOT'] + '/models/pero/pero_e
 cfg = configparser.ConfigParser(); cfg.read(f'{MD}/config.ini'); pp = PageParser(cfg, config_path=MD, device=torch.device('cuda:0')); reset = make_reset(pp)
 # Measured: 30720 (8x pero's 3840) reads 3.1x faster at the same CER/WER on 500 GT pages, peak 1.2 GB.
 pp.ocr.ocr_engine.max_input_horizontal_pixels = int(os.environ.get('PERO_OCR_MAX_PX', '30720'))
+import pero_readers
+BASE_ID = os.path.basename(MD); READERS = {pero_readers.BASE: pp.ocr.ocr_engine.model}; READERS_SET = bool(os.environ.get('PERO_READERS', '').strip())
+try:
+    _specs = pero_readers.parse(os.environ.get('PERO_READERS', ''), BASE_ID)
+except pero_readers.ReaderSpecError as e:
+    sys.exit(str(e))
+_n_base = dict(pp.ocr.ocr_engine.model.named_parameters())['output_layer.weight'].shape[0]
+for _rid, _path in _specs.items():
+    _m = torch.jit.load(_path, map_location=pp.ocr.ocr_engine.device).eval(); _n = dict(_m.named_parameters())['output_layer.weight'].shape[0]
+    if _n != _n_base: sys.exit(f'PERO_READERS: {_rid}: {_n} output classes, the base has {_n_base} (a reader must share the base charset)')
+    READERS[_rid] = _m
+EXTRA = sorted(k for k in READERS if k != pero_readers.BASE)
 LOCK = threading.Lock(); N = [0]; _TMP = []
 
 
@@ -48,25 +64,31 @@ class H(BaseHTTPRequestHandler):
         b = raw if raw is not None else json.dumps(obj, ensure_ascii=False, **kw).encode(); self.send_response(code); self.send_header('Content-Type', 'application/x-pero-v2' if raw is not None else 'application/json'); self.send_header('Content-Length', str(len(b))); self.end_headers(); self.wfile.write(b)
 
     def do_GET(self):
-        self._send(200, dict(ok=True, pages=N[0], port=PORT, api=[1, 2], trim_every=TRIM_EVERY)) if self.path == '/health' else self._send(404, {})
+        self._send(200, dict(ok=True, pages=N[0], port=PORT, api=[1, 2], trim_every=TRIM_EVERY, **pero_readers.health_fields(EXTRA, BASE_ID, READERS_SET))) if self.path == '/health' else self._send(404, {})
 
     def do_POST(self):
         if self.path not in ('/page', '/page/v2'): return self._send(404, {})
         v2 = self.path == '/page/v2'
         try: k = min(8, max(1, int(self.headers.get('X-Logits-K', '3')))) if v2 else 3
         except ValueError: return self._send(400, dict(error='X-Logits-K must be an integer from 1 to 8'))
+        rid = pero_readers.resolve(self.headers.get('X-Reader'), EXTRA, BASE_ID)
+        if rid is None: return self._send(400, pero_readers.unknown_error(self.headers.get('X-Reader') or '', EXTRA, BASE_ID))
         try:
             data = self.rfile.read(int(self.headers['Content-Length'])); pid = self.headers.get('X-Page-Id', 'page')
             im, fmt, trunc = open_rgb(data, pid); W, H = im.size
             with LOCK:
+              pp.ocr.ocr_engine.model = READERS[rid]
+              try:
                 reset(); img = np.ascontiguousarray(np.asarray(im)[:, :, ::-1])
                 if v2:
-                    body, blob = run_v2(pp, img, pid, W, H, fmt, trunc, os.path.basename(MD), 'lines' if self.headers.get('X-Detail') == 'lines' else 'words',
+                    body, blob = run_v2(pp, img, pid, W, H, fmt, trunc, (BASE_ID if rid == pero_readers.BASE else rid), 'lines' if self.headers.get('X-Detail') == 'lines' else 'words',
                                         self.headers.get('X-Logits', '').lower() == 'true', k)
                 else:
                     pl = pp.process_page(img, PageLayout(id=pid, page_size=(H, W)))
                     ap = f'{_tmpdir()}/{pid}.alto.xml'; pl.to_altoxml(ap); add_polygons(ap, pl, W, H); alto = open(ap, encoding='utf-8').read(); os.remove(ap)
                 N[0] += 1
+              finally:
+                pp.ocr.ocr_engine.model = READERS[pero_readers.BASE]
             if v2 and blob is not None: self._send(200, None, raw=binary_body(body, blob))
             elif v2: self._send(200, body, separators=(',', ':'))
             else:
