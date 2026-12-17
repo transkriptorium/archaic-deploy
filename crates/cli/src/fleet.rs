@@ -47,12 +47,9 @@ pub fn derive_all(
 ) -> R<Derived> {
     let fleet =
         FleetFile::from_yaml(&read(hosts)?).map_err(|e| format!("{}: {e}", hosts.display()))?;
-    let mut cat = Catalogue::shipped();
-    // Later files replace earlier ones by name.
-    for p in overlays {
-        let over = Catalogue::from_yaml(&read(p)?).map_err(|e| format!("{}: {e}", p.display()))?;
-        cat = cat.overlay(over);
-    }
+    // Later files merge over earlier ones; the result is validated once, so an entry may be filled by a later file.
+    let cat = Catalogue::from_layers(&overlays.iter().map(|p| read(p)).collect::<R<Vec<_>>>()?)
+        .map_err(|e| format!("catalogue: {e}"))?;
     let reqs = recipes
         .iter()
         .map(|r| requirements_of(engine, r))

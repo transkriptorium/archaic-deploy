@@ -173,4 +173,28 @@ impl Catalogue {
         Self::from_yaml(include_str!("../../../catalogue/catalogue.yaml"))
             .expect("the shipped catalogue is valid")
     }
+
+    /// The shipped catalogue with each layer merged over it (maps merge key by key, anything else is replaced), validated once on the
+    /// result: a layer may hold a partial entry, and an empty value one layer leaves is fine while a later layer fills it.
+    pub fn from_layers(layers: &[String]) -> Result<Self, CatalogueError> {
+        fn merge(base: &mut serde_yaml::Value, over: serde_yaml::Value) {
+            match (base, over) {
+                (serde_yaml::Value::Mapping(b), serde_yaml::Value::Mapping(o)) => {
+                    for (k, v) in o {
+                        match b.get_mut(&k) {
+                            Some(slot) => merge(slot, v),
+                            None => drop(b.insert(k, v)),
+                        }
+                    }
+                }
+                (b, o) => *b = o,
+            }
+        }
+        let mut doc: serde_yaml::Value =
+            serde_yaml::from_str(include_str!("../../../catalogue/catalogue.yaml"))?;
+        for l in layers {
+            merge(&mut doc, serde_yaml::from_str(l)?);
+        }
+        Self::from_yaml(&serde_yaml::to_string(&doc)?)
+    }
 }
