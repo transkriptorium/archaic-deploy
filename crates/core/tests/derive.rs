@@ -26,13 +26,29 @@ fn reqs_json_parses_task1_output() {
     );
     assert_eq!(r.models["vllm"].min_context, Some(8192));
     assert_eq!(r.services["pero"].concurrency, 4);
-    let e =
-        RecipeReqs::from_json(r#"{"recipe":"a","models":{"sglang":{"model":"m"}},"services":{}}"#);
-    assert!(matches!(e, Err(DeriveError::UnknownVllmServiceKey(k)) if k == "sglang"));
     assert!(matches!(
         RecipeReqs::from_json("{"),
         Err(DeriveError::BadRequirementsJson(_))
     ));
+}
+
+#[test]
+fn a_second_models_key_derives_its_own_vllm_deployment() {
+    let cat = Catalogue::from_yaml(&format!(
+        "vllm:\n  {QWEN}:\n    image: \"vllm/vllm-openai:v1@{D}\"\n    default_max_model_len: 4096\n    fractions: [{{min_card_mib: 1, fraction: 0.5}}]\n    replicas: 1\n  org/reader:\n    image: \"vllm/vllm-openai:v1@{D}\"\n    default_max_model_len: 4096\n    fractions: [{{min_card_mib: 1, fraction: 0.25}}]\n    replicas: 1\n"
+    ))
+    .unwrap();
+    let r = RecipeReqs::from_json(&format!(
+        r#"{{"recipe":"a","models":{{"vllm":{{"model":"{QWEN}"}},"reader":{{"model":"org/reader","kind":"openai-chat"}}}},"services":{{}}}}"#
+    ))
+    .unwrap();
+    let w = derive(&[r], &cat, &fleet("")).unwrap();
+    let names: Vec<&str> = w.iter().map(|x| x.name.as_ref() as &str).collect();
+    assert_eq!(
+        names,
+        ["vllm-org-reader-0", "vllm-qwen-qwen3-vl-8b-instruct-0"]
+    );
+    assert!(w.iter().all(|x| x.service == ServiceKind::Vllm));
 }
 
 #[test]

@@ -22,8 +22,6 @@ pub enum DeriveError {
     PlaceholderImage(String),
     #[error("requirements json: {0}")]
     BadRequirementsJson(#[from] serde_json::Error),
-    #[error("models key {0:?}: only \"vllm\" is known")]
-    UnknownVllmServiceKey(String),
     #[error("deployments {0} and {1} need the same name {2}")]
     NameCollision(ModelId, ModelId, DeploymentName),
     #[error("model id {0} has no letters or digits to name a deployment from")]
@@ -54,11 +52,8 @@ pub struct RecipeReqs {
 
 impl RecipeReqs {
     pub fn from_json(json: &str) -> Result<Self, DeriveError> {
-        let r: Self = serde_json::from_str(json)?;
-        match r.models.keys().find(|k| *k != "vllm") {
-            Some(k) => Err(DeriveError::UnknownVllmServiceKey(k.clone())),
-            None => Ok(r),
-        }
+        // every `models:` key is a vLLM model (`vllm` and any other a recipe node names), each derived on its own
+        Ok(serde_json::from_str(json)?)
     }
 }
 
