@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `kraken` image and service: baseline line segmentation of a page with kraken 5.3.0's bundled `blla` model, on the CPU (`gpu_memory_mib: 0` in the catalogue). `POST /page` takes the image as the body (optional `X-Page-Id`, echoed) and returns `{"lines":[{"polygon","baseline"}]}` in integer page pixels. `KR_BL_TOL` (default 3, kraken's own baseline simplification) and `KR_PAGE_S` (default 180 s per attempt; a page that times out is retried once at half size, then answered 504). `images/tests/run.sh kraken` builds it and tests it on a drawn page. `ServiceKind` gains `kraken` and `gridsep` (a name a private catalogue overlay can fill; nothing is shipped for it); the catalogue digest is the all-zero placeholder until the image is published.
+- Catalogue vLLM entries take `model_path`. A catalogue entry with a zero `max_model_len`, fraction or `max_num_seqs`, or an empty mount `host_path` or `model_path`, is refused when loaded, and the error names the entry; an entry whose image digest is all zeros (an image not yet published) is refused when a recipe needs it.
+- `--catalogue` can be given more than once on `render`, `plan` and `apply`; the files are layered in order and entries are merged by name.
+
 - pero image, `/page/v2`: a line's matrix and its word alignment no longer stop at `logit_coords[1]` when PERO's greedy reading of the row has a non-blank frame after it (2.5% of lines on a 500-page set, nearly always a final `.`: PERO reads its text from the whole padded row, so the text had the mark and the matrix did not). The slice runs to that frame, at most the line's own 8 frames of right padding; `fx`/`fy` continue along the baseline at the frame spacing. `images/models/bne/tests/test_pero_compact.py` (CPU, pero-ocr on `PYTHONPATH`).
 
 ## 0.2.0

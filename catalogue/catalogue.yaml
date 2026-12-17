@@ -27,3 +27,8 @@ services:
     gpu_memory_mib: 2000
     replicas: 1
     mounts: [{host_path: /srv/data, container_path: /data, read_only: true}]
+  kraken:
+    # CPU only: no GPU memory is reserved. The digest is the all-zero placeholder until the image is published; deriving a deployment that needs it is refused.
+    image: "registry.transkriptorium.ai/archaic/deploy-kraken@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    gpu_memory_mib: 0
+    replicas: 1

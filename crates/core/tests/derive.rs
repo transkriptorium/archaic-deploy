@@ -193,3 +193,28 @@ fn some_and_none_min_context_mix_takes_the_largest_some() {
         assert_eq!(w[0].min_context, Some(4096));
     }
 }
+
+#[test]
+fn an_all_zero_digest_is_refused_when_deriving_and_names_the_entry() {
+    let z = "0".repeat(64);
+    let cat = Catalogue::shipped().overlay(
+        Catalogue::from_yaml(&format!(
+            "services:\n  kraken:\n    image: \"r/k@sha256:{z}\"\n    gpu_memory_mib: 0\nvllm:\n  m/z:\n    image: \"v/v@sha256:{z}\"\n    default_max_model_len: 4096\n    fractions: [{{min_card_mib: 1, fraction: 0.5}}]\n"
+        ))
+        .unwrap(),
+    );
+    let svc = RecipeReqs::from_json(
+        r#"{"recipe":"a","models":{},"services":{"kraken":{"concurrency":1}}}"#,
+    )
+    .unwrap();
+    let e = derive(&[svc], &cat, &fleet("")).unwrap_err();
+    assert!(
+        matches!(&e, DeriveError::PlaceholderImage(n) if n == "kraken"),
+        "{e}"
+    );
+    let e = derive(&[want("a", "m/z")], &cat, &fleet("")).unwrap_err();
+    assert!(
+        e.to_string().contains("m/z") && e.to_string().contains("placeholder"),
+        "{e}"
+    );
+}

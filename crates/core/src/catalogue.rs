@@ -16,6 +16,10 @@ pub enum CatalogueError {
     NoTiers(ModelId),
     #[error("{0} has zero replicas")]
     ZeroReplicas(String),
+    #[error("{entry}: {msg}")]
+    Entry { entry: String, msg: String },
+    #[error("{0} has an empty mount host_path or a zero max_num_seqs: fill in the value")]
+    Unfilled(String),
     #[error("{0:?} cannot be a catalogue service")]
     BadService(ServiceKind),
 }
@@ -35,6 +39,8 @@ fn one() -> u32 {
 #[serde(deny_unknown_fields)]
 pub struct VllmEntry {
     pub image: ImageRef,
+    #[serde(default)]
+    pub model_path: Option<String>,
     pub default_max_model_len: MaxModelLen,
     pub fractions: Vec<FractionTier>,
     #[serde(default)]
@@ -98,9 +104,38 @@ impl Catalogue {
     pub fn from_yaml(yaml: &str) -> Result<Self, CatalogueError> {
         // Via Value because it rejects duplicate keys; map targets would keep the last one.
         let value: serde_yaml::Value = serde_yaml::from_str(yaml)?;
+        // Entry by entry first, so a bad value names the entry that holds it.
+        for (section, map) in value.as_mapping().into_iter().flatten() {
+            for (name, e) in map.as_mapping().into_iter().flatten() {
+                let entry = format!(
+                    "{} {}",
+                    section.as_str().unwrap_or("?"),
+                    name.as_str().unwrap_or("?")
+                );
+                let bad = |e: serde_yaml::Error| CatalogueError::Entry {
+                    entry: entry.clone(),
+                    msg: e.to_string(),
+                };
+                match section.as_str() {
+                    Some("vllm") => {
+                        drop(serde_yaml::from_value::<VllmEntry>(e.clone()).map_err(bad)?)
+                    }
+                    Some("services") => {
+                        drop(serde_yaml::from_value::<ServiceEntry>(e.clone()).map_err(bad)?)
+                    }
+                    _ => {}
+                }
+            }
+        }
         let cat: Self = serde_yaml::from_value(value)?;
         for (model, e) in &cat.vllm {
             check_image(&e.image)?;
+            if e.model_path.as_deref().is_some_and(|p| p.trim().is_empty())
+                || e.max_num_seqs == Some(0)
+                || e.mounts.iter().any(|m| m.host_path.trim().is_empty())
+            {
+                return Err(CatalogueError::Unfilled(format!("vllm {model}")));
+            }
             if e.fractions.is_empty() {
                 return Err(CatalogueError::NoTiers(model.clone()));
             }
@@ -111,9 +146,20 @@ impl Catalogue {
                 return Err(CatalogueError::BadService(*kind));
             }
             check_image(&e.image)?;
+            if e.mounts.iter().any(|m| m.host_path.trim().is_empty()) {
+                return Err(CatalogueError::Unfilled(format!("service {kind:?}")));
+            }
             check_replicas(format!("{kind:?}"), e.replicas)?;
         }
         Ok(cat)
+    }
+
+    /// True when the image digest is the all-zero placeholder of an entry whose image is not published yet.
+    pub fn is_placeholder(image: &ImageRef) -> bool {
+        image
+            .as_ref()
+            .rsplit_once("@sha256:")
+            .is_some_and(|(_, h)| h.bytes().all(|b| b == b'0'))
     }
 
     /// Entries of `over` replace the same-key entries of `self`.

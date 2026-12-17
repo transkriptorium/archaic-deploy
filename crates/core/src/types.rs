@@ -111,6 +111,8 @@ pub enum ServiceKind {
     Pero,
     Layout,
     Tatr,
+    Kraken,
+    Gridsep,
 }
 
 fn default_max_num_seqs() -> u32 {
@@ -121,6 +123,9 @@ fn default_max_num_seqs() -> u32 {
 #[serde(deny_unknown_fields)]
 pub struct VllmSettings {
     pub model: ModelId,
+    /// Where the weights load from when it is not the model id (a mounted path): vLLM gets `--model <path> --served-model-name <id>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_path: Option<String>,
     pub max_model_len: MaxModelLen,
     pub gpu_memory_utilization: GpuFraction,
     #[serde(default = "default_max_num_seqs")]

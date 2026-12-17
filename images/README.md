@@ -1,7 +1,7 @@
 # Model service images
 
-Three images for the print pipeline's model services: `pero` (text recognition), `layout`
-(PP-DocLayout_plus-L) and `tatr` (table structure). Each runs one HTTP service, started as
+Four images for the print pipeline's model services: `pero` (text recognition), `layout`
+(PP-DocLayout_plus-L), `tatr` (table structure) and `kraken` (baseline line segmentation, CPU). Each runs one HTTP service, started as
 `python -I <script> <port>`; the port is the container's first argument (`CMD ["8000"]`, and
 `archaic-deploy` passes the placed port). The services bind `0.0.0.0` inside the container
 (the Dockerfile rewrites the loopback bind), so publish them only on a private address, which
@@ -40,11 +40,16 @@ NVIDIA container runtime are needed to run.
 docker build -f pero/Dockerfile   -t registry.transkriptorium.ai/archaic/deploy-pero:<tag>   .
 docker build -f layout/Dockerfile -t registry.transkriptorium.ai/archaic/deploy-layout:<tag> .
 docker build -f tatr/Dockerfile   -t registry.transkriptorium.ai/archaic/deploy-tatr:<tag>   .
+docker build -f kraken/Dockerfile -t registry.transkriptorium.ai/archaic/deploy-kraken:<tag> .
 docker push registry.transkriptorium.ai/archaic/deploy-<name>:<tag>
 ```
 
 Base images are pinned by digest; `images.lock` lists, per image, the base digest and the built
 digest. CI checks the pins and the lock but never builds.
+
+## kraken
+
+`POST /page` (image body, optional `X-Page-Id`) answers `{"lines":[{"polygon":[[x,y],...],"baseline":[[x,y],...]}]}` in integer page pixels, from kraken's bundled `blla` model on the CPU; `GET /health`. It needs no mount and no GPU. `KR_BL_TOL` (default 3) is the baseline simplification tolerance; 3 is kraken's own and gives mostly two-point baselines, 1 keeps the curve. `KR_PAGE_S` (default 180) is the seconds one attempt may take: a page that exceeds it is retried once at half size (coordinates scaled back), then answered with 504. Test: `images/tests/run.sh kraken` (needs docker; draws its own page).
 
 ## Agent policy
 

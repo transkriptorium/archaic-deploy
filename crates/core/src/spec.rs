@@ -51,7 +51,7 @@ pub fn container_spec(
         Settings::Vllm(v) => {
             let mut a: Vec<String> = [
                 "--model",
-                v.model.as_ref(),
+                v.model_path.as_deref().unwrap_or(v.model.as_ref()),
                 "--host",
                 "0.0.0.0",
                 "--port",
@@ -71,6 +71,9 @@ pub fn container_spec(
             if !v.limit_mm_per_prompt.is_empty() {
                 let json = serde_json::to_string(&v.limit_mm_per_prompt)?;
                 a.extend(["--limit-mm-per-prompt".into(), json]);
+            }
+            if v.model_path.is_some() {
+                a.extend(["--served-model-name".into(), v.model.to_string()]);
             }
             a.extend(["--generation-config".into(), "vllm".into()]);
             a.extend(v.extra_args.iter().cloned());

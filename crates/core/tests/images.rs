@@ -26,7 +26,7 @@ fn is_digest(s: &str) -> bool {
 #[test]
 fn every_dockerfile_base_is_pinned_by_digest() {
     let all = dockerfiles();
-    assert_eq!(all.len(), 3, "pero, layout and tatr");
+    assert_eq!(all.len(), 4, "pero, layout, tatr and kraken");
     for (name, text) in all {
         let froms: Vec<_> = text.lines().filter(|l| l.starts_with("FROM ")).collect();
         assert!(!froms.is_empty(), "{name}: no FROM");

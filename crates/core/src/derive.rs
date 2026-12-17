@@ -16,6 +16,10 @@ pub enum DeriveError {
     UnknownModel(ModelId),
     #[error("service {0:?} is not one this deployer runs")]
     UnknownService(String),
+    #[error(
+        "{0}: the image digest is the all-zero placeholder; set the real digest before deriving"
+    )]
+    PlaceholderImage(String),
     #[error("requirements json: {0}")]
     BadRequirementsJson(#[from] serde_json::Error),
     #[error("models key {0:?}: only \"vllm\" is known")]
@@ -113,6 +117,8 @@ fn key_of(service: ServiceKind) -> &'static str {
         ServiceKind::Pero => "pero",
         ServiceKind::Layout => "layout",
         ServiceKind::Tatr => "tatr",
+        ServiceKind::Kraken => "kraken",
+        ServiceKind::Gridsep => "gridsep",
     }
 }
 
@@ -121,6 +127,8 @@ fn kind_of(s: &str) -> Result<ServiceKind, DeriveError> {
         "pero" => Ok(ServiceKind::Pero),
         "layout" => Ok(ServiceKind::Layout),
         "tatr" => Ok(ServiceKind::Tatr),
+        "kraken" => Ok(ServiceKind::Kraken),
+        "gridsep" => Ok(ServiceKind::Gridsep),
         _ => Err(DeriveError::UnknownService(s.into())),
     }
 }
@@ -167,6 +175,12 @@ pub fn derive(
                 (WantedEntry::Service(e.clone()), e.replicas, e.image.clone())
             }
         };
+        if Catalogue::is_placeholder(&image) {
+            let name = model
+                .as_ref()
+                .map_or_else(|| key_of(service).to_string(), |m| m.to_string());
+            return Err(DeriveError::PlaceholderImage(name));
+        }
         let live = recipes
             .iter()
             .any(|r| fleet.live_recipes.iter().any(|l| l == r));

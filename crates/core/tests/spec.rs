@@ -179,3 +179,25 @@ fn hash_golden_vector() {
         "4e3398a0425dd3c9226c0a0f52d0927086469fe3377fe9140883e5b1cfe017ef"
     );
 }
+
+#[test]
+fn a_model_path_is_the_only_model_flag_and_the_id_is_served_as_the_name() {
+    let s = cs(&dep(
+        "vllm",
+        "{model: tuned-vl, model_path: /models/tuned, max_model_len: 4096, gpu_memory_utilization: 0.5}",
+    ));
+    assert_eq!(s.args.iter().filter(|a| *a == "--model").count(), 1);
+    assert_eq!(&s.args[..2], ["--model", "/models/tuned"]);
+    let i = s
+        .args
+        .iter()
+        .position(|a| a == "--served-model-name")
+        .unwrap();
+    assert_eq!(s.args[i + 1], "tuned-vl");
+    // without a path nothing changes
+    assert!(
+        !cs(&dep("vllm", VLLM))
+            .args
+            .contains(&"--served-model-name".to_string())
+    );
+}
