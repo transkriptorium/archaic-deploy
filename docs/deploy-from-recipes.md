@@ -29,7 +29,7 @@ Examples: `examples/fleet-hosts.yaml` (one agent host) and `examples/fleet-local
 
 `catalogue/catalogue.yaml` ships with the tool. It has two maps.
 
-- `vllm`: per model id, the `image` (pinned by digest), `default_max_model_len`, `fractions` (a list of `{min_card_mib, fraction}`; the entry with the largest `min_card_mib` not above the card size wins), optional `max_num_seqs`, `limit_mm_per_prompt`, `env`, `mounts`, `extra_args` and `replicas`. The context length is the larger of the default and the largest context a recipe asks for.
+- `vllm`: per model id, the `image` (pinned by digest), `default_max_model_len`, `fractions` (a list of `{min_card_mib, fraction}`; the entry with the largest `min_card_mib` not above the card size wins), optional `model_path` (weights mounted at a path: vLLM gets `--model <path> --served-model-name <model id>`), `max_num_seqs`, `limit_mm_per_prompt`, `env`, `mounts`, `extra_args` and `replicas`. The context length is the larger of the default and the largest context a recipe asks for.
 - `services`: per service (`pero`, `layout`, `tatr`, `kraken`), the `image`, `gpu_memory_mib`, `replicas`, `mounts`, `env` and `args`.
 
 `--catalogue <file>` replaces entries of the shipped catalogue, entry by entry; use it for your own models or mount paths. Repeat the flag to layer several files (for example a shared one and a private one): they are applied in order and a later file replaces an earlier entry of the same name. Unknown keys are refused.

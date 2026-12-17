@@ -210,6 +210,7 @@ fn settings(w: &Wanted, total: u64) -> Result<Settings, PlaceError> {
             };
             Settings::Vllm(VllmSettings {
                 model: w.model.clone().ok_or_else(bad)?,
+                model_path: e.model_path.clone(),
                 max_model_len: MaxModelLen::try_new(len).expect("at least the default"),
                 gpu_memory_utilization: fraction_for(e, total).ok_or_else(bad)?,
                 max_num_seqs: e.max_num_seqs.unwrap_or(256),

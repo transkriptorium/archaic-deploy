@@ -159,3 +159,53 @@ async fn catalogue_files_layer_in_order_and_merge_by_name() {
         "a wins: {ba}"
     );
 }
+
+#[tokio::test]
+async fn a_filled_model_path_overlay_renders_one_path_and_an_unfilled_one_is_refused() {
+    let dir = std::env::temp_dir().join(format!("adeploy-tuned-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let digest = "sha256:d825baf9ce4b1b6bfc5ecc7b79880c7e6748c65a72d697ce3d47607aafa84c6e";
+    let y = |len: u32, path: &str| {
+        format!(
+            "vllm:\n  tuned-vl:\n    image: \"v/v@{digest}\"\n    model_path: \"{path}\"\n    default_max_model_len: {len}\n    fractions: [{{min_card_mib: 1, fraction: 0.5}}]\n"
+        )
+    };
+    let run = |text: String| {
+        let f = dir.join("c.yaml");
+        std::fs::write(&f, text).unwrap();
+        let args: Vec<String> = [
+            "archaic-deploy",
+            "render",
+            "--engine",
+            ENGINE,
+            "--hosts",
+            &hosts("fleet-hosts.yaml"),
+            "--recipes",
+            "tuned",
+            "--catalogue",
+            f.to_str().unwrap(),
+        ]
+        .map(String::from)
+        .into();
+        async move {
+            let (mut out, mut err) = (vec![], vec![]);
+            let code = archaic_deploy_cli::run(args, &mut out, &mut err).await;
+            (
+                code,
+                String::from_utf8(out).unwrap(),
+                String::from_utf8(err).unwrap(),
+            )
+        }
+    };
+    let (c, out, _) = run(y(4096, "/models/tuned")).await;
+    assert_eq!(c, 0);
+    assert!(
+        out.contains("model: tuned-vl") && out.contains("model_path: /models/tuned"),
+        "{out}"
+    );
+    let (c, _, err) = run(y(0, "/models/tuned")).await;
+    assert!(c != 0 && err.contains("vllm tuned-vl"), "{err}");
+    let (c, _, err) = run(y(4096, "")).await;
+    assert!(c != 0 && err.contains("vllm tuned-vl"), "{err}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

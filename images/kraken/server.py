@@ -34,7 +34,7 @@ def _alarm(*_):
 
 
 def lines_of(im):
-    """Lines as ints (truncated, as the reference runs wrote them); None when both attempts time out."""
+    """Lines as ints (truncated); lines without a boundary or a two-point baseline are dropped; None when both attempts time out."""
     signal.signal(signal.SIGALRM, _alarm)
     for scale in (1, 2):
         signal.alarm(PAGE_S)
@@ -48,7 +48,7 @@ def lines_of(im):
     else:
         return None
     pt = lambda pts: [[int(x * scale), int(y * scale)] for x, y in pts]
-    return [{"polygon": pt(ln.boundary), "baseline": pt(ln.baseline or [])} for ln in seg.lines if ln.boundary]
+    return [{"polygon": pt(ln.boundary), "baseline": pt(ln.baseline)} for ln in seg.lines if ln.boundary and ln.baseline and len(ln.baseline) >= 2]
 
 
 class Handler(BaseHTTPRequestHandler):

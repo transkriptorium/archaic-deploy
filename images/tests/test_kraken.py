@@ -44,6 +44,7 @@ class Kraken(unittest.TestCase):
                     return
             except OSError:
                 time.sleep(1)
+        subprocess.run(["docker", "stop", cls.cid], capture_output=True)
         raise RuntimeError("service did not come up")
 
     @classmethod

@@ -78,3 +78,21 @@ fn shipped_digests_match_images_lock() {
         );
     }
 }
+
+#[test]
+fn unfilled_values_are_refused_and_the_message_names_the_entry() {
+    let v = |field: &str, val: &str| {
+        let mut e = format!(
+            "vllm:\n  tuned-vl:\n    image: \"v/v@{D}\"\n    default_max_model_len: 4096\n    fractions: [{{min_card_mib: 1, fraction: 0.5}}]\n    max_num_seqs: 8\n    mounts: [{{host_path: /x, container_path: /y}}]\n"
+        );
+        e = e.replace(
+            &e.lines().find(|l| l.contains(field)).unwrap().to_string(),
+            &format!("    {field}: {val}"),
+        );
+        Catalogue::from_yaml(&e).unwrap_err().to_string()
+    };
+    assert!(v("default_max_model_len", "0").contains("vllm tuned-vl"));
+    assert!(v("fractions", "[{min_card_mib: 1, fraction: 0}]").contains("vllm tuned-vl"));
+    assert!(v("max_num_seqs", "0").contains("vllm tuned-vl"));
+    assert!(v("mounts", "[{host_path: \"\", container_path: /y}]").contains("vllm tuned-vl"));
+}
