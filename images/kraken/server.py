@@ -3,7 +3,9 @@ POST /page (image body, optional X-Page-Id) -> {"lines":[{"polygon":[[x,y],...],
 Usage: python -I server.py <port>
 Env: KR_BL_TOL (default 3: kraken's own baseline simplification tolerance; lower keeps curves),
      KR_PAGE_S (default 180: seconds per attempt; a page that times out is retried once at half size, coordinates scaled back),
-     KR_DEVICE (default cpu)."""
+     KR_DEVICE (default cpu),
+     KR_PARTS (default 10: worker processes sharing the port, each segmenting one page at a time),
+     KR_THREADS (default 4: torch threads per worker)."""
 import io
 import json
 import os
@@ -19,6 +21,8 @@ Image.MAX_IMAGE_PIXELS = None
 TOL = float(os.environ.get("KR_BL_TOL", "3"))
 PAGE_S = int(os.environ.get("KR_PAGE_S", "180"))
 DEVICE = os.environ.get("KR_DEVICE", "cpu")
+PARTS = int(os.environ.get("KR_PARTS", "10"))
+THREADS = int(os.environ.get("KR_THREADS", "4"))
 
 if TOL != 3:  # blla calls approximate_polygon(c, 3); 3 is kraken's own value, so swap it only for that call
     _ap = segmentation.approximate_polygon
@@ -80,4 +84,11 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    HTTPServer(("0.0.0.0", int(sys.argv[1])), Handler).serve_forever()
+    import torch
+
+    torch.set_num_threads(THREADS)
+    srv = HTTPServer(("0.0.0.0", int(sys.argv[1])), Handler)
+    for _ in range(PARTS - 1):  # fork after bind: the workers share the listening socket
+        if os.fork() == 0:
+            break
+    srv.serve_forever()

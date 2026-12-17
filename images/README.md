@@ -49,7 +49,7 @@ digest. CI checks the pins and the lock but never builds.
 
 ## kraken
 
-`POST /page` (image body, optional `X-Page-Id`) answers `{"lines":[{"polygon":[[x,y],...],"baseline":[[x,y],...]}]}` in integer page pixels, from kraken's bundled `blla` model on the CPU; `GET /health`. It needs no mount and no GPU. `KR_BL_TOL` (default 3) is the baseline simplification tolerance; 3 is kraken's own and gives mostly two-point baselines, 1 keeps the curve. `KR_PAGE_S` (default 180) is the seconds one attempt may take: a page that exceeds it is retried once at half size (coordinates scaled back), then answered with 504. Test: `images/tests/run.sh kraken` (needs docker; draws its own page).
+`POST /page` (image body, optional `X-Page-Id`) answers `{"lines":[{"polygon":[[x,y],...],"baseline":[[x,y],...]}]}` in integer page pixels, from kraken's bundled `blla` model on the CPU; `GET /health`. It needs no mount and no GPU. `KR_BL_TOL` (default 3) is the baseline simplification tolerance; 3 is kraken's own and gives mostly two-point baselines, 1 keeps the curve. `KR_PARTS` (default 10) worker processes share the port, each with `KR_THREADS` (default 4) torch threads. Pinned to kraken 5.3.0 on torch 2.7.1 (CPU wheels). `KR_PAGE_S` (default 180) is the seconds one attempt may take: a page that exceeds it is retried once at half size (coordinates scaled back), then answered with 504. Test: `images/tests/run.sh kraken` (needs docker; draws its own page).
 
 ## Agent policy
 
