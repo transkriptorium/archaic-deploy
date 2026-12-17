@@ -27,3 +27,8 @@ services:
     gpu_memory_mib: 2000
     replicas: 1
     mounts: [{host_path: /srv/data, container_path: /data, read_only: true}]
+  kraken:
+    # CPU only: no GPU memory is reserved. The digest is the locally built image id until the registry push replaces it.
+    image: "registry.transkriptorium.ai/archaic/deploy-kraken@sha256:d4c50b53f2094c0f3f1710a66fd90085e11aac3bc596d35b5c8256056a4d1bcc"
+    gpu_memory_mib: 0
+    replicas: 1

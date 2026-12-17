@@ -118,3 +118,44 @@ async fn catalogue_overlay_replaces_a_shipped_entry() {
         "{over}"
     );
 }
+
+#[tokio::test]
+async fn catalogue_files_layer_in_order_and_merge_by_name() {
+    let dir = std::env::temp_dir().join(format!("adeploy-layers-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pero = |n: u32| {
+        format!(
+            "services:\n  pero:\n    image: \"registry.transkriptorium.ai/archaic/deploy-pero@sha256:d3ad1cc23f87f03ee487b99e9585059f910609a258f8ab22388534af929bb884\"\n    gpu_memory_mib: 2500\n    replicas: {n}\n"
+        )
+    };
+    let (a, b) = (dir.join("a.yaml"), dir.join("b.yaml"));
+    std::fs::write(&a, pero(1)).unwrap();
+    std::fs::write(&b, pero(2)).unwrap();
+    let run = |files: Vec<&std::path::Path>| {
+        let mut args: Vec<String> = ["archaic-deploy", "render", "--engine", ENGINE, "--hosts"]
+            .map(String::from)
+            .into();
+        args.push(hosts("fleet-hosts.yaml"));
+        args.extend(["--recipes", "transcribe-pages"].map(String::from));
+        for f in files {
+            args.extend(["--catalogue".into(), f.to_str().unwrap().into()]);
+        }
+        async move {
+            let (mut out, mut err) = (vec![], vec![]);
+            let code = archaic_deploy_cli::run(args, &mut out, &mut err).await;
+            (code, String::from_utf8(out).unwrap())
+        }
+    };
+    let (c1, ab) = run(vec![&a, &b]).await;
+    let (c2, ba) = run(vec![&b, &a]).await;
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!((c1, c2), (0, 0));
+    assert!(
+        ab.contains("pero-1") && !ab.contains("pero-2"),
+        "b wins: {ab}"
+    );
+    assert!(
+        ba.contains("pero-0") && !ba.contains("pero-1"),
+        "a wins: {ba}"
+    );
+}

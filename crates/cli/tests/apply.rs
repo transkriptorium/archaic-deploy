@@ -219,7 +219,7 @@ async fn apply(extra: &[&str], f: &Arc<Fake>) -> (i32, String, String) {
 }
 
 fn derived() -> Vec<Deployment> {
-    derive_all(&["transcribe-pages".into()], HOSTS.as_ref(), None, ENGINE)
+    derive_all(&["transcribe-pages".into()], HOSTS.as_ref(), &[], ENGINE)
         .unwrap()
         .placed
         .deployments
@@ -441,7 +441,7 @@ async fn on_demand_creates_are_left_and_on_demand_replacements_restart() {
     assert!(out.contains("left to start on demand"), "{out}");
     assert!(f.calls().is_empty());
     // Running but stale: replaced, then started again.
-    let w = derive_all(&["only-qwen".into()], HOSTS.as_ref(), None, ENGINE)
+    let w = derive_all(&["only-qwen".into()], HOSTS.as_ref(), &[], ENGINE)
         .unwrap()
         .placed
         .deployments;

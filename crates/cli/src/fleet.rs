@@ -42,13 +42,14 @@ fn read(p: &Path) -> R<String> {
 pub fn derive_all(
     recipes: &[PathBuf],
     hosts: &Path,
-    overlay: Option<&Path>,
+    overlays: &[PathBuf],
     engine: &str,
 ) -> R<Derived> {
     let fleet =
         FleetFile::from_yaml(&read(hosts)?).map_err(|e| format!("{}: {e}", hosts.display()))?;
     let mut cat = Catalogue::shipped();
-    if let Some(p) = overlay {
+    // Later files replace earlier ones by name.
+    for p in overlays {
         let over = Catalogue::from_yaml(&read(p)?).map_err(|e| format!("{}: {e}", p.display()))?;
         cat = cat.overlay(over);
     }

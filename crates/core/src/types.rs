@@ -111,6 +111,8 @@ pub enum ServiceKind {
     Pero,
     Layout,
     Tatr,
+    Kraken,
+    Gridsep,
 }
 
 fn default_max_num_seqs() -> u32 {

@@ -84,9 +84,9 @@ enum Cmd {
         recipes: Vec<PathBuf>,
         #[arg(long)]
         hosts: PathBuf,
-        /// Catalogue entries that replace the shipped ones.
+        /// Catalogue entries that replace the shipped ones; repeat the flag to layer files, later ones win.
         #[arg(long)]
-        catalogue: Option<PathBuf>,
+        catalogue: Vec<PathBuf>,
         #[arg(long, default_value = "archaic-recipes", env = "ARCHAIC_RECIPES_BIN")]
         engine: String,
     },
@@ -97,7 +97,7 @@ enum Cmd {
         #[arg(long)]
         hosts: PathBuf,
         #[arg(long)]
-        catalogue: Option<PathBuf>,
+        catalogue: Vec<PathBuf>,
         #[arg(long, default_value = "archaic-recipes", env = "ARCHAIC_RECIPES_BIN")]
         engine: String,
         /// Print the plan as JSON.
@@ -114,7 +114,7 @@ enum Cmd {
         #[arg(long)]
         hosts: PathBuf,
         #[arg(long)]
-        catalogue: Option<PathBuf>,
+        catalogue: Vec<PathBuf>,
         #[arg(long, default_value = "archaic-recipes", env = "ARCHAIC_RECIPES_BIN")]
         engine: String,
         /// A plan saved with `plan --out`; refused when derived or live state has changed.
@@ -415,7 +415,7 @@ async fn compute(
     hosts: &Hosts,
     recipes: &[PathBuf],
     hosts_file: &std::path::Path,
-    catalogue: Option<&std::path::Path>,
+    catalogue: &[PathBuf],
     engine: &str,
 ) -> R<Computed> {
     let d = fleet::derive_all(recipes, hosts_file, catalogue, engine)?;
@@ -469,7 +469,7 @@ async fn exec(cli: &Cli, hosts: Hosts, probe: Probe, out: &mut dyn Write) -> R<i
             catalogue,
             engine,
         } => {
-            let d = fleet::derive_all(recipes, hosts, catalogue.as_deref(), engine)?;
+            let d = fleet::derive_all(recipes, hosts, catalogue, engine)?;
             let yaml = serde_yaml::to_string(&d.file).map_err(|e| e.to_string())?;
             write!(out, "{yaml}").map_err(w)?;
         }
@@ -481,16 +481,9 @@ async fn exec(cli: &Cli, hosts: Hosts, probe: Probe, out: &mut dyn Write) -> R<i
             json,
             out: plan_out,
         } => {
-            let plan = compute(
-                cli,
-                &hosts,
-                recipes,
-                hosts_file,
-                catalogue.as_deref(),
-                engine,
-            )
-            .await?
-            .plan;
+            let plan = compute(cli, &hosts, recipes, hosts_file, catalogue, engine)
+                .await?
+                .plan;
             let text = serde_json::to_string_pretty(&plan).map_err(|e| e.to_string())?;
             if let Some(p) = plan_out {
                 std::fs::write(p, &text).map_err(|e| format!("{}: {e}", p.display()))?;
@@ -512,15 +505,7 @@ async fn exec(cli: &Cli, hosts: Hosts, probe: Probe, out: &mut dyn Write) -> R<i
             force_leases,
             wait_secs,
         } => {
-            let c = compute(
-                cli,
-                &hosts,
-                recipes,
-                hosts_file,
-                catalogue.as_deref(),
-                engine,
-            )
-            .await?;
+            let c = compute(cli, &hosts, recipes, hosts_file, catalogue, engine).await?;
             let o = apply::Opts {
                 saved: plan.as_deref(),
                 allow_moves: *allow_moves,

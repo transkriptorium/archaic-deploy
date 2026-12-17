@@ -22,6 +22,7 @@ fn shipped_catalogue_parses() {
     assert_eq!(s[&ServiceKind::Pero].gpu_memory_mib, 2500);
     assert_eq!(s[&ServiceKind::Layout].gpu_memory_mib, 3000);
     assert!(s.contains_key(&ServiceKind::Tatr));
+    assert_eq!(s[&ServiceKind::Kraken].gpu_memory_mib, 0);
 }
 
 #[test]

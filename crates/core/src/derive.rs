@@ -113,6 +113,8 @@ fn key_of(service: ServiceKind) -> &'static str {
         ServiceKind::Pero => "pero",
         ServiceKind::Layout => "layout",
         ServiceKind::Tatr => "tatr",
+        ServiceKind::Kraken => "kraken",
+        ServiceKind::Gridsep => "gridsep",
     }
 }
 
@@ -121,6 +123,8 @@ fn kind_of(s: &str) -> Result<ServiceKind, DeriveError> {
         "pero" => Ok(ServiceKind::Pero),
         "layout" => Ok(ServiceKind::Layout),
         "tatr" => Ok(ServiceKind::Tatr),
+        "kraken" => Ok(ServiceKind::Kraken),
+        "gridsep" => Ok(ServiceKind::Gridsep),
         _ => Err(DeriveError::UnknownService(s.into())),
     }
 }

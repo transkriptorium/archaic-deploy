@@ -52,7 +52,7 @@ fn hosts(f: Fake) -> Hosts {
 
 /// What the recipes derive, as the containers `apply` would have left running.
 fn applied() -> Vec<ManagedContainer> {
-    let d = derive_all(&["transcribe-pages".into()], HOSTS.as_ref(), None, ENGINE).unwrap();
+    let d = derive_all(&["transcribe-pages".into()], HOSTS.as_ref(), &[], ENGINE).unwrap();
     d.placed
         .deployments
         .iter()
