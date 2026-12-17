@@ -96,3 +96,23 @@ fn unfilled_values_are_refused_and_the_message_names_the_entry() {
     assert!(v("max_num_seqs", "0").contains("vllm tuned-vl"));
     assert!(v("mounts", "[{host_path: \"\", container_path: /y}]").contains("vllm tuned-vl"));
 }
+
+#[test]
+fn a_later_layer_fills_what_an_earlier_one_left_empty() {
+    let base = format!(
+        "vllm:\n  tuned-vl:\n    image: \"v/v@{D}\"\n    default_max_model_len: 4096\n    fractions: [{{min_card_mib: 1, fraction: 0.5}}]\n    mounts: [{{host_path: \"\", container_path: /y}}]\n"
+    );
+    let host =
+        "vllm:\n  tuned-vl:\n    mounts: [{host_path: /h, container_path: /y}]\n".to_string();
+    let err = Catalogue::from_layers(std::slice::from_ref(&base))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("vllm tuned-vl"), "{err}");
+    let cat = Catalogue::from_layers(&[base, host]).unwrap();
+    assert!(
+        cat.vllm
+            .values()
+            .find(|e| e.mounts.len() == 1 && e.mounts[0].host_path == "/h")
+            .is_some()
+    );
+}
