@@ -5,6 +5,8 @@ POST /page  body = the page image bytes as stored in the parquet; header X-Page-
 pero_state reset (ParseNet last_downsample + random/np seeding), PageParser.process_page, to_altoxml, add_polygons.
 Returns JSON {alto: str (PERO ALTO with polygons), W, H, format, raw: {line_id: transcription}, ids: [line ids in PERO order with text]}.
 GET /health -> {"ok": true, "pages": n, "port": p, "api": [1, 2], "trim_every": n} (+ "readers": [ids] when PERO_READERS is set).
+Model: PERO_MODEL_DIR picks the base model's directory (config.ini, ocr_engine.json and checkpoints, as PERO's released models;
+default $PRINTAIC_ROOT/models/pero/pero_eu_cz_print_newspapers_2022-09-26). Its directory name is the base reader's id.
 Readers: PERO_READERS="id=path[,id=path...]" loads extra line-reader checkpoints (PERO's TorchScript format, same charset as the
 base model) once at start; a request picks one with the header X-Reader: <id> (both /page and /page/v2; X-Logits unchanged). No header, "base"
 or the base model's directory name = the base reader; an unknown id is a 400. The reader is swapped under LOCK, so requests never mix (requests
@@ -33,7 +35,7 @@ from alto_poly import add_polygons
 from pero_state import make_reset
 from pero_compact import run_v2, binary_body
 Image.MAX_IMAGE_PIXELS = None
-PORT = int(sys.argv[1]); MD = os.environ['PRINTAIC_ROOT'] + '/models/pero/pero_eu_cz_print_newspapers_2022-09-26'
+PORT = int(sys.argv[1]); MD = os.environ.get('PERO_MODEL_DIR') or os.environ['PRINTAIC_ROOT'] + '/models/pero/pero_eu_cz_print_newspapers_2022-09-26'
 cfg = configparser.ConfigParser(); cfg.read(f'{MD}/config.ini'); pp = PageParser(cfg, config_path=MD, device=torch.device('cuda:0')); reset = make_reset(pp)
 # Measured: 30720 (8x pero's 3840) reads 3.1x faster at the same CER/WER on 500 GT pages, peak 1.2 GB.
 pp.ocr.ocr_engine.max_input_horizontal_pixels = int(os.environ.get('PERO_OCR_MAX_PX', '30720'))
