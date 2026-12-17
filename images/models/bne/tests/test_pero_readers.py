@@ -52,3 +52,14 @@ def test_named_and_unknown_readers():
 def test_health_has_readers_only_when_configured():
     assert pr.health_fields([], BASE_ID, False) == {}
     assert pr.health_fields(['es'], BASE_ID, True) == {'readers': sorted([BASE_ID, 'es'])}
+
+
+def test_model_dir_unset_is_the_default():
+    assert pr.model_dir({'PRINTAIC_ROOT': '/data'}) == '/data/models/pero/pero_eu_cz_print_newspapers_2022-09-26'
+    assert pr.model_dir({'PRINTAIC_ROOT': '/data', 'PERO_MODEL_DIR': ' '}) == '/data/models/pero/pero_eu_cz_print_newspapers_2022-09-26'
+
+
+@pytest.mark.parametrize('value', ['/m/pero/new-model', '/m/pero/new-model/', '/m/pero/new-model//', ' /m/pero/new-model/ '])
+def test_model_dir_set_names_the_base_reader(value):
+    md = pr.model_dir({'PRINTAIC_ROOT': '/data', 'PERO_MODEL_DIR': value})
+    assert md == '/m/pero/new-model' and os.path.basename(md) == 'new-model'

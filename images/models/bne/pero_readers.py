@@ -6,6 +6,14 @@ one with the header X-Reader: <id>. No header, "base" or the base model's direct
 import os
 
 BASE = 'base'
+DEFAULT_MODEL = 'models/pero/pero_eu_cz_print_newspapers_2022-09-26'
+
+
+def model_dir(environ):
+    """The base model's directory: PERO_MODEL_DIR without trailing slashes (its name is the base reader's id), else the default under
+    PRINTAIC_ROOT."""
+    md = (environ.get('PERO_MODEL_DIR') or '').strip()
+    return os.path.normpath(md) if md else environ['PRINTAIC_ROOT'] + '/' + DEFAULT_MODEL
 
 
 class ReaderSpecError(ValueError):
