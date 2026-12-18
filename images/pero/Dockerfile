@@ -4,7 +4,15 @@ FROM python:3.11-slim-bookworm@sha256:ef56ae98435cc40d8a27020b0b32a9941515acd584
 RUN apt-get update && apt-get install -y --no-install-recommends libgl1 libglib2.0-0 && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY pero/requirements.txt /tmp/requirements.txt
-RUN python -m venv /opt/venv && /opt/venv/bin/pip install --no-cache-dir -r /tmp/requirements.txt
+# One layer per heavy wheel group (each under ~2 GB): the registry copies a layer blob whole when it stores it.
+RUN python -m venv /opt/venv
+RUN grep -E '^(--|nvidia-cublas|nvidia-cusparse)' /tmp/requirements.txt > /tmp/r.txt && /opt/venv/bin/pip install --no-cache-dir --no-deps -r /tmp/r.txt && rm /tmp/r.txt
+RUN grep -E '^(--|nvidia-cudnn|nvidia-cufft)' /tmp/requirements.txt > /tmp/r.txt && /opt/venv/bin/pip install --no-cache-dir --no-deps -r /tmp/r.txt && rm /tmp/r.txt
+RUN grep -E '^(--|nvidia-(cuda|cufile|curand|cusolver|nccl|nvjitlink|nvshmem|nvtx))' /tmp/requirements.txt > /tmp/r.txt && /opt/venv/bin/pip install --no-cache-dir --no-deps -r /tmp/r.txt && rm /tmp/r.txt
+RUN grep -E '^(--|triton)' /tmp/requirements.txt > /tmp/r.txt && /opt/venv/bin/pip install --no-cache-dir --no-deps -r /tmp/r.txt && rm /tmp/r.txt
+RUN grep -E '^(--|torch==)' /tmp/requirements.txt > /tmp/r.txt && /opt/venv/bin/pip install --no-cache-dir --no-deps -r /tmp/r.txt && rm /tmp/r.txt
+# The full lock last: the staged wheels are already satisfied, this installs the rest and checks resolution.
+RUN /opt/venv/bin/pip install --no-cache-dir -r /tmp/requirements.txt
 # Fail the build, not the run, on a missing system library (libcuda comes from the NVIDIA runtime).
 RUN ls /opt/venv/lib/python3*/site-packages/torch/lib/libtorch_cpu.so && ! ldd /opt/venv/lib/python3*/site-packages/torch/lib/libtorch_*.so | grep "not found" | grep -v libcuda
 # pero-ocr 0.7.0 iterates a shapely MultiPolygon, which shapely 2 forbids ("'MultiPolygon' object is not iterable", HTTP 500).
