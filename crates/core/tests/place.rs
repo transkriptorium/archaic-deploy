@@ -690,3 +690,15 @@ fn on_demand_goes_to_the_card_with_the_most_room() {
         (0, 1, 1)
     );
 }
+
+#[test]
+fn an_on_demand_service_asking_no_card_memory_goes_to_the_cpu_node() {
+    let f = FleetFile::from_yaml(
+        "fleet: f\nhosts:\n  cpu1:\n    kind: node\n    gpus: []\n    bind: 127.0.0.1\n    ports: {from: 8300, to: 8305}\n  gpu1:\n    kind: node\n    gpus: [{index: 0, total_mib: 1000}]\n    bind: 127.0.0.1\n    ports: {from: 8300, to: 8305}\n",
+    )
+    .unwrap();
+    let w = svc_wanted(&f, "kraken", 0);
+    assert_eq!(w[0].policy.kind, PolicyKind::OnDemand);
+    let p = place(&w, &f, &[]).unwrap();
+    assert_eq!(p.deployments[0].placement.host.as_ref(), "cpu1");
+}

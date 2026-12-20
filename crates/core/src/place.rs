@@ -125,16 +125,18 @@ fn is_always(w: &Wanted) -> bool {
 }
 
 /// Always-on: best fit, the usable card with the least room that still fits `w`, so whole
-/// cards stay free for big models. On-demand: the most room, so it can wake beside the others.
-/// Ties go to the first card (host name, then GPU index).
+/// cards stay free for big models. On-demand: the most room, so it can wake beside the others;
+/// a service asking no card memory needs no headroom and packs too, so a CPU node takes it
+/// before any card. Ties go to the first card (host name, then GPU index).
 fn pick(cards: &[Card], w: &Wanted, ok: &dyn Fn(&Card) -> bool) -> Option<usize> {
+    let pack = is_always(w) || (w.service != ServiceKind::Vllm && want(w, 0) == Some(0));
     cards
         .iter()
         .enumerate()
         .filter(|(_, c)| ok(c) && usable(c, w))
         .map(|(i, c)| (i, c.room(w.service == ServiceKind::Vllm), c))
         .filter(|(_, room, c)| want(w, c.total).is_some_and(|r| r <= *room))
-        .min_by_key(|&(i, room, _)| (if is_always(w) { room } else { u64::MAX - room }, i))
+        .min_by_key(|&(i, room, _)| (if pack { room } else { u64::MAX - room }, i))
         .map(|(i, _, _)| i)
 }
 
