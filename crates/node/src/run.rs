@@ -17,6 +17,7 @@ use tokio::time::{Instant, MissedTickBehavior};
 
 use crate::hardware::hardware;
 use crate::owned::owned_containers;
+use crate::policy::PolicyHost;
 use crate::state::{KEY_STEM, NodeState};
 
 pub struct RunCfg {
@@ -101,7 +102,8 @@ fn jitter(d: Duration) -> Duration {
 
 /// Dials until the process ends. The wait starts at `backoff_min`, doubles per
 /// failed dial up to `backoff_max`, and restarts after a tunnel that came up.
-pub async fn run(cfg: RunCfg, host: Arc<dyn Host>, clock: Arc<dyn Clock>) {
+pub async fn run<H: Host + 'static>(cfg: RunCfg, host: Arc<PolicyHost<H>>, clock: Arc<dyn Clock>) {
+    let host: Arc<dyn Host> = host;
     let NodeState { dir, me, control } = &cfg.state;
     let pins = Pins::new();
     pins.set(std::iter::once(control.control_fp.clone()).chain(control.control_next_fp.clone()));

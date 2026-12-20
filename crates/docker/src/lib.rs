@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use archaic_deploy_core::{
     ContainerId, ContainerRuntime, ContainerSpec, ContainerState, DeploymentName, HostError,
-    LABEL_DEPLOYMENT, ManagedContainer,
+    LABEL_DEPLOYMENT, LABEL_FLEET, ManagedContainer,
 };
 use async_trait::async_trait;
 use bollard::{
@@ -100,17 +100,7 @@ impl DockerRuntime {
         if self.network_ready.load(Ordering::Relaxed) {
             return Ok(());
         }
-        match self.docker.inspect_network(name, None).await {
-            Ok(n) => {
-                let icc_off = n
-                    .options
-                    .is_some_and(|o| o.get(ICC).is_some_and(|v| v == "false"));
-                if !icc_off {
-                    return Err(HostError::Refused(format!(
-                        "network {name} exists without {ICC}=false"
-                    )));
-                }
-            }
+        let found = match self.docker.inspect_network(name, None).await {
             Err(e) if is_404(&e) => {
                 let req = NetworkCreateRequest {
                     name: name.into(),
@@ -118,10 +108,31 @@ impl DockerRuntime {
                     options: Some(HashMap::from([(ICC.to_string(), "false".to_string())])),
                     ..Default::default()
                 };
-                // A concurrent create gets 409 here; the next start inspects again.
-                self.docker.create_network(req).await.map_err(host_err)?;
+                match self.docker.create_network(req).await {
+                    Ok(_) => None,
+                    // Someone created it meanwhile: check theirs like any existing one.
+                    Err(Error::DockerResponseServerError {
+                        status_code: 409, ..
+                    }) => Some(
+                        self.docker
+                            .inspect_network(name, None)
+                            .await
+                            .map_err(host_err)?,
+                    ),
+                    Err(e) => return Err(host_err(e)),
+                }
             }
-            Err(e) => return Err(host_err(e)),
+            r => Some(r.map_err(host_err)?),
+        };
+        if let Some(n) = found {
+            let icc_off = n
+                .options
+                .is_some_and(|o| o.get(ICC).is_some_and(|v| v == "false"));
+            if !icc_off {
+                return Err(HostError::Refused(format!(
+                    "network {name} exists without {ICC}=false"
+                )));
+            }
         }
         self.network_ready.store(true, Ordering::Relaxed);
         Ok(())
@@ -146,13 +157,14 @@ impl ContainerRuntime for DockerRuntime {
             Err(e) if is_404(&e) => {}
             Err(e) => return Err(host_err(e)),
             Ok(r) => {
-                let ours = r
-                    .config
-                    .and_then(|c| c.labels)
-                    .is_some_and(|l| l.contains_key(LABEL_DEPLOYMENT));
+                // Ours: managed, and of the spec's fleet (both without one on the agent).
+                let ours = r.config.and_then(|c| c.labels).is_some_and(|l| {
+                    l.contains_key(LABEL_DEPLOYMENT)
+                        && l.get(LABEL_FLEET) == spec.labels.get(LABEL_FLEET)
+                });
                 if !ours {
                     return Err(HostError::Refused(format!(
-                        "container {} exists and is not managed by archaic-deploy",
+                        "container {} exists and is not managed by archaic-deploy for this fleet",
                         spec.name
                     )));
                 }

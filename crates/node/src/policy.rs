@@ -1,5 +1,10 @@
 //! The node's policy, enforced at the host itself, so every start (the start
 //! route, an apply, a Manager restart or on-demand launch, adoption) passes it.
+//!
+//! This is a type rule: `run`, and every node Manager and route, take
+//! `Arc<PolicyHost<H>>`, never `Arc<dyn Host>`, and the inner host is private,
+//! so no node path can be built on a raw runtime. Coerce to `Arc<dyn Host>`
+//! only inside, after the `PolicyHost` was taken (as `run` does).
 
 use archaic_deploy_agent::AgentPolicy;
 use archaic_deploy_core::{
@@ -60,6 +65,13 @@ impl<H: ContainerRuntime> ContainerRuntime for PolicyHost<H> {
         {
             return Err(HostError::Refused(format!(
                 "{} is the name of a container that is not this node's",
+                spec.name
+            )));
+        }
+        // Re-check right before create: a mount path that changed since is refused.
+        if self.policy.check(&spec).as_ref() != Ok(&spec) {
+            return Err(HostError::Refused(format!(
+                "{} changed on disk between check and start",
                 spec.name
             )));
         }

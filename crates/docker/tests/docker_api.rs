@@ -1,7 +1,8 @@
 use std::sync::{Arc, Mutex};
 
 use archaic_deploy_core::{
-    ContainerId, ContainerRuntime, ContainerSpec, ContainerState, LABEL_DEPLOYMENT, Mount,
+    ContainerId, ContainerRuntime, ContainerSpec, ContainerState, LABEL_DEPLOYMENT, LABEL_FLEET,
+    Mount,
 };
 use archaic_deploy_docker::DockerRuntime;
 use axum::{
@@ -38,7 +39,7 @@ async fn serve() -> (DockerRuntime, Calls) {
         calls.lock().unwrap().push((
             m.to_string(),
             format!("{path}?{}", uri.query().unwrap_or("")),
-            json_body,
+            json_body.clone(),
         ));
         let q = uri.query().unwrap_or("").to_string();
         match (m.as_str(), path.as_str()) {
@@ -55,6 +56,16 @@ async fn serve() -> (DockerRuntime, Calls) {
                 "{\"status\":\"Pulling\"}\n{\"error\":\"denied\",\"errorDetail\":{\"message\":\"denied\"}}\n".into_response()
             }
             ("POST", "/images/create") => "{\"status\":\"Pulling\"}\n{\"status\":\"Downloaded\"}\n".into_response(),
+            ("GET", "/networks/racing") if !calls.lock().unwrap().iter().any(|c| c.1.starts_with("/networks/create")) => {
+                (StatusCode::NOT_FOUND, axum::Json(json!({"message": "no such network"}))).into_response()
+            }
+            ("GET", "/networks/racing") => {
+                axum::Json(json!({"Name": "racing", "Options": {"com.docker.network.bridge.enable_icc": "false"}})).into_response()
+            }
+            ("POST", "/networks/create") if json_body["Name"] == "racing" => {
+                (StatusCode::CONFLICT, axum::Json(json!({"message": "network with name racing already exists"}))).into_response()
+            }
+            ("GET", "/containers/archaic-deploy-fleetb/json") => axum::Json(json!({"Id": "fb", "Config": {"Labels": {"archaic-deploy.deployment": "fleetb", "archaic-deploy.fleet": "fleet-b"}}, "State": {"Running": true}})).into_response(),
             ("GET", "/networks/open") => axum::Json(json!({"Name": "open", "Options": {}})).into_response(),
             ("POST", "/networks/create") => {
                 (StatusCode::CREATED, axum::Json(json!({"Id": "n1", "Warning": ""}))).into_response()
@@ -390,4 +401,29 @@ async fn pull_creates_the_image_with_credentials() {
     }
     // An error inside the progress stream fails the pull.
     assert!(rt.pull("reg.test/denied:1").await.is_err());
+}
+
+#[tokio::test]
+async fn a_network_created_meanwhile_counts_as_existing() {
+    let (rt, calls) = serve().await;
+    let rt = rt.with_network("racing");
+    rt.start(&spec()).await.unwrap();
+    let calls = calls.lock().unwrap();
+    let nets: Vec<_> = calls
+        .iter()
+        .filter(|c| c.1.starts_with("/networks"))
+        .map(|c| c.0.as_str())
+        .collect();
+    assert_eq!(nets, ["GET", "POST", "GET"], "inspect, 409, inspect again");
+}
+
+#[tokio::test]
+async fn start_never_replaces_another_fleets_container() {
+    let (rt, calls) = serve().await;
+    let mut s = spec();
+    s.name = "archaic-deploy-fleetb".into();
+    s.labels.insert(LABEL_FLEET.into(), "fleet-a".into());
+    let e = rt.start(&s).await.unwrap_err();
+    assert!(e.to_string().contains("not managed"), "{e}");
+    assert!(!calls.lock().unwrap().iter().any(|c| c.0 == "DELETE"));
 }

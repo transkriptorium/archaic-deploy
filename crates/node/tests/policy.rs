@@ -17,17 +17,29 @@ use support::{FakeHost, FixedClock};
 
 const DIGEST: &str = "a143c7e345f36a60c9eb5ac12a1cb1813f86b4039849706a19b14c74d44b9c60";
 
-/// A mount root holding `m1`, and a symlink `link` inside it that leads to /etc.
-fn root() -> PathBuf {
+/// `<base>/ro`, a read-only root holding `m1`, a symlink `link` to /etc and a
+/// symlink `alias` to `m1`;
+/// `<base>/rw`, a writable root. Real paths, as the control must send them.
+fn base() -> PathBuf {
     let r = std::env::temp_dir().join(format!("node-policy-{}", std::process::id()));
-    std::fs::create_dir_all(r.join("m1")).unwrap();
-    let _ = std::os::unix::fs::symlink("/etc", r.join("link"));
-    r
+    std::fs::create_dir_all(r.join("ro/m1")).unwrap();
+    std::fs::create_dir_all(r.join("rw")).unwrap();
+    let _ = std::os::unix::fs::symlink("/etc", r.join("ro/link"));
+    let _ = std::os::unix::fs::symlink(r.join("ro/m1"), r.join("ro/alias"));
+    r.canonicalize().unwrap()
+}
+
+fn ro(p: &str) -> PathBuf {
+    base().join("ro").join(p)
+}
+
+fn rw(p: &str) -> PathBuf {
+    base().join("rw").join(p)
 }
 
 fn guarded() -> (PolicyHost<FakeHost>, FakeHost) {
     let fake = FakeHost::default();
-    let policy = AgentPolicy::for_node("reg.test", vec![root()]).unwrap();
+    let policy = AgentPolicy::for_node("reg.test", vec![ro("")], vec![rw("")]).unwrap();
     (
         PolicyHost::new(fake.clone(), policy, "fleet-a".into()),
         fake,
@@ -47,17 +59,25 @@ fn good() -> ContainerSpec {
         publish: Some(("127.0.0.1".parse().unwrap(), 8300, 8000)),
         gpu: 0,
         cpu_only: false,
-        mounts: vec![Mount {
-            host_path: root().join("m1").to_string_lossy().into_owned(),
-            container_path: "/models".into(),
-            read_only: true,
-        }],
+        mounts: vec![
+            Mount {
+                host_path: ro("m1").to_string_lossy().into_owned(),
+                container_path: "/models".into(),
+                read_only: true,
+            },
+            Mount {
+                host_path: rw("qwen").to_string_lossy().into_owned(),
+                container_path: "/work".into(),
+                read_only: false,
+            },
+        ],
     }
 }
 
 type Bend = Box<dyn Fn(&mut ContainerSpec)>;
 
 fn mount(path: PathBuf) -> impl Fn(&mut ContainerSpec) {
+    // The read-only mount.
     move |s| s.mounts[0].host_path = path.to_string_lossy().into_owned()
 }
 
@@ -86,11 +106,48 @@ async fn each_violation_is_refused_at_start() {
             "private bind",
             Box::new(|s| s.publish = Some(("10.0.0.5".parse().unwrap(), 8300, 8000))),
         ),
+        ("mount via ..", Box::new(mount(ro("m1/../../../../etc")))),
+        ("mount via symlink", Box::new(mount(ro("link")))),
         (
-            "mount via ..",
-            Box::new(mount(root().join("m1/../../../etc"))),
+            "mount via a symlink that stays inside the root",
+            Box::new(mount(ro("alias"))),
         ),
-        ("mount via symlink", Box::new(mount(root().join("link")))),
+        (
+            "writable mount in a read-only root",
+            Box::new(|s| s.mounts[1].host_path = ro("m1").to_string_lossy().into_owned()),
+        ),
+        (
+            "writable mount of another deployment's directory",
+            Box::new(|s| s.mounts[1].host_path = rw("other").to_string_lossy().into_owned()),
+        ),
+        (
+            "writable mount of the writable root itself",
+            Box::new(|s| s.mounts[1].host_path = rw("").to_string_lossy().into_owned()),
+        ),
+        (
+            "IPv6 unspecified bind",
+            Box::new(|s| s.publish = Some(("::".parse().unwrap(), 8300, 8000))),
+        ),
+        (
+            "IPv4-mapped loopback bind",
+            Box::new(|s| s.publish = Some(("::ffff:127.0.0.1".parse().unwrap(), 8300, 8000))),
+        ),
+        (
+            "userinfo in the image",
+            Box::new(|s| s.image = format!("user@reg.test/archaic/deploy-qwen@sha256:{DIGEST}")),
+        ),
+        (
+            "a label outside archaic-deploy",
+            Box::new(|s| {
+                s.labels.insert("traefik.enable".into(), "true".into());
+            }),
+        ),
+        (
+            "a deployment label that is not the name",
+            Box::new(|s| {
+                s.labels.insert(LABEL_DEPLOYMENT.into(), "mine".into());
+            }),
+        ),
         (
             "no fleet label",
             Box::new(|s| {
@@ -124,15 +181,85 @@ async fn each_violation_is_refused_at_start() {
         "nothing reached the runtime"
     );
 
-    // Control: the good spec starts, and so does a restart of our own container.
+    // Control: the good spec starts (the node made its writable directory), and so
+    // does a restart of our own container.
     host.start(&good()).await.unwrap();
+    assert!(rw("qwen").is_dir());
     let mut ours = good();
     named("mine")(&mut ours);
+    ours.mounts[1].host_path = rw("mine").to_string_lossy().into_owned();
     host.start(&ours).await.unwrap();
     assert_eq!(
         *fake.calls.lock().unwrap(),
         ["start archaic-deploy-qwen", "start archaic-deploy-mine"]
     );
+}
+
+/// The attack: a container with a writable mount plants a directory there and
+/// swaps it for a symlink to `/` while a second start mounts a path through it.
+#[tokio::test]
+async fn a_symlink_swap_or_a_mount_under_a_writable_dir_is_refused() {
+    let (host, fake) = guarded();
+    let mut first = good();
+    first.mounts.truncate(1);
+    first.mounts.push(Mount {
+        host_path: rw("qwen").to_string_lossy().into_owned(),
+        container_path: "/work".into(),
+        read_only: false,
+    });
+    host.start(&first).await.unwrap();
+    fake.calls.lock().unwrap().clear();
+
+    // What the container can do inside its writable directory.
+    std::fs::create_dir_all(rw("qwen/d/etc")).unwrap();
+    let mut second = good();
+    second.name = "archaic-deploy-second".into();
+    second
+        .labels
+        .insert(LABEL_DEPLOYMENT.into(), "second".into());
+    second.mounts = vec![Mount {
+        host_path: rw("qwen/d/etc").to_string_lossy().into_owned(),
+        container_path: "/x".into(),
+        read_only: true,
+    }];
+    assert!(
+        host.start(&second).await.is_err(),
+        "nested under a writable dir"
+    );
+    std::fs::remove_dir_all(rw("qwen/d")).unwrap();
+    std::os::unix::fs::symlink("/", rw("qwen/d")).unwrap();
+    assert!(
+        host.start(&second).await.is_err(),
+        "through the swapped symlink"
+    );
+
+    // A writable directory that is a symlink is never used.
+    let _ = std::os::unix::fs::symlink("/", rw("second"));
+    second.mounts[0] = Mount {
+        host_path: rw("second").to_string_lossy().into_owned(),
+        container_path: "/x".into(),
+        read_only: false,
+    };
+    assert!(
+        host.start(&second).await.is_err(),
+        "writable dir is a symlink"
+    );
+
+    // A swap after the check and before the create is caught by the re-check.
+    std::fs::create_dir_all(ro("swap")).unwrap();
+    second.mounts[0] = Mount {
+        host_path: ro("swap").to_string_lossy().into_owned(),
+        container_path: "/x".into(),
+        read_only: true,
+    };
+    let swap = ro("swap");
+    *fake.on_list.lock().unwrap() = Some(Box::new(move || {
+        let _ = std::fs::remove_dir(&swap);
+        let _ = std::os::unix::fs::symlink("/etc", &swap);
+    }));
+    let e = host.start(&second).await.unwrap_err();
+    assert!(e.to_string().contains("changed on disk"), "{e}");
+    assert!(fake.calls.lock().unwrap().is_empty(), "nothing started");
 }
 
 #[tokio::test]
@@ -185,9 +312,10 @@ impl Probe for NoProbe {
 #[tokio::test]
 async fn every_start_path_goes_through_the_policy() {
     let (host, fake) = guarded();
+    let host = Arc::new(host);
     let node1 = HostName::try_new("node1").unwrap();
     let mgr = Manager::new(
-        BTreeMap::from([(node1.clone(), Arc::new(host) as Arc<dyn Host>)]),
+        BTreeMap::from([(node1.clone(), host as Arc<dyn Host>)]),
         BTreeMap::from([(node1, HostSpec::Local)]),
         Arc::new(NoProbe),
         Arc::new(FixedClock(1000)),

@@ -11,7 +11,7 @@ use archaic_deploy_node::{NodeState, OptionalGpus, RunCfg, hardware, run};
 use axum::body::Body;
 use axum::http::Request;
 use futures_util::StreamExt;
-use support::{FixedClock, control, host, paired_state, temp_dir};
+use support::{FixedClock, control, paired_state, policy_host, temp_dir};
 
 fn cfg(dir: &std::path::Path, roots: Vec<std::path::PathBuf>) -> RunCfg {
     let mut c = RunCfg::new(NodeState::load(dir).unwrap());
@@ -34,7 +34,7 @@ async fn heartbeats_arrive_on_the_interval_with_hardware() {
     let roots = vec![std::env::temp_dir(), "/".into()];
     let node = tokio::spawn(run(
         cfg(&dir, roots.clone()),
-        host(),
+        policy_host(),
         Arc::new(FixedClock(1_000)),
     ));
 
@@ -69,7 +69,11 @@ async fn reconnects_with_backoff_after_the_control_drops() {
     let c = control().await;
     let dir = temp_dir("reconnect");
     let me = paired_state(&dir, &c);
-    let node = tokio::spawn(run(cfg(&dir, vec![]), host(), Arc::new(FixedClock(1))));
+    let node = tokio::spawn(run(
+        cfg(&dir, vec![]),
+        policy_host(),
+        Arc::new(FixedClock(1)),
+    ));
 
     for _ in 0..2 {
         let conn = c.node_conn(&me, &Limits::default()).await;

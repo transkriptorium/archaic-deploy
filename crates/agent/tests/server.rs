@@ -428,7 +428,7 @@ fn old_agent_reply_without_labels_still_parses() {
 const DIGEST: &str = "a143c7e345f36a60c9eb5ac12a1cb1813f86b4039849706a19b14c74d44b9c60";
 
 fn node_policy() -> AgentPolicy {
-    AgentPolicy::for_node("reg.test", vec![root()]).unwrap()
+    AgentPolicy::for_node("reg.test", vec![root()], vec![]).unwrap()
 }
 
 #[test]
@@ -481,10 +481,38 @@ fn look_alike_registry_host_is_refused() {
     ] {
         assert!(p.check_image(&image).is_err(), "{image}");
     }
-    for bad in ["", "reg.test/archaic", "reg.test@x", "reg test"] {
-        assert!(AgentPolicy::for_node(bad, vec![]).is_err(), "{bad:?}");
+    // Userinfo puts the real host after the `@`.
+    let userinfo = format!("user@reg.test/archaic/x@sha256:{DIGEST}");
+    assert!(p.check_image(&userinfo).is_err());
+    // A host without `.` or `:` (other than localhost) would mean Docker Hub.
+    for bad in [
+        "",
+        "reg",
+        "reg.test/archaic",
+        "reg.test@x",
+        "reg test",
+        "reg.test:",
+        "reg:x",
+        "user@reg.test",
+        "[::1]:5000",
+    ] {
+        assert!(
+            AgentPolicy::for_node(bad, vec![], vec![]).is_err(),
+            "{bad:?}"
+        );
     }
-    assert!(AgentPolicy::for_node("localhost:5000", vec![]).is_ok());
+    for good in [
+        "localhost",
+        "localhost:5000",
+        "reg.test",
+        "reg:5000",
+        "10.0.0.5:5000",
+    ] {
+        assert!(
+            AgentPolicy::for_node(good, vec![], vec![]).is_ok(),
+            "{good:?}"
+        );
+    }
 }
 
 #[test]
@@ -535,14 +563,37 @@ fn non_loopback_publish_is_refused_on_a_node() {
     let p = node_policy();
     let mut spec: ContainerSpec = serde_json::from_value(spec()).unwrap();
     spec.image = format!("reg.test/archaic/x@sha256:{DIGEST}");
-    for ip in ["10.0.0.5", "172.17.0.1", "0.0.0.0", "192.168.1.2"] {
+    for ip in [
+        "10.0.0.5",
+        "172.17.0.1",
+        "0.0.0.0",
+        "192.168.1.2",
+        "::",
+        "fd00::1",
+        "::ffff:127.0.0.1",
+    ] {
         spec.publish = Some((ip.parse().unwrap(), 8300, 8000));
         assert!(p.check(&spec).is_err(), "{ip}");
     }
-    spec.publish = Some(("127.0.0.1".parse().unwrap(), 8300, 8000));
-    assert!(p.check(&spec).is_ok());
+    for ip in ["127.0.0.1", "127.0.0.2", "::1"] {
+        spec.publish = Some((ip.parse().unwrap(), 8300, 8000));
+        assert!(p.check(&spec).is_ok(), "{ip}");
+    }
     // The agent's own rule still allows a private address.
     spec.image = "registry.example/vllm:1".into();
     spec.publish = Some(("10.0.0.5".parse().unwrap(), 8300, 8000));
     assert!(policy().check(&spec).is_ok());
+}
+
+#[test]
+fn node_roots_must_not_overlap() {
+    let r = root();
+    let (a, b) = (r.join("ra"), r.join("rb"));
+    std::fs::create_dir_all(a.join("inner")).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    assert!(AgentPolicy::for_node("reg.test", vec![a.clone()], vec![b.clone()]).is_ok());
+    // A writable root inside a read-only one, or the other way round, or twice.
+    assert!(AgentPolicy::for_node("reg.test", vec![a.clone()], vec![a.join("inner")]).is_err());
+    assert!(AgentPolicy::for_node("reg.test", vec![a.join("inner")], vec![a.clone()]).is_err());
+    assert!(AgentPolicy::for_node("reg.test", vec![], vec![a.clone(), a.join("inner")]).is_err());
 }

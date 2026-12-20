@@ -124,6 +124,21 @@ A deployment whose image is absent on the host fails to start with "No such imag
 
 The operator key is root-equivalent too: `POST /v1/deployments` can name any image, mounts, env and args. Through an agent that is bounded by the agent's policy; on a `kind: local` host there is no agent policy, so it is root on the manager host. Both the agent and the server speak plain HTTP with no TLS: run them only on a trusted private network or behind a TLS proxy. The server and the CLI also accept their key from `ARCHAIC_DEPLOY_SERVER_KEY` without any mode check, so prefer a mode 600 key file.
 
+## Node
+
+`archaic-deploy-node run --allow-registry <host[:port]> [--allow-mount-root <dir>...] [--allow-rw-root <dir>...] [--registry-auth-file <file>]`
+
+The node enforces its policy on every container start, whatever asked for it. Its threat model is a compromised control:
+
+- Images come from exactly the `--allow-registry` host and end in `@sha256:` plus 64 lowercase hex characters. The host must contain a `.` or a port, or be `localhost`, so that nothing falls back to Docker Hub with the registry credentials. The auth file holds `user:password` and must be mode 600.
+- Published ports bind loopback only. Labels other than `archaic-deploy.*` are refused, and the node stops, inspects or reads logs only of containers carrying its own fleet label.
+- Mounts. No mount path may contain a symlink anywhere, and the node checks every mount again right before the container is created.
+  - `--allow-mount-root` directories are read-only roots: anything inside them may be mounted, but only read-only.
+  - `--allow-rw-root` directories hold the only writable mounts. Each one is exactly `<root>/<deployment>`, and the node creates it if it is missing.
+  - No mount may lie inside a writable root other than its own directory, and roots may not nest.
+  - So no container can write above any mount source, and the agent's intermediate-directory race is closed on a node.
+- Every container joins the node's own bridge network `archaic-deploy-node`, which has `com.docker.network.bridge.enable_icc=false`. Containers cannot reach each other. Known limit: `enable_icc=false` does not block traffic from a container to the host (through the bridge gateway, which reaches services listening on `0.0.0.0`), to the LAN or to metadata addresses. Block that with host firewall rules (`DOCKER-USER`) for the network's subnet, as the rollout runbook does.
+
 ## Server
 
 `archaic-deploy-server --deployments <file> [--bind <private ip>] [--port 7071] [--key-file <file> | ARCHAIC_DEPLOY_SERVER_KEY]`

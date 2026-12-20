@@ -39,9 +39,13 @@ enum Cmd {
         /// The one registry (`host[:port]`) images come from, pinned by digest.
         #[arg(long = "allow-registry")]
         registry: String,
-        /// Host directories a container may mount, itself and below (repeatable).
+        /// Host directories a container may mount read-only, itself and below (repeatable).
         #[arg(long = "allow-mount-root")]
         mount_roots: Vec<PathBuf>,
+        /// Directories under which the node makes one writable directory per
+        /// deployment, `<root>/<deployment>`, the only writable mount (repeatable).
+        #[arg(long = "allow-rw-root")]
+        rw_roots: Vec<PathBuf>,
         /// File holding `user:password` for the registry; must not be readable by others.
         #[arg(long)]
         registry_auth_file: Option<PathBuf>,
@@ -75,11 +79,12 @@ async fn go(a: Args) -> Result<(), String> {
             state_dir,
             registry,
             mount_roots,
+            rw_roots,
             registry_auth_file,
             heartbeat_secs,
         } => {
             let state = NodeState::load(&state_dir)?;
-            let policy = AgentPolicy::for_node(&registry, mount_roots.clone())?;
+            let policy = AgentPolicy::for_node(&registry, mount_roots.clone(), rw_roots.clone())?;
             let mut docker = DockerRuntime::connect_local()
                 .map_err(|e| e.to_string())?
                 .with_network(NETWORK);
@@ -92,19 +97,19 @@ async fn go(a: Args) -> Result<(), String> {
                 docker = docker.with_auth(user, password);
             }
             let fleet = state.control.fleet.clone();
-            let host = PolicyHost::new(
+            let host = Arc::new(PolicyHost::new(
                 CombinedHost {
                     runtime: docker,
                     gpus: OptionalGpus(Nvml::new().ok().map(NvmlGpus)),
                 },
                 policy,
                 fleet,
-            );
+            ));
             let mut cfg = RunCfg::new(state);
             cfg.heartbeat = std::time::Duration::from_secs(heartbeat_secs.max(1));
             cfg.allow_registries = vec![registry];
-            cfg.mount_roots = mount_roots;
-            run(cfg, Arc::new(host), Arc::new(SystemClock)).await;
+            cfg.mount_roots = mount_roots.into_iter().chain(rw_roots).collect();
+            run(cfg, host, Arc::new(SystemClock)).await;
         }
         Cmd::Unpair { state_dir, stop } => {
             let docker = stop

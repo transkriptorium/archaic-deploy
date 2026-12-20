@@ -129,10 +129,14 @@ pub fn temp_dir(name: &str) -> std::path::PathBuf {
 /// Three containers: this fleet's, an agent-managed one (no fleet label) and
 /// another fleet's. `stopped` records what the node stopped; `calls` records
 /// `start <name>`, `logs <id>` and `pull <image>`. Clones share both logs.
+/// `on_list` runs inside `list_managed`, which the policy calls between its
+/// check and the start: a test swaps the filesystem there.
 #[derive(Default, Clone)]
 pub struct FakeHost {
     pub stopped: Arc<std::sync::Mutex<Vec<String>>>,
     pub calls: Arc<std::sync::Mutex<Vec<String>>>,
+    #[allow(clippy::type_complexity)]
+    pub on_list: Arc<std::sync::Mutex<Option<Box<dyn Fn() + Send>>>>,
 }
 
 pub fn container(id: &str, fleet: Option<&str>) -> ManagedContainer {
@@ -171,6 +175,9 @@ impl ContainerRuntime for FakeHost {
         Ok(vec![])
     }
     async fn list_managed(&self) -> Result<Vec<ManagedContainer>, HostError> {
+        if let Some(f) = self.on_list.lock().unwrap().as_ref() {
+            f();
+        }
         Ok(vec![
             container("mine", Some("fleet-a")),
             container("agent", None),
@@ -205,4 +212,14 @@ impl Clock for FixedClock {
 
 pub fn host() -> Arc<FakeHost> {
     Arc::new(FakeHost::default())
+}
+
+/// The fake behind the node's policy, as `run` requires.
+pub fn policy_host() -> Arc<archaic_deploy_node::PolicyHost<FakeHost>> {
+    let policy = archaic_deploy_agent::AgentPolicy::for_node("reg.test", vec![], vec![]).unwrap();
+    Arc::new(archaic_deploy_node::PolicyHost::new(
+        FakeHost::default(),
+        policy,
+        "fleet-a".into(),
+    ))
 }
