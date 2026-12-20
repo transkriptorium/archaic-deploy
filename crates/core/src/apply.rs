@@ -211,6 +211,11 @@ pub fn place_checked(
     let placed = place(wanted, fleet, current).map_err(|e| e.to_string())?;
     // Each deployment must fit beside the other always-on ones on its card.
     for d in &placed.deployments {
+        // a card-less slot has no budget; check_fit refuses it for vLLM or a MiB-asking service
+        if d.placement.cpu_only {
+            check_fit(d, &[]).map_err(|e| format!("{}: {e}", d.name))?;
+            continue;
+        }
         let b = placed
             .budgets
             .iter()

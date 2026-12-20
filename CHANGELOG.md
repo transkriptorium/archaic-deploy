@@ -8,7 +8,7 @@
 - Node image `crates/node/Dockerfile` (about 16 MB on distroless).
 - `apply` and placement derivation moved into `archaic-deploy-core`, so the CLI, the node and a control call the same code; apply steps stream with typed outcomes. Hosts may be `node` (`cpu_only`, `draining`); `cpu_only` stays out of existing spec hashes.
 - Placement is best fit: an unpinned deployment, `always_on` or `on_demand`, goes to the card with the least room left that still fits it (was: first fit for `always_on`, the most room for `on_demand`), so whole cards stay free for big models. Pins still come first, a running deployment keeps its card while it still fits, and ties go to the host name, then the GPU index.
-- `place_checked(wanted, fleet, current)`: the placement and checks of `derive_placed` for a caller that narrows the wanted set itself and keeps running deployments in place, as a control planning one node does.
+- `place_checked(wanted, fleet, current)`: the placement and checks of `derive_placed` for a caller that narrows the wanted set itself and keeps running deployments in place, as a control planning one node does. `derive_placed` and `place_checked` accept a deployment on a card-less node (it was refused as "its card is not in the budgets").
 - `ManagedContainer.port_ip`: the host address the port is published on.
 
 - The shipped catalogue, examples and docs name the registry `registry.example`, and a derivation that still resolves to it is refused like the all-zero digest placeholder: set the real images (same digests) in a `--catalogue` overlay. A hygiene test fails on any tracked file naming another registry host, a tS host or a person.

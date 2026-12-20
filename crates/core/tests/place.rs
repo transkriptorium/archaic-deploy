@@ -662,3 +662,11 @@ fn a_pin_wins_over_best_fit() {
     let p = place(&w, &f, &[]).unwrap();
     assert_eq!((gpu_of(&p, "-a-"), gpu_of(&p, "-s-")), (0, 0));
 }
+
+#[test]
+fn place_checked_accepts_a_cpu_node_placement() {
+    let f = cpu_fleet(false);
+    let (file, p) = place_checked(&svc_wanted(&f, "kraken", 0), &f, &[]).unwrap();
+    assert!(p.deployments[0].placement.cpu_only);
+    assert_eq!(file.deployments.len(), 1);
+}
