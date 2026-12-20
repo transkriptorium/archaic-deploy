@@ -67,8 +67,16 @@ enum Cmd {
         #[arg(long)]
         stop: bool,
     },
-    /// Rotate the node key.
-    Rotate,
+    /// Make a new node key; the running daemon announces it to the control,
+    /// reconnects on it once acknowledged, and then deletes the old one.
+    Rotate {
+        #[arg(
+            long,
+            env = "ARCHAIC_NODE_STATE_DIR",
+            default_value = "/var/lib/archaic-deploy-node"
+        )]
+        state_dir: PathBuf,
+    },
 }
 
 async fn go(a: Args) -> Result<(), String> {
@@ -132,8 +140,9 @@ async fn go(a: Args) -> Result<(), String> {
             )
             .await?;
         }
-        Cmd::Rotate => {
-            return Err("rotate needs the control's rotation protocol, not built yet".into());
+        Cmd::Rotate { state_dir } => {
+            let fp = archaic_deploy_node::rotate(&state_dir)?;
+            println!("next key {fp}; the running node announces it to the control");
         }
     }
     Ok(())

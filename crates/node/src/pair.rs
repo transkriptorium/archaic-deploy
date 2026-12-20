@@ -27,9 +27,15 @@ struct Paired {
 pub async fn pair(bundle: &str, dir: &Path, now: u64) -> Result<ControlPin, String> {
     let b = Bundle::decode(bundle, now).map_err(|e| e.to_string())?;
     // Any state of an earlier pairing blocks a new one: its desired set is not this control's.
-    if [PIN_FILE, "node.key", "node.crt", crate::DESIRED_FILE]
-        .iter()
-        .any(|f| dir.join(f).exists())
+    if [
+        PIN_FILE,
+        "node.key",
+        "node.crt",
+        "next.key",
+        crate::DESIRED_FILE,
+    ]
+    .iter()
+    .any(|f| dir.join(f).exists())
     {
         return Err(format!(
             "already paired or state left over ({}): run archaic-deploy-node unpair first",

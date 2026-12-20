@@ -5,7 +5,7 @@ use std::convert::Infallible;
 use std::sync::Arc;
 
 use archaic_deploy_core::{DeploymentName, HostError, ManagerError, Status};
-use archaic_deploy_fleet::wire::{Leases, NodeApply, NodeEvent};
+use archaic_deploy_fleet::wire::{Leases, NodeApply, RotateRequest};
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
@@ -82,6 +82,7 @@ pub(crate) fn router(ctx: Arc<Ctx>) -> Router {
         .route("/node/v1/deployments/{name}/stop", post(stop))
         .route("/node/v1/deployments/{name}/logs", get(logs))
         .route("/node/v1/unpair", post(unpair))
+        .route("/node/v1/rotate", post(rotate))
         .route("/svc/{deployment}", any(crate::svc::svc))
         .route("/svc/{deployment}/{*path}", any(crate::svc::svc))
         .with_state(ctx)
@@ -99,6 +100,25 @@ async fn unpair(State(ctx): State<Arc<Ctx>>) -> Result<StatusCode, Fail> {
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Node rotation (start, acknowledge) and control rotation; see `RotateRequest`.
+async fn rotate(
+    State(ctx): State<Arc<Ctx>>,
+    Json(r): Json<RotateRequest>,
+) -> Result<StatusCode, Fail> {
+    if ctx.gone.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(Fail(
+            StatusCode::GONE,
+            "unpaired",
+            "this node was unpaired".into(),
+        ));
+    }
+    ctx.rotate(r).map_err(|(conflict, why)| match conflict {
+        true => Fail(StatusCode::CONFLICT, "not_announced", why),
+        false => Fail(StatusCode::INTERNAL_SERVER_ERROR, "rotate", why),
+    })?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// Heartbeats on the interval, and each apply step as it happens.
 async fn events(State(ctx): State<Arc<Ctx>>) -> impl IntoResponse {
     let rx = ctx.node.subscribe();
@@ -106,9 +126,10 @@ async fn events(State(ctx): State<Arc<Ctx>>) -> impl IntoResponse {
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let beats = futures_util::stream::unfold((ctx, tick), |(ctx, mut tick)| async move {
         tick.tick().await;
-        let ev = NodeEvent::Heartbeat(ctx.heartbeat().await);
-        Some((ev, (ctx, tick)))
-    });
+        let evs = ctx.beat().await;
+        Some((futures_util::stream::iter(evs), (ctx, tick)))
+    })
+    .flatten();
     let applies = futures_util::stream::unfold(rx, |mut rx| async move {
         loop {
             match rx.recv().await {

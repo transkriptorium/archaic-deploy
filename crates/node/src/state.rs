@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 
 pub const PIN_FILE: &str = "control.json";
 pub const KEY_STEM: &str = "node";
+/// The key a rotation moves to, beside `node.*` until the control accepted it.
+pub const NEXT_STEM: &str = "next";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -42,13 +44,43 @@ impl NodeState {
             _ => format!("{}: {e}", pin.display()),
         })?;
         let control = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", pin.display()))?;
-        let me = Identity::load(dir, KEY_STEM).map_err(|e| e.to_string())?;
+        let me = match Identity::load(dir, KEY_STEM) {
+            Ok(me) => me,
+            // A crash inside the promotion's two renames: `node.key` already is
+            // the next key and `node.crt` is not yet. Finish it.
+            Err(e) => match Identity::load(dir, NEXT_STEM) {
+                Ok(next) if same_file(dir, "node.key", "next.key") => {
+                    next.save(dir, KEY_STEM).map_err(|e| e.to_string())?;
+                    next
+                }
+                _ => return Err(e.to_string()),
+            },
+        };
+        // A crash after the promotion, before the next key's files were removed.
+        if Identity::load(dir, NEXT_STEM).is_ok_and(|n| n.fingerprint() == me.fingerprint()) {
+            remove_next(dir)?;
+        }
         Ok(NodeState {
             dir: dir.into(),
             me,
             control,
         })
     }
+}
+
+fn same_file(dir: &Path, a: &str, b: &str) -> bool {
+    matches!((std::fs::read(dir.join(a)), std::fs::read(dir.join(b))), (Ok(x), Ok(y)) if x == y)
+}
+
+/// Deletes `next.key` and `next.crt`, the key first.
+pub(crate) fn remove_next(dir: &Path) -> Result<(), String> {
+    for f in ["next.key", "next.crt"] {
+        match std::fs::remove_file(dir.join(f)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("{f}: {e}")),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Writes `control.json` through a 0600 temp file, so it is never half written.

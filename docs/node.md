@@ -1,0 +1,113 @@
+# Running a node
+
+`archaic-deploy-node` runs one host's deployments for a remote control. It dials out to the control, so the host needs no open port. The examples use the node `node1`, the control `control.example:7443` and the registry `reg.test`.
+
+## Pair
+
+The control's admin creates a pairing for `node1` and hands over the bundle (`archaic-pair-v1.` followed by base64). It is valid for one hour and works once.
+
+```
+archaic-deploy-node pair archaic-pair-v1.eyJjb250cm9s...
+```
+
+```
+paired as node1 in fleet fleet-a
+```
+
+The node makes its key, proves it to the control and pins the control's key. The state directory (`--state-dir`, `ARCHAIC_NODE_STATE_DIR`, default `/var/lib/archaic-deploy-node`, mode 700) then holds `node.key` (mode 600), `node.crt` and `control.json`. Pairing refuses to start over the state of an earlier pairing: run `unpair` first.
+
+## Run
+
+```
+archaic-deploy-node run --allow-registry reg.test \
+  --allow-mount-root /srv/models --allow-rw-root /srv/work \
+  --registry-auth-file /etc/archaic-deploy-node/registry-auth
+```
+
+The node keeps one tunnel to the control up, heartbeats every 5 s and takes plans only over that tunnel. It enforces its policy on every container start (see the README's Node section). While the control is unreachable it keeps its services running and redials with a backoff from 1 s to 60 s.
+
+### As a container
+
+`crates/node/Dockerfile` builds the image from the repository root:
+
+```
+docker build -f crates/node/Dockerfile -t archaic/deploy-node:dev .
+```
+
+The node drives the host's Docker daemon through its socket, so every path it names is a path on the host. Three rules follow:
+
+- Mount every `--allow-mount-root` and `--allow-rw-root` into the node container at the same path as on the host (`-v /srv/models:/srv/models:ro`, `-v /srv/work:/srv/work`). The node checks mounts, creates the writable per-deployment directories and measures free disk on those paths, and the daemon mounts the same paths into the services.
+- Use the host network (`--network host`). Services publish on the host's `127.0.0.1`, and the node reaches them there for readiness and `/svc`.
+- Give it the GPUs (`--gpus all`) so the NVIDIA container toolkit mounts the driver library. Without it the node reports no cards.
+
+The state directory is a host directory mounted at the same path. Run `pair`, `unpair` and `rotate` with the same mounts (`rotate` can also run through `docker exec` in the running node container).
+
+### systemd
+
+```
+[Unit]
+Description=archaic-deploy node
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/docker run --rm --name archaic-deploy-node --network host --gpus all \
+  -v /var/run/docker.sock:/var/run/docker.sock \
+  -v /var/lib/archaic-deploy-node:/var/lib/archaic-deploy-node \
+  -v /etc/archaic-deploy-node:/etc/archaic-deploy-node:ro \
+  -v /srv/models:/srv/models:ro \
+  -v /srv/work:/srv/work \
+  reg.test/archaic/deploy-node@sha256:<digest> run --allow-registry reg.test \
+  --allow-mount-root /srv/models --allow-rw-root /srv/work \
+  --registry-auth-file /etc/archaic-deploy-node/registry-auth
+ExecStop=/usr/bin/docker stop archaic-deploy-node
+Restart=on-failure
+RestartSec=5
+# Exit code 3: the control unpaired this node. Do not restart into a missing pairing.
+RestartPreventExitStatus=3
+
+[Install]
+WantedBy=multi-user.target
+```
+
+`docker run` without `-d` exits with the node's exit code, so `RestartPreventExitStatus=3` sees it. A node run from the binary takes the same unit with `ExecStart=/usr/local/bin/archaic-deploy-node run ...` and no `ExecStop`.
+
+## Unpair
+
+```
+archaic-deploy-node unpair          # forget the control; containers keep running
+archaic-deploy-node unpair --stop   # stop this fleet's containers first
+```
+
+Unpair deletes `control.json`, the node's keys and certificates and `desired.json`. When the control unpairs the node over the tunnel, the node does the same without stopping anything and exits with code 3.
+
+## Rotate
+
+```
+archaic-deploy-node rotate
+```
+
+```
+next key sha256:6f0c...; the running node announces it to the control
+```
+
+### Node key
+
+1. A next key is made in the state directory: `next.key` (mode 600, written to a temp file and renamed) and `next.crt`. Three things make one: `rotate`, the control's `POST /node/v1/rotate {"rotate_node": true}`, or a `node.key` older than 365 days (checked on every heartbeat).
+2. On every heartbeat the node sends a `rotate` event with `node_next_fp`, until the control acknowledges that key.
+3. The control acknowledges with `POST /node/v1/rotate {"node_next_fp": "<the announced fingerprint>"}`. A fingerprint that is not the node's pending next key gets 409 and changes nothing.
+4. The node answers 204, drops the tunnel and dials on the next key.
+5. When that dial succeeds, `next.*` replaces `node.*` and the old key is gone. If it fails, the node dials on its old key again and announces the next key again.
+
+### Control key
+
+`POST /node/v1/rotate {"control_next_fp": "<fingerprint>"}` pins the control's next key beside the current one in `control.json`. The node accepts both until the first handshake in which the control presents the next key; from then on the next key is the only pin.
+
+### What the control does
+
+- On a `rotate` event, refuse a `node_next_fp` that is already pinned anywhere: another node's current or next key, this node's current key, or the control's own. Do not acknowledge a refused key, and record the refusal. The node keeps announcing it, which is harmless.
+- Otherwise store it as the node's next key with an expiry, accept connections on either key, then acknowledge.
+- The first connection on the next key makes it the node's current key and drops the old one. Clear a next key that expires unused; the node then falls back to its old key and announces again.
+- For a control rotation, send `control_next_fp` to every paired node and switch the listener to the new key only after each one acknowledged (204).
+- The route answers 204, 409 (not the pending node key), 410 (unpaired) or 500 (the node could not write its state; nothing changed).

@@ -465,6 +465,7 @@ fn wire_bodies_round_trip_json() {
     let rot = RotateRequest {
         rotate_node: true,
         control_next_fp: Some(fp('e')),
+        node_next_fp: Some(fp('f')),
     };
     refuses_unknown::<RotateRequest>(round_trips(&rot));
 

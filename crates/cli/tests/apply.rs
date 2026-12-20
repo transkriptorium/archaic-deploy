@@ -81,6 +81,7 @@ impl ContainerRuntime for Fake {
             labels: spec.labels.clone(),
             image: spec.image.clone(),
             port: spec.publish.map(|p| p.1),
+            port_ip: spec.publish.map(|p| p.0),
         });
         Ok(id)
     }
@@ -255,6 +256,7 @@ fn mc(dep: &Deployment, fleet: Option<&str>, hash: bool) -> ManagedContainer {
         labels,
         image: container_spec(dep, None).unwrap().image,
         port: Some(dep.placement.port.into_inner()),
+        port_ip: None,
     }
 }
 
@@ -274,6 +276,7 @@ fn stray(name: &str, fleet: &str) -> ManagedContainer {
         labels: BTreeMap::from([(LABEL_FLEET.into(), fleet.into())]),
         image: "x".into(),
         port: Some(9999),
+        port_ip: None,
     }
 }
 

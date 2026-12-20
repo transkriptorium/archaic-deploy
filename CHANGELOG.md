@@ -1,6 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
+
+- `archaic-deploy-fleet`, the protocol between a control and its nodes: an Ed25519 key per side (fingerprint `sha256:` of the SubjectPublicKeyInfo), the one-time pairing bundle, pinned-key TLS 1.3 with no CA and no resumption, one listener that tells pairing from node connections by ALPN, and the tunnel the node dials (an HTTP/1.1 upgrade to HTTP/2 with the roles reversed) with its wire bodies.
+- `archaic-deploy-node`, a daemon that runs a host's deployments for a remote control. It pairs once with a bundle, dials out and keeps one tunnel up, heartbeats hardware, disks and statuses every 5 s, and applies the control's plans in two phases from its own live state. Its policy runs on every container start: one registry with digest-pinned images, loopback publish on exactly `127.0.0.1`, mounts in read-only roots or node-made per-deployment writable directories, its own bridge network without inter-container traffic, and only its own fleet's containers stopped. `/svc/<deployment>/...` reaches a ready deployment's loopback port. `unpair` (also from the control, exit code 3) and `unpair --stop`. See [docs/node.md](docs/node.md).
+- Key rotation both ways: `archaic-deploy-node rotate`, the control's `POST /node/v1/rotate {rotate_node}` or a key older than 365 days makes a next key that the node announces (`rotate` event) and switches to after the control acknowledges it and a reconnect on it succeeds; `{control_next_fp}` pins the control's next key until the node meets it. A failed switch leaves the old key working.
+- Node image `crates/node/Dockerfile` (about 16 MB on distroless).
+- `apply` and placement derivation moved into `archaic-deploy-core`, so the CLI, the node and a control call the same code; apply steps stream with typed outcomes. Hosts may be `node` (`cpu_only`, `draining`); `cpu_only` stays out of existing spec hashes.
+- `ManagedContainer.port_ip`: the host address the port is published on.
 
 - The shipped catalogue, examples and docs name the registry `registry.example`, and a derivation that still resolves to it is refused like the all-zero digest placeholder: set the real images (same digests) in a `--catalogue` overlay. A hygiene test fails on any tracked file naming another registry host, a tS host or a person.
 - Recipe requirements may name several vLLM models: every `models:` key (`vllm` and any other, such as a second fine-tuned model `reader`) derives its own `vllm-<slug>` deployment from the catalogue entry of its model id. `RecipeReqs::from_json` no longer refuses a key other than `vllm` (`DeriveError::UnknownVllmServiceKey` is gone).

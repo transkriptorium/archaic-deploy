@@ -29,6 +29,9 @@ pub struct ManagedContainer {
     /// Published host port, when the runtime reports one.
     #[serde(default)]
     pub port: Option<u16>,
+    /// The host address `port` is published on, when the runtime reports it.
+    #[serde(default)]
+    pub port_ip: Option<std::net::IpAddr>,
 }
 
 #[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]

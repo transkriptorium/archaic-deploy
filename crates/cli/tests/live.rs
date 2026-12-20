@@ -44,6 +44,7 @@ fn one(dep: &str) -> ManagedContainer {
         state: ContainerState::Running,
         labels: Default::default(),
         port: None,
+        port_ip: None,
         image: String::new(),
     }
 }

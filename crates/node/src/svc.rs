@@ -102,13 +102,19 @@ async fn forward(ctx: &Ctx, req: Request<Body>) -> Result<Response, Fail> {
         )
     })?;
     let port = st.url.as_ref().and_then(|u| u.port());
-    // The policy publishes only on 127.0.0.1, so the owned, running container's
-    // published port is the one address this node may reach.
+    // The owned, running container published on exactly 127.0.0.1 and this port
+    // is the one address this node may reach. The policy publishes only there,
+    // and the IP check also holds for an adopted container no policy started.
     let mine = owned_containers(ctx.node.host().as_ref(), ctx.node.fleet())
         .await
         .map_err(|e| fail(StatusCode::BAD_GATEWAY, "host_unreachable", e.to_string()))?
         .iter()
-        .any(|c| c.deployment == name && c.state == ContainerState::Running && c.port == port);
+        .any(|c| {
+            c.deployment == name
+                && c.state == ContainerState::Running
+                && c.port == port
+                && c.port_ip == Some(std::net::Ipv4Addr::LOCALHOST.into())
+        });
     let Some(port) = port.filter(|_| st.state == State::Ready && mine) else {
         return Err(fail(
             StatusCode::SERVICE_UNAVAILABLE,

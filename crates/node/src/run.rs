@@ -1,14 +1,15 @@
 //! The node's loop: dial the control, serve the node router over the tunnel,
 //! heartbeat; when the tunnel ends, wait and dial again.
 
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use archaic_deploy_core::types::HostName;
 use archaic_deploy_core::{Clock, Host, Probe, Timing};
-use archaic_deploy_fleet::wire::Heartbeat;
-use archaic_deploy_fleet::{ALPN_NODE, Identity, Limits, Pins, client_config, dial};
+use archaic_deploy_fleet::wire::{Heartbeat, NodeEvent, RotateRequest};
+use archaic_deploy_fleet::{ALPN_NODE, Fingerprint, Identity, Limits, Pins, client_config, dial};
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
@@ -16,7 +17,31 @@ use crate::apply::Node;
 use crate::hardware::hardware;
 use crate::owned::owned_containers;
 use crate::policy::PolicyHost;
-use crate::state::{KEY_STEM, NodeState};
+use crate::state::{ControlPin, KEY_STEM, NEXT_STEM, NodeState, remove_next, save_pin};
+
+/// A node key this old rotates by itself.
+pub const MAX_KEY_AGE_DAYS: u32 = 365;
+
+/// `archaic-deploy-node rotate`: the pending next key's fingerprint, made now
+/// when there is none. The running daemon announces it on its next heartbeat.
+pub fn rotate(dir: &Path) -> Result<Fingerprint, String> {
+    let state = NodeState::load(dir)?;
+    pending_next(dir, &state.control.node).map(|n| n.fingerprint())
+}
+
+/// The next key on disk, or a new one written there (0600, through a rename).
+fn pending_next(dir: &Path, node: &HostName) -> Result<Identity, String> {
+    if let Ok(next) = Identity::load(dir, NEXT_STEM) {
+        return Ok(next);
+    }
+    let next = Identity::generate(node.as_ref());
+    next.save(dir, NEXT_STEM).map_err(|e| e.to_string())?;
+    Ok(next)
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
 
 pub struct RunCfg {
     pub state: NodeState,
@@ -65,8 +90,16 @@ pub(crate) struct Ctx {
     roots: Vec<PathBuf>,
     pub(crate) every: Duration,
     seq: AtomicU64,
-    key_created: u64,
+    key_created: AtomicU64,
     pub(crate) dir: PathBuf,
+    node_name: HostName,
+    /// The pinned control keys, shared with the TLS config.
+    pins: Pins,
+    control: Mutex<ControlPin>,
+    /// The next key the control acknowledged: the next dial uses it.
+    acked: Mutex<Option<Arc<Identity>>>,
+    /// Drop the tunnel and dial again (on the acknowledged key).
+    pub(crate) redial: Notify,
     pub(crate) unpaired: Notify,
     pub(crate) gone: std::sync::atomic::AtomicBool,
     pub(crate) svc_timeout: Duration,
@@ -99,7 +132,97 @@ impl Ctx {
             containers,
             statuses: self.node.manager().statuses(),
             desired_plan: self.node.desired_plan(),
-            key_age_days: (now.saturating_sub(self.key_created) / 86_400) as u32,
+            key_age_days: (now.saturating_sub(self.key_created.load(Ordering::Relaxed)) / 86_400)
+                as u32,
+        }
+    }
+
+    /// One heartbeat, then `rotate` while a next key waits for the control's
+    /// acknowledgement. A key older than `MAX_KEY_AGE_DAYS` gets a next key here.
+    pub(crate) async fn beat(&self) -> Vec<NodeEvent> {
+        let hb = self.heartbeat().await;
+        let next = if hb.key_age_days >= MAX_KEY_AGE_DAYS {
+            pending_next(&self.dir, &self.node_name)
+                .inspect_err(|e| eprintln!("yearly rotation: {e}"))
+                .ok()
+        } else {
+            Identity::load(&self.dir, NEXT_STEM).ok()
+        };
+        let acked = lock(&self.acked).as_ref().map(|a| a.fingerprint());
+        let mut out = vec![NodeEvent::Heartbeat(hb)];
+        if let Some(fp) = next
+            .map(|n| n.fingerprint())
+            .filter(|fp| Some(fp) != acked.as_ref())
+        {
+            out.push(NodeEvent::Rotate { node_next_fp: fp });
+        }
+        out
+    }
+
+    /// The control's `POST /node/v1/rotate`. An acknowledgement must name the
+    /// next key on disk; nothing changes when it does not.
+    pub(crate) fn rotate(&self, r: RotateRequest) -> Result<(), (bool, String)> {
+        let acked = match &r.node_next_fp {
+            None => None,
+            Some(fp) => Some(
+                Identity::load(&self.dir, NEXT_STEM)
+                    .ok()
+                    .filter(|n| n.fingerprint() == *fp)
+                    .ok_or((true, format!("{fp} is not this node's next key")))?,
+            ),
+        };
+        if r.rotate_node {
+            pending_next(&self.dir, &self.node_name).map_err(|e| (false, e))?;
+        }
+        if let Some(fp) = r.control_next_fp {
+            let mut pin = lock(&self.control);
+            let mut next = pin.clone();
+            next.control_next_fp = Some(fp);
+            save_pin(&self.dir, &next).map_err(|e| (false, e))?;
+            self.pins.set(
+                [next.control_fp.clone()]
+                    .into_iter()
+                    .chain(next.control_next_fp.clone()),
+            );
+            *pin = next;
+        }
+        if let Some(next) = acked {
+            *lock(&self.acked) = Some(Arc::new(next));
+            self.redial.notify_one();
+        }
+        Ok(())
+    }
+
+    /// After a dial on `next` succeeded: it becomes `node.key`, and the old key is gone.
+    fn promote(&self, next: &Identity) {
+        let done = next
+            .save(&self.dir, KEY_STEM)
+            .map_err(|e| e.to_string())
+            .and_then(|()| remove_next(&self.dir));
+        if let Err(e) = done {
+            // The control took the key; it stays in use until the daemon restarts.
+            eprintln!("rotation: keeping the new key failed: {e}");
+        }
+        self.key_created
+            .store(Identity::created_at(&self.dir, KEY_STEM), Ordering::Relaxed);
+        *lock(&self.acked) = None;
+    }
+
+    /// After a handshake with the control's next key, that key is the only pin.
+    fn control_seen(&self, fp: &Fingerprint) {
+        let mut pin = lock(&self.control);
+        if pin.control_next_fp.as_ref() != Some(fp) {
+            return;
+        }
+        let mut next = pin.clone();
+        next.control_fp = fp.clone();
+        next.control_next_fp = None;
+        match save_pin(&self.dir, &next) {
+            Ok(()) => {
+                self.pins.set([fp.clone()]);
+                *pin = next;
+            }
+            Err(e) => eprintln!("control rotation: {e}"),
         }
     }
 }
@@ -122,7 +245,7 @@ pub async fn run<H: Host + 'static>(
     probe: Arc<dyn Probe>,
     clock: Arc<dyn Clock>,
 ) {
-    let NodeState { dir, me, control } = &cfg.state;
+    let NodeState { dir, me, control } = cfg.state;
     let node = Arc::new(
         Node::load(
             host,
@@ -148,14 +271,19 @@ pub async fn run<H: Host + 'static>(
     };
     let pins = Pins::new();
     pins.set(std::iter::once(control.control_fp.clone()).chain(control.control_next_fp.clone()));
-    let tls = client_config(me, pins, ALPN_NODE);
+    let mut me = Arc::new(me);
     let ctx = Arc::new(Ctx {
         node: node.clone(),
         roots: cfg.mount_roots.clone(),
         every: cfg.heartbeat,
         seq: AtomicU64::new(0),
-        key_created: Identity::created_at(dir, KEY_STEM),
+        key_created: Identity::created_at(&dir, KEY_STEM).into(),
         dir: dir.clone(),
+        node_name: control.node.clone(),
+        pins: pins.clone(),
+        control: Mutex::new(control.clone()),
+        acked: Mutex::new(None),
+        redial: Notify::new(),
         unpaired: Notify::new(),
         gone: Default::default(),
         svc_timeout: cfg.svc_timeout,
@@ -165,26 +293,40 @@ pub async fn run<H: Host + 'static>(
     let connect = async {
         let mut wait = cfg.backoff_min;
         loop {
-            match dial(
-                &control.control,
-                tls.clone(),
-                router.clone(),
-                &Limits::default(),
-            )
-            .await
-            {
-                Ok(served) => {
+            let next = lock(&ctx.acked).clone();
+            let tls = client_config(next.as_ref().unwrap_or(&me), pins.clone(), ALPN_NODE);
+            match dial(&control.control, tls, router.clone(), &Limits::default()).await {
+                Ok(mut served) => {
                     let up = Instant::now();
                     eprintln!("connected to {}", control.control);
-                    if let Err(e) = served.await {
-                        eprintln!("tunnel ended: {e}");
+                    if let Some(next) = next {
+                        ctx.promote(&next);
+                        me = next;
+                        eprintln!("rotated to {}", me.fingerprint());
+                    }
+                    ctx.control_seen(served.control_fp());
+                    tokio::select! {
+                        r = &mut served => if let Err(e) = r {
+                            eprintln!("tunnel ended: {e}");
+                        },
+                        // A rotation was acknowledged: let the reply out, then redial.
+                        () = ctx.redial.notified() => {
+                            let _ = tokio::time::timeout(Duration::from_millis(200), &mut served).await;
+                        }
                     }
                     node.drop_leases();
                     if up.elapsed() > cfg.backoff_min {
                         wait = cfg.backoff_min;
                     }
                 }
-                Err(e) => eprintln!("cannot reach {}: {e}", control.control),
+                Err(e) => {
+                    eprintln!("cannot reach {}: {e}", control.control);
+                    if next.is_some() {
+                        // Maybe the control did not keep the new key: dial on the
+                        // old one and announce again.
+                        *lock(&ctx.acked) = None;
+                    }
+                }
             }
             tokio::time::sleep(jitter(wait)).await;
             wait = (wait * 2).min(cfg.backoff_max);

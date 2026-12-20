@@ -82,13 +82,21 @@ pub struct ApplyEvent {
 #[serde(transparent)]
 pub struct Leases(pub BTreeMap<DeploymentName, u32>);
 
-/// `POST /node/v1/rotate`: rotate the node's key now, and/or the control's
-/// next key the node should pin beside the current one.
+/// `POST /node/v1/rotate`, any combination of:
+/// - `rotate_node`: make a new node key now and announce it (`rotate` event);
+/// - `control_next_fp`: pin the control's next key beside the current one
+///   until the node meets it in a handshake, then drop the old one;
+/// - `node_next_fp`: the control stored this announced key as the node's next;
+///   the node reconnects on it (409 when it is not the key the node announced).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RotateRequest {
+    #[serde(default)]
     pub rotate_node: bool,
+    #[serde(default)]
     pub control_next_fp: Option<Fingerprint>,
+    #[serde(default)]
+    pub node_next_fp: Option<Fingerprint>,
 }
 
 /// One SSE event on `GET /node/v1/events`: the SSE name is `event`, the JSON

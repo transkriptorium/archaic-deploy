@@ -2,7 +2,7 @@
 
 Starts, configures and watches the model servers that archaic-recipes need: a vLLM server, a layout detector, PERO text recognition and an optional table-structure service. You declare them in one YAML file; archaic-deploy checks that they fit on the GPU, starts them as containers, waits until they answer, restarts the ones that die and stops the idle ones.
 
-Version 0.2.0. Licence: PolyForm Noncommercial 1.0.0, see [Licence](#licence).
+Version 0.3.0. Licence: PolyForm Noncommercial 1.0.0, see [Licence](#licence).
 
 ## Quick start
 
@@ -141,6 +141,8 @@ The node enforces its policy on every container start, whatever asked for it. It
 - Every container joins the node's own bridge network `archaic-deploy-node`, which has `com.docker.network.bridge.enable_icc=false`. Containers cannot reach each other. Known limit: `enable_icc=false` does not block traffic from a container to the host (through the bridge gateway, which reaches services listening on `0.0.0.0`), to the LAN or to metadata addresses. Block that with host firewall rules (`DOCKER-USER`) for the network's subnet, as the rollout runbook does.
 
 The node takes plans only over its tunnel to the paired control, one phase at a time (a second gets 409). It checks the whole desired set against the policy before touching anything, takes its fleet from `control.json` and its live and foreign containers from the local Docker, pulls every image by digest (each pull gives up after `--pull-timeout-secs`, 1800 by default, and reconciling goes on meanwhile), and keeps the last accepted set in `desired.json`. While a phase changes containers, crash-restart waits for it, at most the start timeout (1200 s by default); start and stop get 409 only while a phase runs. After a restart it adopts the running containers whose spec hash matches, without restarting them. While the control is unreachable it keeps its services, restarts crashed ones per their policy and accepts no plan; the control's leases hold off idle-stop and are dropped when the tunnel ends.
+
+Keys rotate both ways. `archaic-deploy-node rotate`, a request from the control or a node key older than 365 days makes a next key (mode 600) that the node announces and moves to once the control acknowledges it and a reconnect on it succeeds; the old key is then deleted, and a failed switch leaves the old key working. The control's next key is pinned beside the current one until the node meets it in a handshake. The node image is `crates/node/Dockerfile`; run it on the host network with every mount root at its host path. Pairing, the container, the systemd unit (`RestartPreventExitStatus=3`, the exit code after the control unpaired the node) and the rotation protocol are in [docs/node.md](docs/node.md).
 
 ## Server
 

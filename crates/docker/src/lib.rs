@@ -311,6 +311,10 @@ impl ContainerRuntime for DockerRuntime {
                 .unwrap_or_default();
             let id = ContainerId(id);
             let state = self.state(&id).await?;
+            let published = c.ports.as_ref().and_then(|p| {
+                p.iter()
+                    .find_map(|p| Some((p.public_port?, p.ip.as_deref()?.parse().ok())))
+            });
             out.push(ManagedContainer {
                 name,
                 id,
@@ -318,10 +322,8 @@ impl ContainerRuntime for DockerRuntime {
                 state,
                 labels,
                 image: c.image.unwrap_or_default(),
-                port: c
-                    .ports
-                    .as_ref()
-                    .and_then(|p| p.iter().find_map(|p| p.public_port)),
+                port: published.map(|p| p.0),
+                port_ip: published.and_then(|p| p.1),
             });
         }
         Ok(out)

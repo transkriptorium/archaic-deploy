@@ -96,7 +96,17 @@ pub enum TunnelError {
 
 /// The node's end of the tunnel: serves the node API until the connection
 /// ends. Dropping it closes the connection.
-pub struct Served(Pin<Box<dyn Future<Output = Result<(), hyper::Error>> + Send>>);
+pub struct Served(
+    Pin<Box<dyn Future<Output = Result<(), hyper::Error>> + Send>>,
+    Fingerprint,
+);
+
+impl Served {
+    /// The key the control proved it holds in this handshake.
+    pub fn control_fp(&self) -> &Fingerprint {
+        &self.1
+    }
+}
 
 impl Future for Served {
     type Output = Result<(), TunnelError>;
@@ -126,6 +136,8 @@ pub async fn dial(
         if tls.get_ref().1.alpn_protocol() != Some(ALPN_NODE) {
             return Err(TunnelError::NotNodeAlpn);
         }
+        // The pinned client config always has a verified server certificate here.
+        let fp = peer_fingerprint(tls.get_ref().1).ok_or(TunnelError::NotNodeAlpn)?;
         let (mut send, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls)).await?;
         // Ends once the IO is handed to the upgrade, or when `send` is dropped.
         tokio::spawn(conn.with_upgrades());
@@ -139,9 +151,9 @@ pub async fn dial(
         if res.status() != StatusCode::SWITCHING_PROTOCOLS {
             return Err(TunnelError::Refused(res.status()));
         }
-        Ok(hyper::upgrade::on(res).await?)
+        Ok((hyper::upgrade::on(res).await?, fp))
     };
-    let io = tokio::time::timeout(HANDSHAKE_TIMEOUT, upgrade)
+    let (io, fp) = tokio::time::timeout(HANDSHAKE_TIMEOUT, upgrade)
         .await
         .map_err(|_| TunnelError::TimedOut(HANDSHAKE_TIMEOUT))??;
 
@@ -166,7 +178,7 @@ pub async fn dial(
         .keep_alive_interval(l.ping_every)
         .keep_alive_timeout(l.ping_timeout)
         .serve_connection(io, svc);
-    Ok(Served(Box::pin(conn)))
+    Ok(Served(Box::pin(conn), fp))
 }
 
 fn status(s: StatusCode) -> Response<Body> {

@@ -76,6 +76,7 @@ fn applied() -> Vec<ManagedContainer> {
                 labels: spec.labels,
                 image: spec.image,
                 port: Some(dep.placement.port.into_inner()),
+                port_ip: None,
             }
         })
         .collect()
@@ -258,6 +259,7 @@ async fn foreign_container_is_listed() {
         labels: BTreeMap::from([("archaic-deploy.fleet".into(), "other".into())]),
         image: "x".into(),
         port: Some(9999),
+        port_ip: None,
     });
     let (code, out, _) = plan(&[], Some(hosts(Fake(Ok(c), vec![])))).await;
     assert_eq!(code, 0);

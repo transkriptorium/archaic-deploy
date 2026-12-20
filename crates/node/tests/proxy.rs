@@ -48,6 +48,7 @@ fn running(d: &Deployment, fleet: &str) -> ManagedContainer {
         labels: spec.labels.into_iter().collect(),
         image: spec.image,
         port: Some(d.placement.port.into_inner()),
+        port_ip: Some(std::net::Ipv4Addr::LOCALHOST.into()),
     }
 }
 
@@ -317,6 +318,29 @@ async fn svc_proxy_reaches_only_the_port_the_owned_container_published() {
         true,
         |_| {},
         |c| c.port = Some(port ^ 1),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        fetch(&r, "/svc/kraken/x").await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    done(r);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn svc_proxy_refuses_an_adopted_container_published_off_loopback() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let port = backend(hits.clone()).await;
+    // Adopted, not started: the policy never saw its bind, the proxy checks it.
+    let r = rig_with(
+        "proxy-ip",
+        port,
+        "fleet-a",
+        true,
+        |_| {},
+        |c| c.port_ip = Some("10.0.0.5".parse().unwrap()),
     )
     .await;
     tokio::time::sleep(Duration::from_millis(300)).await;
