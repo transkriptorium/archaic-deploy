@@ -38,7 +38,9 @@ The node drives the host's Docker daemon through its socket, so every path it na
 
 - Mount every `--allow-mount-root` and `--allow-rw-root` into the node container at the same path as on the host (`-v /srv/models:/srv/models:ro`, `-v /srv/work:/srv/work`). The node checks mounts, creates the writable per-deployment directories and measures free disk on those paths, and the daemon mounts the same paths into the services.
 - Use the host network (`--network host`). Services publish on the host's `127.0.0.1`, and the node reaches them there for readiness and `/svc`.
-- Give it the GPUs (`--gpus all`) so the NVIDIA container toolkit mounts the driver library. Without it the node reports no cards.
+- Give it the GPUs (`--gpus all`) so the NVIDIA container toolkit mounts the driver library. Without it the node reports no cards. On a CPU-only host drop `--gpus all`: it fails where the NVIDIA runtime is not installed.
+
+The image runs as root because it drives the Docker socket, which is root-equivalent anyway.
 
 The state directory is a host directory mounted at the same path. Run `pair`, `unpair` and `rotate` with the same mounts (`rotate` can also run through `docker exec` in the running node container).
 
@@ -52,6 +54,8 @@ After=docker.service network-online.target
 Wants=network-online.target
 
 [Service]
+# A container left by a crash that skipped --rm would make docker run fail.
+ExecStartPre=-/usr/bin/docker rm -f archaic-deploy-node
 ExecStart=/usr/bin/docker run --rm --name archaic-deploy-node --network host --gpus all \
   -v /var/run/docker.sock:/var/run/docker.sock \
   -v /var/lib/archaic-deploy-node:/var/lib/archaic-deploy-node \
@@ -99,14 +103,18 @@ next key sha256:6f0c...; the running node announces it to the control
 3. The control acknowledges with `POST /node/v1/rotate {"node_next_fp": "<the announced fingerprint>"}`. A fingerprint that is not the node's pending next key gets 409 and changes nothing.
 4. The node answers 204, drops the tunnel and dials on the next key.
 5. When that dial succeeds, `next.*` replaces `node.*` and the old key is gone. If it fails, the node dials on its old key again and announces the next key again.
+6. Whenever a dial on the current key fails while `next.key` is on disk, the next dial tries that key (only the node's own file: mode 600, same owner as `node.key`). So a node whose next key the control already promoted reconnects on it even if the node restarted or the 101 was lost before its own switch.
+
+Key age is the modification time of `node.key`: copy a state directory with `cp -p` or the yearly rotation starts over.
 
 ### Control key
 
-`POST /node/v1/rotate {"control_next_fp": "<fingerprint>"}` pins the control's next key beside the current one in `control.json`. The node accepts both until the first handshake in which the control presents the next key; from then on the next key is the only pin.
+`POST /node/v1/rotate {"control_next_fp": "<fingerprint>"}` pins the control's next key beside the current one in `control.json`. The node accepts both until the first handshake in which the control presents the next key; from then on the next key is the only pin. There is no expiry on the node: until the control presents the next key, both stay pinned.
 
 ### What the control does
 
 - On a `rotate` event, refuse a `node_next_fp` that is already pinned anywhere: another node's current or next key, this node's current key, or the control's own. Do not acknowledge a refused key, and record the refusal. The node keeps announcing it, which is harmless.
+- The same node re-announcing the next key already stored for it (after a failed switch) is acknowledged again: storing it is idempotent.
 - Otherwise store it as the node's next key with an expiry, accept connections on either key, then acknowledge.
 - The first connection on the next key makes it the node's current key and drops the old one. Clear a next key that expires unused; the node then falls back to its old key and announces again.
 - For a control rotation, send `control_next_fp` to every paired node and switch the listener to the new key only after each one acknowledged (204).

@@ -292,3 +292,27 @@ async fn a_crash_inside_the_promotion_is_finished_on_load() {
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[tokio::test]
+async fn a_node_restarted_after_the_control_promoted_its_next_key_reconnects_on_it() {
+    let c = control().await;
+    let dir = temp_dir("rotate-promoted");
+    let old = paired_state(&dir, &c).fingerprint();
+    // The control stored and promoted the next key, then the node died before
+    // its own promotion (or the 101 was lost): node.key and next.key both on disk.
+    let next = archaic_deploy_node::rotate(&dir).unwrap();
+    let node = start(&dir, 1);
+    // The control knows only the new key: the dial on the old one is refused...
+    assert!(accept_as(&c.listener, &c.id, &[&next]).await.is_err());
+    // ...and the node tries its own next key, and keeps it.
+    let (fp, _conn) = accept_as(&c.listener, &c.id, &[&next]).await.unwrap();
+    assert_eq!(fp, next);
+    until("node.key is the new key", || {
+        key_fp(&dir, "node").as_ref() == Some(&next)
+    })
+    .await;
+    assert!(!dir.join("next.key").exists());
+    assert_ne!(key_fp(&dir, "node"), Some(old));
+    node.abort();
+    std::fs::remove_dir_all(dir).unwrap();
+}

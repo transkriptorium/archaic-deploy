@@ -312,8 +312,9 @@ impl ContainerRuntime for DockerRuntime {
             let id = ContainerId(id);
             let state = self.state(&id).await?;
             let published = c.ports.as_ref().and_then(|p| {
-                p.iter()
-                    .find_map(|p| Some((p.public_port?, p.ip.as_deref()?.parse().ok())))
+                p.iter().find_map(|p| {
+                    Some((p.public_port?, p.ip.as_deref().and_then(|s| s.parse().ok())))
+                })
             });
             out.push(ManagedContainer {
                 name,

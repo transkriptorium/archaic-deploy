@@ -10,6 +10,7 @@ use archaic_deploy_core::types::HostName;
 use archaic_deploy_core::{Clock, Host, Probe, Timing};
 use archaic_deploy_fleet::wire::{Heartbeat, NodeEvent, RotateRequest};
 use archaic_deploy_fleet::{ALPN_NODE, Fingerprint, Identity, Limits, Pins, client_config, dial};
+use axum::http::StatusCode;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
@@ -17,6 +18,7 @@ use crate::apply::Node;
 use crate::hardware::hardware;
 use crate::owned::owned_containers;
 use crate::policy::PolicyHost;
+use crate::routes::Fail;
 use crate::state::{ControlPin, KEY_STEM, NEXT_STEM, NodeState, remove_next, save_pin};
 
 /// A node key this old rotates by itself.
@@ -159,26 +161,47 @@ impl Ctx {
         out
     }
 
+    /// Sets `gone` under the lock `rotate` writes under, so no rotation
+    /// writes state after an unpair deleted it.
+    pub(crate) fn set_gone(&self) {
+        let _pin = lock(&self.control);
+        self.gone.store(true, Ordering::SeqCst);
+    }
+
     /// The control's `POST /node/v1/rotate`. An acknowledgement must name the
     /// next key on disk; nothing changes when it does not.
-    pub(crate) fn rotate(&self, r: RotateRequest) -> Result<(), (bool, String)> {
+    pub(crate) fn rotate(&self, r: RotateRequest) -> Result<(), Fail> {
+        let mut pin = lock(&self.control);
+        if self.gone.load(Ordering::SeqCst) {
+            return Err(Fail(
+                StatusCode::GONE,
+                "unpaired",
+                "this node was unpaired".into(),
+            ));
+        }
+        let failed = |e: String| Fail(StatusCode::INTERNAL_SERVER_ERROR, "rotate", e);
         let acked = match &r.node_next_fp {
             None => None,
             Some(fp) => Some(
                 Identity::load(&self.dir, NEXT_STEM)
                     .ok()
                     .filter(|n| n.fingerprint() == *fp)
-                    .ok_or((true, format!("{fp} is not this node's next key")))?,
+                    .ok_or_else(|| {
+                        Fail(
+                            StatusCode::CONFLICT,
+                            "not_announced",
+                            format!("{fp} is not this node's next key"),
+                        )
+                    })?,
             ),
         };
         if r.rotate_node {
-            pending_next(&self.dir, &self.node_name).map_err(|e| (false, e))?;
+            pending_next(&self.dir, &self.node_name).map_err(failed)?;
         }
         if let Some(fp) = r.control_next_fp {
-            let mut pin = lock(&self.control);
             let mut next = pin.clone();
             next.control_next_fp = Some(fp);
-            save_pin(&self.dir, &next).map_err(|e| (false, e))?;
+            save_pin(&self.dir, &next).map_err(failed)?;
             self.pins.set(
                 [next.control_fp.clone()]
                     .into_iter()
@@ -188,9 +211,26 @@ impl Ctx {
         }
         if let Some(next) = acked {
             *lock(&self.acked) = Some(Arc::new(next));
-            self.redial.notify_one();
+            // Wakes only the tunnel up now: no permit is left for the next one.
+            self.redial.notify_waiters();
         }
         Ok(())
+    }
+
+    /// The next key this node made itself, for a dial after the current key
+    /// failed: the control may have promoted it already (a failed promote
+    /// write, a crash before it, or a lost 101). Only `next.key` from the
+    /// state directory, mode 0600 (`Identity::load`) and owned like `node.key`.
+    fn own_next(&self, me: &Identity) -> Option<Arc<Identity>> {
+        use std::os::unix::fs::MetadataExt;
+        let uid = |f: &str| {
+            std::fs::symlink_metadata(self.dir.join(f))
+                .ok()
+                .map(|m| m.uid())
+        };
+        let owned = uid("next.key").is_some() && uid("next.key") == uid("node.key");
+        let next = Identity::load(&self.dir, NEXT_STEM).ok()?;
+        (owned && next.fingerprint() != me.fingerprint()).then(|| Arc::new(next))
     }
 
     /// After a dial on `next` succeeded: it becomes `node.key`, and the old key is gone.
@@ -292,8 +332,11 @@ pub async fn run<H: Host + 'static>(
     let router = crate::routes::router(ctx.clone());
     let connect = async {
         let mut wait = cfg.backoff_min;
+        // The last dial, on the current key, failed: try the pending next key.
+        let mut try_next = false;
         loop {
-            let next = lock(&ctx.acked).clone();
+            let acked = lock(&ctx.acked).clone();
+            let next = acked.or_else(|| try_next.then(|| ctx.own_next(&me)).flatten());
             let tls = client_config(next.as_ref().unwrap_or(&me), pins.clone(), ALPN_NODE);
             match dial(&control.control, tls, router.clone(), &Limits::default()).await {
                 Ok(mut served) => {
@@ -326,6 +369,7 @@ pub async fn run<H: Host + 'static>(
                         // old one and announce again.
                         *lock(&ctx.acked) = None;
                     }
+                    try_next = next.is_none();
                 }
             }
             tokio::time::sleep(jitter(wait)).await;
