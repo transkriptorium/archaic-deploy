@@ -4,7 +4,7 @@ use std::os::unix::fs::PermissionsExt;
 
 use archaic_deploy_fleet::{Fingerprint, Secret};
 use archaic_deploy_node::{NodeState, pair};
-use support::{control, temp_dir};
+use support::{control, paired_state, temp_dir};
 
 #[tokio::test]
 async fn pair_writes_the_control_pin_and_a_private_key() {
@@ -86,4 +86,24 @@ fn registry_auth_file_readable_by_group_is_refused() {
         "user:pw"
     );
     std::fs::remove_file(p).unwrap();
+}
+
+#[tokio::test]
+async fn unpair_stop_stops_only_this_fleets_containers() {
+    let c = control().await;
+    let dir = temp_dir("unpair");
+    paired_state(&dir, &c);
+    let host = support::FakeHost::default();
+    archaic_deploy_node::unpair(&dir, Some(&host))
+        .await
+        .unwrap();
+    assert_eq!(*host.stopped.lock().unwrap(), ["mine"]);
+    assert!(!dir.join("control.json").exists() && !dir.join("node.key").exists());
+    // Without a pin there is no fleet to stop for: refuse, stop nothing.
+    let e = archaic_deploy_node::unpair(&dir, Some(&host))
+        .await
+        .unwrap_err();
+    assert!(e.contains("not paired"), "{e}");
+    assert_eq!(host.stopped.lock().unwrap().len(), 1);
+    std::fs::remove_dir_all(dir).unwrap();
 }

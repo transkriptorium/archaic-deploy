@@ -126,15 +126,36 @@ pub fn temp_dir(name: &str) -> std::path::PathBuf {
     d
 }
 
-pub struct FakeHost;
+/// Three containers: this fleet's, an agent-managed one (no fleet label) and
+/// another fleet's. `stopped` records what the node stopped.
+#[derive(Default)]
+pub struct FakeHost {
+    pub stopped: std::sync::Mutex<Vec<String>>,
+}
+
+pub fn container(id: &str, fleet: Option<&str>) -> ManagedContainer {
+    ManagedContainer {
+        id: ContainerId(id.into()),
+        deployment: archaic_deploy_core::DeploymentName::try_new(id.to_string()).unwrap(),
+        name: id.into(),
+        state: ContainerState::Running,
+        labels: fleet
+            .map(|f| (archaic_deploy_core::LABEL_FLEET.to_string(), f.to_string()))
+            .into_iter()
+            .collect(),
+        image: String::new(),
+        port: None,
+    }
+}
 
 #[async_trait]
 impl ContainerRuntime for FakeHost {
     async fn start(&self, _: &ContainerSpec) -> Result<ContainerId, HostError> {
         unimplemented!()
     }
-    async fn stop(&self, _: &ContainerId) -> Result<(), HostError> {
-        unimplemented!()
+    async fn stop(&self, id: &ContainerId) -> Result<(), HostError> {
+        self.stopped.lock().unwrap().push(id.0.clone());
+        Ok(())
     }
     async fn state(&self, _: &ContainerId) -> Result<ContainerState, HostError> {
         unimplemented!()
@@ -143,7 +164,11 @@ impl ContainerRuntime for FakeHost {
         unimplemented!()
     }
     async fn list_managed(&self) -> Result<Vec<ManagedContainer>, HostError> {
-        Ok(vec![])
+        Ok(vec![
+            container("mine", Some("fleet-a")),
+            container("agent", None),
+            container("other", Some("fleet-b")),
+        ])
     }
 }
 
@@ -168,5 +193,5 @@ impl Clock for FixedClock {
 }
 
 pub fn host() -> Arc<FakeHost> {
-    Arc::new(FakeHost)
+    Arc::new(FakeHost::default())
 }

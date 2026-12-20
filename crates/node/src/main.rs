@@ -4,8 +4,7 @@ use std::sync::Arc;
 use archaic_deploy_agent::nvml::{Nvml, NvmlGpus};
 use archaic_deploy_core::{CombinedHost, ContainerRuntime, SystemClock};
 use archaic_deploy_docker::DockerRuntime;
-use archaic_deploy_node::state::{KEY_STEM, PIN_FILE};
-use archaic_deploy_node::{NodeState, OptionalGpus, RunCfg, pair, read_registry_auth, run};
+use archaic_deploy_node::{NodeState, OptionalGpus, RunCfg, pair, read_registry_auth, run, unpair};
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
@@ -93,24 +92,15 @@ async fn go(a: Args) -> Result<(), String> {
             run(cfg, Arc::new(host), Arc::new(SystemClock)).await;
         }
         Cmd::Unpair { state_dir, stop } => {
-            if stop {
-                let docker = DockerRuntime::connect_local().map_err(|e| e.to_string())?;
-                for c in docker.list_managed().await.map_err(|e| e.to_string())? {
-                    docker.stop(&c.id).await.map_err(|e| e.to_string())?;
-                }
-            }
-            for f in [
-                PIN_FILE.to_string(),
-                format!("{KEY_STEM}.key"),
-                format!("{KEY_STEM}.crt"),
-            ] {
-                match std::fs::remove_file(state_dir.join(&f)) {
-                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                        return Err(format!("{f}: {e}"));
-                    }
-                    _ => {}
-                }
-            }
+            let docker = stop
+                .then(DockerRuntime::connect_local)
+                .transpose()
+                .map_err(|e| e.to_string())?;
+            unpair(
+                &state_dir,
+                docker.as_ref().map(|d| d as &dyn ContainerRuntime),
+            )
+            .await?;
         }
         Cmd::Rotate => {
             return Err("rotate needs the control's rotation protocol, not built yet".into());

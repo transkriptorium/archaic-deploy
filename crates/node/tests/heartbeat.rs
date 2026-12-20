@@ -49,6 +49,8 @@ async fn heartbeats_arrive_on_the_interval_with_hardware() {
         assert_eq!(hb.seq, want);
         assert_eq!(hb.at, 1_000);
         assert_eq!(hb.hardware.gpus.len(), 1);
+        let ids: Vec<_> = hb.containers.iter().map(|c| c.id.0.as_str()).collect();
+        assert_eq!(ids, ["mine"], "only this fleet's containers are reported");
         assert!(hb.hardware.cpu_cores >= 1);
         let listed: Vec<_> = hb.hardware.disks.iter().map(|d| d.root.as_str()).collect();
         for r in &roots {

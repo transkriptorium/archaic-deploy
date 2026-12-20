@@ -1,11 +1,34 @@
 //! The node daemon: pairs with a control, dials out, heartbeats, reports hardware.
 
 pub mod hardware;
+pub mod owned;
 pub mod pair;
 pub mod run;
 pub mod state;
 
 pub use hardware::{OptionalGpus, hardware};
+pub use owned::{owned_containers, stop_owned};
 pub use pair::pair;
 pub use run::{RunCfg, run};
 pub use state::{ControlPin, NodeState, read_registry_auth};
+
+/// Forgets the control: with `stop`, first stops this fleet's containers (and
+/// only those); then deletes the pin, key and certificate.
+pub async fn unpair(
+    dir: &std::path::Path,
+    stop: Option<&dyn archaic_deploy_core::ContainerRuntime>,
+) -> Result<(), String> {
+    if let Some(host) = stop {
+        let state = NodeState::load(dir)?;
+        stop_owned(host, &state.control.fleet)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    for f in ["control.json", "node.key", "node.crt"] {
+        match std::fs::remove_file(dir.join(f)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("{f}: {e}")),
+            _ => {}
+        }
+    }
+    Ok(())
+}

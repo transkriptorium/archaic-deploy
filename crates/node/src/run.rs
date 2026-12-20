@@ -16,6 +16,7 @@ use axum::routing::get;
 use tokio::time::{Instant, MissedTickBehavior};
 
 use crate::hardware::hardware;
+use crate::owned::owned_containers;
 use crate::state::{KEY_STEM, NodeState};
 
 pub struct RunCfg {
@@ -48,6 +49,7 @@ struct Ctx {
     every: Duration,
     seq: AtomicU64,
     key_created: u64,
+    fleet: String,
 }
 
 impl Ctx {
@@ -57,10 +59,12 @@ impl Ctx {
             eprintln!("gpus: {e}");
             vec![]
         });
-        let containers = self.host.list_managed().await.unwrap_or_else(|e| {
-            eprintln!("containers: {e}");
-            vec![]
-        });
+        let containers = owned_containers(self.host.as_ref(), &self.fleet)
+            .await
+            .unwrap_or_else(|e| {
+                eprintln!("containers: {e}");
+                vec![]
+            });
         let roots = self.roots.clone();
         let hardware = tokio::task::spawn_blocking(move || hardware(&roots, &gpus))
             .await
@@ -108,6 +112,7 @@ pub async fn run(cfg: RunCfg, host: Arc<dyn Host>, clock: Arc<dyn Clock>) {
         roots: cfg.mount_roots.clone(),
         every: cfg.heartbeat,
         seq: AtomicU64::new(0),
+        fleet: control.fleet.clone(),
         key_created: Identity::created_at(dir, KEY_STEM),
     });
     let router = Router::new()
