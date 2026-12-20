@@ -41,7 +41,7 @@ fn guarded() -> (PolicyHost<FakeHost>, FakeHost) {
     let fake = FakeHost::default();
     let policy = AgentPolicy::for_node("reg.test", vec![ro("")], vec![rw("")]).unwrap();
     (
-        PolicyHost::new(fake.clone(), policy, "fleet-a".into()),
+        PolicyHost::new(fake.clone(), policy, "fleet-a".into()).unwrap(),
         fake,
     )
 }
@@ -387,4 +387,46 @@ fn a_wire_body_naming_live_foreign_or_fleet_is_refused() {
             "{key} was accepted"
         );
     }
+}
+
+#[test]
+fn policy_host_takes_only_a_node_policy() {
+    let agent = AgentPolicy::new(vec!["reg.test/archaic/".into()], vec![]).unwrap();
+    assert!(PolicyHost::new(FakeHost::default(), agent, "fleet-a".into()).is_err());
+}
+
+#[tokio::test]
+async fn a_refused_start_leaves_no_writable_dir_behind() {
+    let (host, fake) = guarded();
+    let rw_mount = |dep: &str| Mount {
+        host_path: rw(dep).to_string_lossy().into_owned(),
+        container_path: "/work".into(),
+        read_only: false,
+    };
+    // Refused by a later mount, after the writable one was made.
+    let mut s = good();
+    s.name = "archaic-deploy-fresh".into();
+    s.labels.insert(LABEL_DEPLOYMENT.into(), "fresh".into());
+    s.mounts = vec![
+        rw_mount("fresh"),
+        Mount {
+            host_path: ro("link").to_string_lossy().into_owned(),
+            container_path: "/etc2".into(),
+            read_only: true,
+        },
+    ];
+    assert!(host.start(&s).await.is_err());
+    assert!(!rw("fresh").exists());
+    // Refused after the check: the name belongs to another fleet's container.
+    let mut s = good();
+    s.name = "archaic-deploy-other".into();
+    s.labels.insert(LABEL_DEPLOYMENT.into(), "other".into());
+    s.mounts = vec![rw_mount("other")];
+    assert!(host.start(&s).await.is_err());
+    assert!(!rw("other").exists());
+    // A dir that was there before a refusal stays: a running container may mount it.
+    std::fs::create_dir_all(rw("other")).unwrap();
+    assert!(host.start(&s).await.is_err());
+    assert!(rw("other").is_dir());
+    assert!(fake.calls.lock().unwrap().is_empty());
 }

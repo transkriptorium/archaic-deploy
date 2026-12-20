@@ -59,6 +59,9 @@ pub struct NodeApply {
     pub actor: String,
     pub phase: Phase,
     pub items: Vec<PlanItem>,
+    /// This node's whole desired set once the plan is done, in both phases.
+    /// Until a phase stops something, the node keeps supervising it; an item
+    /// the phase left alone (skipped) keeps its old declaration.
     pub deployments: Vec<Deployment>,
     pub allow_moves: bool,
     pub force_leases: bool,

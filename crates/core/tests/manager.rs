@@ -536,6 +536,19 @@ async fn a_container_on_the_wrong_host_is_not_adopted() {
 }
 
 #[tokio::test]
+async fn a_container_of_another_spec_hash_is_not_adopted() {
+    let r = rig();
+    r.host.add_container("abc", "qwen", ContainerState::Running);
+    r.host
+        .set_container_label("abc", LABEL_SPEC_HASH, "another-spec");
+    r.mgr
+        .adopt(&file(&[yaml("qwen", 8300, "here", "on_demand")]))
+        .await
+        .unwrap();
+    assert_eq!(state(&r, "qwen"), State::Pending);
+}
+
+#[tokio::test]
 async fn a_cancelled_launch_does_not_wedge_the_deployment() {
     let r = rig();
     r.mgr

@@ -1,0 +1,150 @@
+//! The node API the control calls inside the tunnel. Nothing here listens on
+//! a socket of its own: `run` serves this router only over the paired tunnel.
+
+use std::convert::Infallible;
+use std::sync::Arc;
+
+use archaic_deploy_core::{DeploymentName, HostError, ManagerError, Status};
+use archaic_deploy_fleet::wire::{Leases, NodeApply, NodeEvent};
+use axum::extract::rejection::QueryRejection;
+use axum::extract::{Path, Query, State};
+use axum::http::{StatusCode, header};
+use axum::response::sse::{KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post, put};
+use axum::{Json, Router};
+use futures_util::StreamExt;
+use serde::Deserialize;
+use serde_json::json;
+use tokio::sync::broadcast::error::RecvError;
+use tokio::time::MissedTickBehavior;
+
+use crate::apply::Refusal;
+use crate::run::Ctx;
+
+/// As the agent: a larger tail is cut to this.
+const MAX_TAIL: usize = 10_000;
+
+struct Fail(StatusCode, &'static str, String);
+
+impl IntoResponse for Fail {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({"error": self.2, "code": self.1}))).into_response()
+    }
+}
+
+fn busy() -> Fail {
+    Fail(
+        StatusCode::CONFLICT,
+        "applying",
+        "a plan phase is running".into(),
+    )
+}
+
+impl From<ManagerError> for Fail {
+    fn from(e: ManagerError) -> Self {
+        let (s, c) = match &e {
+            ManagerError::UnknownDeployment(_) => (StatusCode::NOT_FOUND, "unknown_deployment"),
+            ManagerError::BadState(..) | ManagerError::Fit(_) => {
+                (StatusCode::CONFLICT, "bad_state")
+            }
+            ManagerError::Host(HostError::Refused(_)) => (StatusCode::FORBIDDEN, "refused"),
+            ManagerError::Host(HostError::Unreachable(_)) => {
+                (StatusCode::BAD_GATEWAY, "host_unreachable")
+            }
+            _ => (StatusCode::INTERNAL_SERVER_ERROR, "host_error"),
+        };
+        Self(s, c, e.to_string())
+    }
+}
+
+fn name(raw: String) -> Result<DeploymentName, Fail> {
+    DeploymentName::try_new(raw.as_str()).map_err(|_| {
+        Fail(
+            StatusCode::NOT_FOUND,
+            "unknown_deployment",
+            format!("unknown deployment {raw}"),
+        )
+    })
+}
+
+pub(crate) fn router(ctx: Arc<Ctx>) -> Router {
+    Router::new()
+        .route("/node/v1/events", get(events))
+        .route("/node/v1/desired", put(desired))
+        .route("/node/v1/leases", put(leases))
+        .route("/node/v1/deployments/{name}/start", post(start))
+        .route("/node/v1/deployments/{name}/stop", post(stop))
+        .route("/node/v1/deployments/{name}/logs", get(logs))
+        .with_state(ctx)
+}
+
+/// Heartbeats on the interval, and each apply step as it happens.
+async fn events(State(ctx): State<Arc<Ctx>>) -> impl IntoResponse {
+    let rx = ctx.node.subscribe();
+    let mut tick = tokio::time::interval(ctx.every);
+    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let beats = futures_util::stream::unfold((ctx, tick), |(ctx, mut tick)| async move {
+        tick.tick().await;
+        let ev = NodeEvent::Heartbeat(ctx.heartbeat().await);
+        Some((ev, (ctx, tick)))
+    });
+    let applies = futures_util::stream::unfold(rx, |mut rx| async move {
+        loop {
+            match rx.recv().await {
+                Ok(ev) => return Some((ev, rx)),
+                Err(RecvError::Lagged(n)) => eprintln!("events: {n} apply steps dropped"),
+                Err(RecvError::Closed) => return None,
+            }
+        }
+    });
+    let s = futures_util::stream::select(beats, applies).map(|e| Ok::<_, Infallible>(e.sse()));
+    Sse::new(s).keep_alive(KeepAlive::default())
+}
+
+async fn desired(State(ctx): State<Arc<Ctx>>, Json(a): Json<NodeApply>) -> Response {
+    match ctx.node.desired(a).await {
+        Ok(()) => StatusCode::ACCEPTED.into_response(),
+        Err(Refusal::Busy) => busy().into_response(),
+        Err(Refusal::Refused(why)) => {
+            Fail(StatusCode::UNPROCESSABLE_ENTITY, "refused", why).into_response()
+        }
+    }
+}
+
+async fn leases(State(ctx): State<Arc<Ctx>>, Json(l): Json<Leases>) -> StatusCode {
+    ctx.node.set_leases(&l);
+    StatusCode::NO_CONTENT
+}
+
+async fn start(State(ctx): State<Arc<Ctx>>, Path(n): Path<String>) -> Result<Json<Status>, Fail> {
+    let n = name(n)?;
+    let _g = ctx.node.try_busy().ok_or_else(busy)?;
+    Ok(Json(ctx.node.manager().start(&n).await?))
+}
+
+async fn stop(State(ctx): State<Arc<Ctx>>, Path(n): Path<String>) -> Result<Json<Status>, Fail> {
+    let n = name(n)?;
+    let _g = ctx.node.try_busy().ok_or_else(busy)?;
+    Ok(Json(ctx.node.manager().stop(&n).await?))
+}
+
+#[derive(Deserialize)]
+struct LogQuery {
+    tail: Option<usize>,
+}
+
+async fn logs(
+    State(ctx): State<Arc<Ctx>>,
+    Path(n): Path<String>,
+    q: Result<Query<LogQuery>, QueryRejection>,
+) -> Result<Response, Fail> {
+    let Query(q) = q.map_err(|e| Fail(StatusCode::BAD_REQUEST, "bad_request", e.body_text()))?;
+    let tail = q.tail.unwrap_or(100).min(MAX_TAIL);
+    let lines = ctx.node.manager().logs(&name(n)?, tail).await?;
+    Ok((
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        lines.join("\n"),
+    )
+        .into_response())
+}

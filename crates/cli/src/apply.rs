@@ -32,6 +32,7 @@ fn line(s: &ApplyStep) -> Option<String> {
         }
         StepOutcome::Skipped(w) => format!("skipped {n}: {w}"),
         StepOutcome::Failed(Fail::Down(e)) => format!("{n} is down: {e}"),
+        StepOutcome::Failed(Fail::NotStarted(e)) => format!("{n} was left as it was: {e}"),
         StepOutcome::Failed(Fail::DownUnlessReady) => {
             format!("{n} is down unless it reported ready above")
         }

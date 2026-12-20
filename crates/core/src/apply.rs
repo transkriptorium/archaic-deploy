@@ -57,6 +57,8 @@ pub enum Fail {
     Down(String),
     /// The replacements were not ready in time; this item stays down unless one reported ready.
     DownUnlessReady,
+    /// The apply stopped before this item was touched; what ran before still runs.
+    NotStarted(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,12 +120,13 @@ impl StatusSource for Manager {
 }
 
 /// Polls until every target is ready or failed; true when all are ready. `sink` hears each state change.
+/// Generic over `sink`, so the future is `Send` exactly when the sink is.
 pub async fn wait_ready(
     src: &dyn StatusSource,
     names: &[String],
     poll: Duration,
     limit: Duration,
-    sink: &mut dyn FnMut(&str, State, Option<&str>),
+    sink: &mut impl FnMut(&str, State, Option<&str>),
 ) -> R<bool> {
     let deadline = tokio::time::Instant::now() + limit;
     let mut seen: BTreeMap<String, State> = BTreeMap::new();

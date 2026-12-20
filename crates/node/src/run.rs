@@ -6,15 +6,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use archaic_deploy_core::{Clock, Host};
-use archaic_deploy_fleet::wire::{Heartbeat, NodeEvent};
+use archaic_deploy_core::{Clock, Host, Probe, Timing};
+use archaic_deploy_fleet::wire::Heartbeat;
 use archaic_deploy_fleet::{ALPN_NODE, Identity, Limits, Pins, client_config, dial};
-use axum::Router;
-use axum::extract::State;
-use axum::response::sse::{KeepAlive, Sse};
-use axum::routing::get;
-use tokio::time::{Instant, MissedTickBehavior};
+use tokio::time::Instant;
 
+use crate::apply::Node;
 use crate::hardware::hardware;
 use crate::owned::owned_containers;
 use crate::policy::PolicyHost;
@@ -28,10 +25,17 @@ pub struct RunCfg {
     pub backoff_max: Duration,
     pub allow_registries: Vec<String>,
     pub mount_roots: Vec<PathBuf>,
+    /// The Manager's timing; `start_timeout_secs` also bounds an apply's wait for ready.
+    pub timing: Timing,
+    /// How often the Manager reconciles, control or not.
+    pub tick: Duration,
+    /// How often an apply polls for ready.
+    pub poll: Duration,
 }
 
 impl RunCfg {
     pub fn new(state: NodeState) -> RunCfg {
+        let timing = Timing::default();
         RunCfg {
             state,
             heartbeat: Duration::from_secs(5),
@@ -39,28 +43,30 @@ impl RunCfg {
             backoff_max: Duration::from_secs(60),
             allow_registries: vec![],
             mount_roots: vec![],
+            tick: Duration::from_secs(timing.tick_secs),
+            timing,
+            poll: Duration::from_secs(2),
         }
     }
 }
 
-struct Ctx {
-    host: Arc<dyn Host>,
-    clock: Arc<dyn Clock>,
+pub(crate) struct Ctx {
+    pub(crate) node: Arc<Node>,
     roots: Vec<PathBuf>,
-    every: Duration,
+    pub(crate) every: Duration,
     seq: AtomicU64,
     key_created: u64,
-    fleet: String,
 }
 
 impl Ctx {
-    async fn heartbeat(&self) -> Heartbeat {
+    pub(crate) async fn heartbeat(&self) -> Heartbeat {
+        let host = self.node.host();
         // A host that cannot answer reports nothing, and the beat still goes out.
-        let gpus = self.host.gpus().await.unwrap_or_else(|e| {
+        let gpus = host.gpus().await.unwrap_or_else(|e| {
             eprintln!("gpus: {e}");
             vec![]
         });
-        let containers = owned_containers(self.host.as_ref(), &self.fleet)
+        let containers = owned_containers(host.as_ref(), self.node.fleet())
             .await
             .unwrap_or_else(|e| {
                 eprintln!("containers: {e}");
@@ -70,28 +76,17 @@ impl Ctx {
         let hardware = tokio::task::spawn_blocking(move || hardware(&roots, &gpus))
             .await
             .expect("hardware probe");
-        let now = self.clock.now();
+        let now = self.node.now();
         Heartbeat {
             seq: self.seq.fetch_add(1, Ordering::Relaxed) + 1,
             at: now,
             hardware,
             containers,
-            statuses: vec![],
-            desired_plan: None,
+            statuses: self.node.manager().statuses(),
+            desired_plan: self.node.desired_plan(),
             key_age_days: (now.saturating_sub(self.key_created) / 86_400) as u32,
         }
     }
-}
-
-async fn events(State(ctx): State<Arc<Ctx>>) -> impl axum::response::IntoResponse {
-    let mut tick = tokio::time::interval(ctx.every);
-    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let s = futures_util::stream::unfold((ctx, tick), |(ctx, mut tick)| async move {
-        tick.tick().await;
-        let ev = NodeEvent::Heartbeat(ctx.heartbeat().await).sse();
-        Some((Ok::<_, std::convert::Infallible>(ev), (ctx, tick)))
-    });
-    Sse::new(s).keep_alive(KeepAlive::default())
 }
 
 /// `d` scaled by a random factor in 0.8..1.2.
@@ -100,49 +95,78 @@ fn jitter(d: Duration) -> Duration {
     d.mul_f64(0.8 + 0.4 * r)
 }
 
-/// Dials until the process ends. The wait starts at `backoff_min`, doubles per
-/// failed dial up to `backoff_max`, and restarts after a tunnel that came up.
-pub async fn run<H: Host + 'static>(cfg: RunCfg, host: Arc<PolicyHost<H>>, clock: Arc<dyn Clock>) {
-    let host: Arc<dyn Host> = host;
+/// Runs until the process ends. The node's Manager adopts `desired.json` and
+/// reconciles every `tick` whether or not the control answers, so services
+/// keep running and crashed ones restart per their policy. Meanwhile it dials:
+/// the wait starts at `backoff_min`, doubles per failed dial up to
+/// `backoff_max`, and restarts after a tunnel that came up. A tunnel that ends
+/// drops the control's leases.
+pub async fn run<H: Host + 'static>(
+    cfg: RunCfg,
+    host: Arc<PolicyHost<H>>,
+    probe: Arc<dyn Probe>,
+    clock: Arc<dyn Clock>,
+) {
     let NodeState { dir, me, control } = &cfg.state;
+    let node = Arc::new(
+        Node::load(
+            host,
+            control.node.clone(),
+            control.fleet.clone(),
+            dir.clone(),
+            probe,
+            clock,
+            cfg.timing.clone(),
+            cfg.poll,
+        )
+        .await,
+    );
+    let reconcile = {
+        let node = node.clone();
+        async move {
+            loop {
+                node.tick().await;
+                tokio::time::sleep(cfg.tick).await;
+            }
+        }
+    };
     let pins = Pins::new();
     pins.set(std::iter::once(control.control_fp.clone()).chain(control.control_next_fp.clone()));
     let tls = client_config(me, pins, ALPN_NODE);
-    let ctx = Arc::new(Ctx {
-        host,
-        clock,
+    let router = crate::routes::router(Arc::new(Ctx {
+        node: node.clone(),
         roots: cfg.mount_roots.clone(),
         every: cfg.heartbeat,
         seq: AtomicU64::new(0),
-        fleet: control.fleet.clone(),
         key_created: Identity::created_at(dir, KEY_STEM),
-    });
-    let router = Router::new()
-        .route("/node/v1/events", get(events))
-        .with_state(ctx);
-    let mut wait = cfg.backoff_min;
-    loop {
-        match dial(
-            &control.control,
-            tls.clone(),
-            router.clone(),
-            &Limits::default(),
-        )
-        .await
-        {
-            Ok(served) => {
-                let up = Instant::now();
-                eprintln!("connected to {}", control.control);
-                if let Err(e) = served.await {
-                    eprintln!("tunnel ended: {e}");
+    }));
+    let connect = async {
+        let mut wait = cfg.backoff_min;
+        loop {
+            match dial(
+                &control.control,
+                tls.clone(),
+                router.clone(),
+                &Limits::default(),
+            )
+            .await
+            {
+                Ok(served) => {
+                    let up = Instant::now();
+                    eprintln!("connected to {}", control.control);
+                    if let Err(e) = served.await {
+                        eprintln!("tunnel ended: {e}");
+                    }
+                    node.drop_leases();
+                    if up.elapsed() > cfg.backoff_min {
+                        wait = cfg.backoff_min;
+                    }
                 }
-                if up.elapsed() > cfg.backoff_min {
-                    wait = cfg.backoff_min;
-                }
+                Err(e) => eprintln!("cannot reach {}: {e}", control.control),
             }
-            Err(e) => eprintln!("cannot reach {}: {e}", control.control),
+            tokio::time::sleep(jitter(wait)).await;
+            wait = (wait * 2).min(cfg.backoff_max);
         }
-        tokio::time::sleep(jitter(wait)).await;
-        wait = (wait * 2).min(cfg.backoff_max);
-    }
+    };
+    tokio::join!(reconcile, connect);
 }

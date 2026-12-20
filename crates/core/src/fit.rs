@@ -72,6 +72,10 @@ pub fn requested_mib(d: &Deployment, gpu: &GpuInfo) -> u64 {
 
 /// Returns the MiB requested. Reads only the free figure; the holders are for the message.
 pub fn check_fit(d: &Deployment, gpus: &[GpuInfo]) -> Result<u64, FitError> {
+    // A CPU-only placement asks for no card, on a host that may have none.
+    if d.placement.cpu_only {
+        return Ok(0);
+    }
     let idx = d.placement.gpu;
     let gpu = gpus
         .iter()

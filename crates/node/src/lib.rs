@@ -1,12 +1,15 @@
 //! The node daemon: pairs with a control, dials out, heartbeats, reports hardware.
 
+pub mod apply;
 pub mod hardware;
 pub mod owned;
 pub mod pair;
 pub mod policy;
+pub mod routes;
 pub mod run;
 pub mod state;
 
+pub use apply::{DESIRED_FILE, Desired, Node, Refusal};
 pub use hardware::{OptionalGpus, hardware};
 pub use owned::{owned_containers, stop_owned};
 pub use pair::pair;

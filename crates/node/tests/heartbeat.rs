@@ -35,6 +35,7 @@ async fn heartbeats_arrive_on_the_interval_with_hardware() {
     let node = tokio::spawn(run(
         cfg(&dir, roots.clone()),
         policy_host(),
+        Arc::new(support::fake::SwitchProbe::up()),
         Arc::new(FixedClock(1_000)),
     ));
 
@@ -72,6 +73,7 @@ async fn reconnects_with_backoff_after_the_control_drops() {
     let node = tokio::spawn(run(
         cfg(&dir, vec![]),
         policy_host(),
+        Arc::new(support::fake::SwitchProbe::up()),
         Arc::new(FixedClock(1)),
     ));
 

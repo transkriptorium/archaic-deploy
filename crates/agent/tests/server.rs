@@ -597,3 +597,25 @@ fn node_roots_must_not_overlap() {
     assert!(AgentPolicy::for_node("reg.test", vec![a.join("inner")], vec![a.clone()]).is_err());
     assert!(AgentPolicy::for_node("reg.test", vec![], vec![a.clone(), a.join("inner")]).is_err());
 }
+
+#[test]
+fn node_roots_keep_off_kernel_and_docker_trees() {
+    for tree in ["/run", "/proc", "/sys", "/dev", "/var"] {
+        let err = AgentPolicy::for_node("reg.test", vec![tree.into()], vec![]).unwrap_err();
+        assert!(err.contains("overlaps"), "{tree}: {err}");
+        let err = AgentPolicy::for_node("reg.test", vec![], vec![tree.into()]).unwrap_err();
+        assert!(err.contains("overlaps"), "{tree}: {err}");
+    }
+    // Docker's real data root, wherever the daemon keeps it.
+    let r = root();
+    let p = node_policy();
+    assert!(
+        p.clone().keep_off(&r.join("docker")).is_err(),
+        "below a root"
+    );
+    assert!(
+        p.clone().keep_off(r.parent().unwrap()).is_err(),
+        "above a root"
+    );
+    assert!(p.keep_off(std::path::Path::new("/var/lib/docker")).is_ok());
+}

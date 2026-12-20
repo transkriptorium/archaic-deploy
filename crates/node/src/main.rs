@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use archaic_deploy_agent::AgentPolicy;
 use archaic_deploy_agent::nvml::{Nvml, NvmlGpus};
+use archaic_deploy_agent::{AgentPolicy, HttpProbe};
 use archaic_deploy_core::{CombinedHost, ContainerRuntime, SystemClock};
 use archaic_deploy_docker::DockerRuntime;
 use archaic_deploy_node::{
@@ -84,10 +84,12 @@ async fn go(a: Args) -> Result<(), String> {
             heartbeat_secs,
         } => {
             let state = NodeState::load(&state_dir)?;
-            let policy = AgentPolicy::for_node(&registry, mount_roots.clone(), rw_roots.clone())?;
             let mut docker = DockerRuntime::connect_local()
                 .map_err(|e| e.to_string())?
                 .with_network(NETWORK);
+            let data_root = docker.data_root().await.map_err(|e| e.to_string())?;
+            let policy = AgentPolicy::for_node(&registry, mount_roots.clone(), rw_roots.clone())?
+                .keep_off(&data_root)?;
             // Read now so a loose file stops the node before it dials.
             if let Some(auth) = registry_auth_file.as_deref().map(read_registry_auth) {
                 let auth = auth?;
@@ -104,12 +106,12 @@ async fn go(a: Args) -> Result<(), String> {
                 },
                 policy,
                 fleet,
-            ));
+            )?);
             let mut cfg = RunCfg::new(state);
             cfg.heartbeat = std::time::Duration::from_secs(heartbeat_secs.max(1));
             cfg.allow_registries = vec![registry];
             cfg.mount_roots = mount_roots.into_iter().chain(rw_roots).collect();
-            run(cfg, host, Arc::new(SystemClock)).await;
+            run(cfg, host, Arc::new(HttpProbe::new()), Arc::new(SystemClock)).await;
         }
         Cmd::Unpair { state_dir, stop } => {
             let docker = stop

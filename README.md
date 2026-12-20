@@ -136,8 +136,11 @@ The node enforces its policy on every container start, whatever asked for it. It
   - `--allow-mount-root` directories are read-only roots: anything inside them may be mounted, but only read-only.
   - `--allow-rw-root` directories hold the only writable mounts. Each one is exactly `<root>/<deployment>`, and the node creates it if it is missing.
   - No mount may lie inside a writable root other than its own directory, and roots may not nest.
+  - Roots may not hold, sit in or contain `/proc`, `/sys`, `/dev`, `/run` or Docker's data root (asked of the daemon at start).
   - So no container can write above any mount source, and the agent's intermediate-directory race is closed on a node.
 - Every container joins the node's own bridge network `archaic-deploy-node`, which has `com.docker.network.bridge.enable_icc=false`. Containers cannot reach each other. Known limit: `enable_icc=false` does not block traffic from a container to the host (through the bridge gateway, which reaches services listening on `0.0.0.0`), to the LAN or to metadata addresses. Block that with host firewall rules (`DOCKER-USER`) for the network's subnet, as the rollout runbook does.
+
+The node takes plans only over its tunnel to the paired control, one phase at a time (a second gets 409). It checks the whole desired set against the policy before touching anything, takes its fleet from `control.json` and its live and foreign containers from the local Docker, pulls every image by digest, and keeps the last accepted set in `desired.json`. After a restart it adopts the running containers whose spec hash matches, without restarting them. While the control is unreachable it keeps its services, restarts crashed ones per their policy and accepts no plan; the control's leases hold off idle-stop and are dropped when the tunnel ends.
 
 ## Server
 

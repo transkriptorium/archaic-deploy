@@ -1,7 +1,7 @@
 //! Shared fakes for the manager, server and CLI tests. Keep this API stable.
 //!
 //! - `FakeHost`: `new()`, `set_gpus`, `add_container(id, deployment, state)`,
-//!   `set_container_state(id, state)`, `set_logs(lines)`, `calls()`. The call log holds
+//!   `set_container_state(id, state)`, `set_container_label(id, key, value)`, `set_logs(lines)`, `calls()`. The call log holds
 //!   `"start <container name>"`, `"stop <id>"`, `"logs <id>"` and `"pull <image>"`, in order. A started container is
 //!   `c-<deployment>`; a stopped one is gone (`Missing`).
 //! - `FakeHost::set_down(bool)` makes gpus, list_managed and start fail; `set_stop_fails(bool)` makes stop fail.
@@ -54,6 +54,13 @@ impl FakeHost {
         for c in &mut self.0.lock().unwrap().containers {
             if c.id.0 == id {
                 c.state = state;
+            }
+        }
+    }
+    pub fn set_container_label(&self, id: &str, key: &str, value: &str) {
+        for c in &mut self.0.lock().unwrap().containers {
+            if c.id.0 == id {
+                c.labels.insert(key.into(), value.into());
             }
         }
     }

@@ -79,6 +79,14 @@ impl DockerRuntime {
         }
     }
 
+    /// Where the daemon keeps images and every container's writable layer.
+    pub async fn data_root(&self) -> Result<std::path::PathBuf, HostError> {
+        let info = self.docker.info().await.map_err(host_err)?;
+        info.docker_root_dir
+            .map(Into::into)
+            .ok_or_else(|| HostError::Other("docker info names no DockerRootDir".into()))
+    }
+
     pub fn with_network(mut self, name: impl Into<String>) -> Self {
         self.network = Some(name.into());
         self

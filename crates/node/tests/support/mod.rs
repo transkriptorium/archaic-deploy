@@ -1,6 +1,8 @@
 #![allow(dead_code)]
 //! A minimal control built on the fleet crate, and fakes for the host.
 
+pub mod fake;
+
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -217,9 +219,8 @@ pub fn host() -> Arc<FakeHost> {
 /// The fake behind the node's policy, as `run` requires.
 pub fn policy_host() -> Arc<archaic_deploy_node::PolicyHost<FakeHost>> {
     let policy = archaic_deploy_agent::AgentPolicy::for_node("reg.test", vec![], vec![]).unwrap();
-    Arc::new(archaic_deploy_node::PolicyHost::new(
-        FakeHost::default(),
-        policy,
-        "fleet-a".into(),
-    ))
+    Arc::new(
+        archaic_deploy_node::PolicyHost::new(FakeHost::default(), policy, "fleet-a".into())
+            .unwrap(),
+    )
 }

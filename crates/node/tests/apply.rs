@@ -1,0 +1,520 @@
+//! The node applies the control's phases from local state, through the paired
+//! tunnel only, and keeps its services when the control is gone.
+
+mod support;
+
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use archaic_deploy_agent::AgentPolicy;
+use archaic_deploy_core::{
+    Action, ApplyStep, ContainerId, ContainerState, Deployment, DeploymentName, HostName,
+    ManagedContainer, PlanItem, State, StepOutcome, Timing, container_spec,
+};
+use archaic_deploy_fleet::wire::{Heartbeat, NodeApply, NodeEvent, Phase};
+use archaic_deploy_fleet::{Limits, NodeConn, sse_events};
+use archaic_deploy_node::{DESIRED_FILE, Desired, NodeState, PolicyHost, RunCfg, run};
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use futures_util::{Stream, StreamExt};
+use support::fake::{FakeClock, FakeHost, SwitchProbe};
+use support::{control, paired_state, temp_dir};
+
+const DIGEST: &str = "a143c7e345f36a60c9eb5ac12a1cb1813f86b4039849706a19b14c74d44b9c60";
+const WAIT: Duration = Duration::from_secs(10);
+
+fn n(s: &str) -> DeploymentName {
+    DeploymentName::try_new(s).unwrap()
+}
+
+fn node1() -> HostName {
+    HostName::try_new("node1").unwrap()
+}
+
+/// A CPU service on node1, `always_on` or `on_demand` idle after one minute.
+fn dep(name: &str, port: u16, on_demand: bool) -> Deployment {
+    let policy = if on_demand {
+        serde_json::json!({"kind": "on_demand", "idle_stop_minutes": 1})
+    } else {
+        serde_json::json!("always_on")
+    };
+    serde_json::from_value(serde_json::json!({
+        "name": name,
+        "service": "kraken",
+        "image": format!("reg.test/archaic/deploy-kraken@sha256:{DIGEST}"),
+        "settings": {"gpu_memory_mib": 0},
+        "placement": {"host": "node1", "gpu": 0, "port": port, "bind": "127.0.0.1", "cpu_only": true},
+        "policy": policy,
+    }))
+    .unwrap()
+}
+
+/// A running container as this node started it from `d`.
+fn running(d: &Deployment, id: &str, fleet: &str) -> ManagedContainer {
+    let spec = container_spec(d, Some(fleet)).unwrap();
+    ManagedContainer {
+        id: ContainerId(id.into()),
+        deployment: d.name.clone(),
+        name: spec.name,
+        state: ContainerState::Running,
+        labels: spec.labels.into_iter().collect(),
+        image: spec.image,
+        port: Some(d.placement.port.into_inner()),
+    }
+}
+
+fn item(d: &str, action: Action, container: Option<&str>) -> PlanItem {
+    let to = (action != Action::Delete).then(|| dep(d, 8300, false).placement);
+    PlanItem {
+        name: n(d),
+        action,
+        host: node1(),
+        from: None,
+        to,
+        container: container.map(|c| ContainerId(c.into())),
+        leases: Some(0),
+        reason: String::new(),
+    }
+}
+
+fn apply(phase: Phase, items: Vec<PlanItem>, deployments: Vec<Deployment>) -> NodeApply {
+    NodeApply {
+        plan_id: "p1".into(),
+        plan_hash: "h".into(),
+        actor: "admin".into(),
+        phase,
+        items,
+        deployments,
+        allow_moves: false,
+        force_leases: false,
+    }
+}
+
+type Events = Pin<Box<dyn Stream<Item = NodeEvent> + Send>>;
+
+struct Rig {
+    fake: FakeHost,
+    probe: SwitchProbe,
+    clock: FakeClock,
+    dir: PathBuf,
+    rw: PathBuf,
+    node: tokio::task::JoinHandle<()>,
+}
+
+/// A paired node over `fake`, with `prep` run on its state dir first.
+/// `reachable: false` pairs it with a control that is no longer listening.
+async fn rig(
+    name: &str,
+    fake: FakeHost,
+    reachable: bool,
+    prep: impl FnOnce(&Path),
+) -> (
+    Rig,
+    Option<support::Control>,
+    archaic_deploy_fleet::Identity,
+) {
+    let c = control().await;
+    let dir = temp_dir(name);
+    let me = paired_state(&dir, &c);
+    let rw = dir.join("rw");
+    std::fs::create_dir_all(&rw).unwrap();
+    let rw = rw.canonicalize().unwrap();
+    prep(&dir);
+    let policy = AgentPolicy::for_node("reg.test", vec![], vec![rw.clone()]).unwrap();
+    let host = Arc::new(PolicyHost::new(fake.clone(), policy, "fleet-a".into()).unwrap());
+    let mut cfg = RunCfg::new(NodeState::load(&dir).unwrap());
+    cfg.heartbeat = Duration::from_millis(50);
+    cfg.backoff_min = Duration::from_millis(50);
+    cfg.backoff_max = Duration::from_millis(100);
+    cfg.tick = Duration::from_millis(20);
+    cfg.poll = Duration::from_millis(10);
+    cfg.timing = Timing {
+        start_timeout_secs: 3,
+        restart_delay_secs: 0,
+        ..Timing::default()
+    };
+    let (probe, clock) = (SwitchProbe::up(), FakeClock::new(1_000));
+    let node = tokio::spawn(run(
+        cfg,
+        host,
+        Arc::new(probe.clone()),
+        Arc::new(clock.clone()),
+    ));
+    let rig = Rig {
+        fake,
+        probe,
+        clock,
+        dir,
+        rw,
+        node,
+    };
+    (rig, reachable.then_some(c), me)
+}
+
+async fn connect(c: &support::Control, me: &archaic_deploy_fleet::Identity) -> (NodeConn, Events) {
+    let conn = c.node_conn(me, &Limits::default()).await;
+    let res = conn
+        .send(Request::get("/node/v1/events").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let evs = sse_events(res.into_body(), 1 << 20).map(|e| e.unwrap());
+    (conn, Box::pin(evs))
+}
+
+async fn send(conn: &NodeConn, method: &str, path: &str, body: serde_json::Value) -> StatusCode {
+    let req = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    conn.send(req).await.unwrap().status()
+}
+
+async fn put_desired(conn: &NodeConn, a: &NodeApply) -> StatusCode {
+    send(
+        conn,
+        "PUT",
+        "/node/v1/desired",
+        serde_json::to_value(a).unwrap(),
+    )
+    .await
+}
+
+/// Apply steps, Progress left out, until `last` names a final one.
+async fn steps_until(evs: &mut Events, last: impl Fn(&ApplyStep) -> bool) -> Vec<ApplyStep> {
+    let mut out = vec![];
+    tokio::time::timeout(WAIT, async {
+        while let Some(ev) = evs.next().await {
+            if let NodeEvent::Apply(a) = ev
+                && !matches!(a.step.outcome, StepOutcome::Progress { .. })
+            {
+                let done = last(&a.step);
+                out.push(a.step);
+                if done {
+                    return;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no final step in {out:?}"));
+    out
+}
+
+/// The first heartbeat that satisfies `ok`.
+async fn beat_where(evs: &mut Events, ok: impl Fn(&Heartbeat) -> bool) -> Heartbeat {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if let Some(NodeEvent::Heartbeat(hb)) = evs.next().await
+                && ok(&hb)
+            {
+                return hb;
+            }
+        }
+    })
+    .await
+    .expect("no such heartbeat")
+}
+
+fn state_of(hb: &Heartbeat, name: &str) -> Option<(State, u32)> {
+    hb.statuses
+        .iter()
+        .find(|s| s.name.as_ref() as &str == name)
+        .map(|s| (s.state, s.leases))
+}
+
+async fn eventually(what: &str, ok: impl Fn() -> bool) {
+    tokio::time::timeout(WAIT, async {
+        while !ok() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("never: {what}"));
+}
+
+fn write_desired(dir: &Path, deployments: Vec<Deployment>) {
+    let d = Desired {
+        plan_id: Some("p0".into()),
+        deployments,
+    };
+    std::fs::write(dir.join(DESIRED_FILE), serde_json::to_vec(&d).unwrap()).unwrap();
+}
+
+fn done(r: Rig) {
+    r.node.abort();
+    let _ = std::fs::remove_dir_all(r.dir);
+}
+
+#[tokio::test]
+async fn start_phase_pulls_then_starts_and_reports() {
+    let (r, c, me) = rig("apply-start", FakeHost::default(), true, |_| {}).await;
+    let (conn, mut evs) = connect(c.as_ref().unwrap(), &me).await;
+    let d = dep("kraken", 8300, false);
+    let a = apply(
+        Phase::Start,
+        vec![item("kraken", Action::Create, None)],
+        vec![d.clone()],
+    );
+    assert_eq!(put_desired(&conn, &a).await, StatusCode::ACCEPTED);
+    let steps = steps_until(&mut evs, |s| s.outcome == StepOutcome::Ready).await;
+    let outcomes: Vec<_> = steps.iter().map(|s| s.outcome.clone()).collect();
+    assert_eq!(outcomes, [StepOutcome::Started, StepOutcome::Ready]);
+    assert_eq!(steps[0].action, Action::Create);
+    assert_eq!(
+        r.fake.calls(),
+        [
+            format!("pull {}", d.image),
+            "start archaic-deploy-kraken".into()
+        ]
+    );
+    // The node now holds the set: its Manager reports it, desired.json keeps it.
+    let hb = beat_where(&mut evs, |hb| hb.desired_plan.as_deref() == Some("p1")).await;
+    assert!(state_of(&hb, "kraken").is_some());
+    let kept: Desired =
+        serde_json::from_slice(&std::fs::read(r.dir.join(DESIRED_FILE)).unwrap()).unwrap();
+    assert_eq!(kept.deployments, [d]);
+    assert_eq!(r.fake.calls().len(), 2, "adopted, not restarted");
+    done(r);
+}
+
+#[tokio::test]
+async fn stop_phase_only_stops() {
+    let fake = FakeHost::default();
+    fake.add(running(&dep("old", 8301, false), "c-old", "fleet-a"));
+    fake.add(running(&dep("moved", 8302, false), "c-moved", "fleet-a"));
+    let (r, c, me) = rig("apply-stop", fake, true, |_| {}).await;
+    let (conn, mut evs) = connect(c.as_ref().unwrap(), &me).await;
+    // A move's source: its target is node2, this node only stops it.
+    let mut moved = item("moved", Action::Move, Some("c-moved"));
+    moved.host = HostName::try_new("node2").unwrap();
+    moved.from = Some(dep("moved", 8302, false).placement);
+    let a = apply(
+        Phase::Stop,
+        vec![item("old", Action::Delete, Some("c-old")), moved],
+        vec![],
+    );
+    assert_eq!(put_desired(&conn, &a).await, StatusCode::ACCEPTED);
+    let mut steps = vec![];
+    while steps.len() < 2 {
+        steps.extend(steps_until(&mut evs, |s| s.outcome == StepOutcome::Stopped).await);
+    }
+    let got: Vec<_> = steps
+        .iter()
+        .map(|s| (s.name.to_string(), s.action))
+        .collect();
+    assert!(got.contains(&("old".into(), Action::Delete)), "{got:?}");
+    assert!(got.contains(&("moved".into(), Action::Move)), "{got:?}");
+    let mut calls = r.fake.calls();
+    calls.sort();
+    assert_eq!(calls, ["stop c-moved", "stop c-old"]);
+    done(r);
+}
+
+#[tokio::test]
+async fn whole_desired_set_is_refused_if_one_spec_fails_policy() {
+    let (r, c, me) = rig("apply-refuse", FakeHost::default(), true, |_| {}).await;
+    let (conn, _evs) = connect(c.as_ref().unwrap(), &me).await;
+    // The good one asks for its writable dir; the bad one is not pinned.
+    let mut good = dep("good", 8300, false);
+    let archaic_deploy_core::Settings::Service(s) = &mut good.settings else {
+        unreachable!()
+    };
+    s.mounts.push(archaic_deploy_core::Mount {
+        host_path: r.rw.join("good").to_string_lossy().into_owned(),
+        container_path: "/work".into(),
+        read_only: false,
+    });
+    let mut bad = dep("bad", 8301, false);
+    bad.image = archaic_deploy_core::ImageRef::try_new("reg.test/archaic/deploy-kraken:1").unwrap();
+    let a = apply(
+        Phase::Start,
+        vec![
+            item("good", Action::Create, None),
+            item("bad", Action::Create, None),
+        ],
+        vec![good, bad],
+    );
+    assert_eq!(
+        put_desired(&conn, &a).await,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert!(r.fake.calls().is_empty(), "{:?}", r.fake.calls());
+    assert!(
+        !r.rw.join("good").exists(),
+        "a refusal leaves no dir behind"
+    );
+    assert!(!r.dir.join(DESIRED_FILE).exists());
+    done(r);
+}
+
+#[tokio::test]
+async fn item_naming_a_foreign_container_is_refused() {
+    let fake = FakeHost::default();
+    fake.add(running(&dep("theirs", 8301, false), "c-theirs", "fleet-b"));
+    let (r, c, me) = rig("apply-foreign", fake, true, |_| {}).await;
+    let (conn, _evs) = connect(c.as_ref().unwrap(), &me).await;
+    let stop = apply(
+        Phase::Stop,
+        vec![item("theirs", Action::Delete, Some("c-theirs"))],
+        vec![],
+    );
+    assert_eq!(
+        put_desired(&conn, &stop).await,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    // An update that would stop it first, and an id nobody has.
+    let d = dep("theirs", 8301, false);
+    for id in ["c-theirs", "c-nowhere"] {
+        let up = apply(
+            Phase::Start,
+            vec![item("theirs", Action::Update, Some(id))],
+            vec![d.clone()],
+        );
+        assert_eq!(
+            put_desired(&conn, &up).await,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+    // A stop in the start phase, and a deployment placed elsewhere.
+    let mut far = dep("far", 8302, false);
+    far.placement.host = HostName::try_new("node2").unwrap();
+    for a in [
+        apply(
+            Phase::Start,
+            vec![item("x", Action::Delete, Some("c-theirs"))],
+            vec![],
+        ),
+        apply(Phase::Start, vec![], vec![far]),
+    ] {
+        assert_eq!(
+            put_desired(&conn, &a).await,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+    assert!(r.fake.calls().is_empty(), "{:?}", r.fake.calls());
+    done(r);
+}
+
+#[tokio::test]
+async fn restart_adopts_without_restarting() {
+    let d = dep("kraken", 8300, false);
+    let fake = FakeHost::default();
+    fake.add(running(&d, "c-kraken", "fleet-a"));
+    let (r, c, me) = rig("apply-adopt", fake, true, |dir| {
+        write_desired(dir, vec![d.clone()])
+    })
+    .await;
+    let (_conn, mut evs) = connect(c.as_ref().unwrap(), &me).await;
+    let hb = beat_where(&mut evs, |hb| {
+        state_of(hb, "kraken").is_some_and(|(s, _)| s == State::Ready)
+    })
+    .await;
+    assert_eq!(hb.desired_plan.as_deref(), Some("p0"));
+    assert!(r.fake.calls().is_empty(), "{:?}", r.fake.calls());
+    done(r);
+}
+
+#[tokio::test]
+async fn control_unreachable_keeps_services_and_restarts_a_crash() {
+    let d = dep("kraken", 8300, false);
+    let fake = FakeHost::default();
+    fake.add(running(&d, "c-kraken", "fleet-a"));
+    let (r, c, _) = rig("apply-alone", fake, false, |dir| {
+        write_desired(dir, vec![d.clone()])
+    })
+    .await;
+    assert!(c.is_none(), "no control listens");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        r.fake.calls().is_empty(),
+        "kept as it runs: {:?}",
+        r.fake.calls()
+    );
+    r.fake
+        .set_state("c-kraken", ContainerState::Exited { code: 1 });
+    eventually("the crashed service restarts", || {
+        r.fake
+            .calls()
+            .contains(&"start archaic-deploy-kraken".to_string())
+    })
+    .await;
+    assert!(!r.fake.calls().iter().any(|c| c.starts_with("stop")));
+    done(r);
+}
+
+#[tokio::test]
+async fn leases_hold_off_idle_stop_and_drop_on_disconnect() {
+    let d = dep("kraken", 8300, true);
+    let fake = FakeHost::default();
+    fake.add(running(&d, "c-kraken", "fleet-a"));
+    let (r, c, me) = rig("apply-leases", fake, true, |dir| {
+        write_desired(dir, vec![d.clone()])
+    })
+    .await;
+    let c = c.unwrap();
+    let (conn, mut evs) = connect(&c, &me).await;
+    let leases = serde_json::json!({"kraken": 2});
+    assert_eq!(
+        send(&conn, "PUT", "/node/v1/leases", leases).await,
+        StatusCode::NO_CONTENT
+    );
+    beat_where(&mut evs, |hb| {
+        state_of(hb, "kraken") == Some((State::Ready, 2))
+    })
+    .await;
+    r.clock.advance(600);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(r.fake.calls().is_empty(), "held: {:?}", r.fake.calls());
+    // The control goes away; the node dials again with no leases held.
+    drop((conn, evs));
+    let (_conn, mut evs) = connect(&c, &me).await;
+    beat_where(&mut evs, |hb| {
+        state_of(hb, "kraken") == Some((State::Ready, 0))
+    })
+    .await;
+    r.clock.advance(600);
+    eventually("idle-stop once the leases are gone", || {
+        r.fake.calls() == ["stop c-kraken"]
+    })
+    .await;
+    done(r);
+}
+
+#[tokio::test]
+async fn second_desired_while_one_runs_gets_409() {
+    let (r, c, me) = rig("apply-busy", FakeHost::default(), true, |_| {}).await;
+    r.probe.0.store(false, Ordering::SeqCst);
+    let (conn, mut evs) = connect(c.as_ref().unwrap(), &me).await;
+    let d = dep("kraken", 8300, false);
+    let a = apply(
+        Phase::Start,
+        vec![item("kraken", Action::Create, None)],
+        vec![d],
+    );
+    assert_eq!(put_desired(&conn, &a).await, StatusCode::ACCEPTED);
+    steps_until(&mut evs, |s| s.outcome == StepOutcome::Started).await;
+    assert_eq!(put_desired(&conn, &a).await, StatusCode::CONFLICT);
+    let path = "/node/v1/deployments/kraken/stop";
+    assert_eq!(
+        send(&conn, "POST", path, serde_json::json!(null)).await,
+        StatusCode::CONFLICT
+    );
+    // Once ready, the phase ends and the node takes work again.
+    r.probe.0.store(true, Ordering::SeqCst);
+    steps_until(&mut evs, |s| s.outcome == StepOutcome::Ready).await;
+    let mut code = StatusCode::CONFLICT;
+    for _ in 0..100 {
+        code = send(&conn, "POST", path, serde_json::json!(null)).await;
+        if code != StatusCode::CONFLICT {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(code, StatusCode::OK);
+    done(r);
+}

@@ -350,9 +350,18 @@ impl Manager {
                 }
                 let now = self.clock.now();
                 let mut g = self.lock();
+                // A container labelled with another spec's hash is not this
+                // declaration's; one without the label (older) is taken as before.
                 if let Some(e) = g.entries.get_mut(&c.deployment)
                     && e.d.placement.host == *hn
                     && !e.launching
+                    && c.labels.get(LABEL_SPEC_HASH).is_none_or(|h| {
+                        container_spec(&e.d, None)
+                            .ok()
+                            .as_ref()
+                            .and_then(|s| s.labels.get(LABEL_SPEC_HASH))
+                            == Some(h)
+                    })
                     && e.go(&Event::ContainerStarted).is_ok()
                 {
                     e.container = Some(c.id);

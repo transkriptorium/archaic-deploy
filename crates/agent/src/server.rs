@@ -104,15 +104,19 @@ fn container_id(raw: String) -> Result<ContainerId, (StatusCode, Json<ErrorBody>
 /// What a key holder may run. The key is root-equivalent within this policy and no further.
 #[derive(Debug, Clone)]
 pub struct AgentPolicy {
-    pub image_prefixes: Vec<String>,
-    pub mount_roots: Vec<PathBuf>,
+    image_prefixes: Vec<String>,
+    mount_roots: Vec<PathBuf>,
     /// The node's stricter rule: an image pinned by digest, publish on loopback
     /// only, only archaic-deploy labels, no symlink anywhere in a mount path,
     /// `mount_roots` read-only and writable mounts only in `rw_roots`.
-    pub node: bool,
+    node: bool,
     /// Node only: a writable mount is exactly `<rw root>/<deployment>`, made by the node.
-    pub rw_roots: Vec<PathBuf>,
+    rw_roots: Vec<PathBuf>,
 }
+
+/// Trees no node root may hold, sit in or contain: the kernel's, and Docker's
+/// default data root, where every container's writable layer lives.
+const OFF_LIMITS: [&str; 5] = ["/proc", "/sys", "/dev", "/run", "/var/lib/docker"];
 
 /// Each root as a real path: absolute, existing, not `/`.
 fn real_roots(roots: &[PathBuf], flag: &str) -> Result<Vec<PathBuf>, String> {
@@ -197,12 +201,37 @@ impl AgentPolicy {
             }
         }
         p.node = true;
-        Ok(p)
+        OFF_LIMITS
+            .iter()
+            .try_fold(p, |p, o| p.keep_off(FsPath::new(o)))
+    }
+
+    /// True for a policy made by `for_node`.
+    pub fn is_node(&self) -> bool {
+        self.node
+    }
+
+    /// Refuses a root at, above or below `tree` (Docker's real data root, say).
+    pub fn keep_off(self, tree: &FsPath) -> Result<Self, String> {
+        let t = tree.canonicalize().unwrap_or_else(|_| tree.to_path_buf());
+        match self
+            .mount_roots
+            .iter()
+            .chain(&self.rw_roots)
+            .find(|r| r.starts_with(&t) || t.starts_with(r))
+        {
+            Some(r) => Err(format!(
+                "mount root {} overlaps {}",
+                r.display(),
+                t.display()
+            )),
+            None => Ok(self),
+        }
     }
 
     /// Makes `<rw root>/<dep>` when `p` names it and it is missing; refuses a
     /// symlink or a non-directory there.
-    fn own_rw_dir(&self, p: &FsPath, dep: &str) -> Result<(), String> {
+    fn own_rw_dir(&self, p: &FsPath, dep: &str, made: &mut Vec<PathBuf>) -> Result<(), String> {
         if !self.rw_roots.iter().any(|root| p == root.join(dep)) {
             return Err(format!(
                 "writable mount {} is not <rw root>/{dep}",
@@ -210,10 +239,11 @@ impl AgentPolicy {
             ));
         }
         match std::fs::create_dir(p) {
+            Ok(()) => made.push(p.into()),
             Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
                 return Err(format!("{}: {e}", p.display()));
             }
-            _ => {}
+            Err(_) => {}
         }
         match std::fs::symlink_metadata(p) {
             Ok(md) if md.is_dir() => Ok(()),
@@ -242,7 +272,33 @@ impl AgentPolicy {
     }
 
     /// The spec to run: the same, with every mount path replaced by the real path that was checked.
+    /// A refused spec leaves no writable directory it made behind.
     pub fn check(&self, spec: &ContainerSpec) -> Result<ContainerSpec, String> {
+        self.check_all(std::slice::from_ref(spec))
+            .map(|mut v| v.remove(0))
+    }
+
+    /// `check` of every spec, all or nothing: one refusal removes every
+    /// writable directory the others made.
+    pub fn check_all(&self, specs: &[ContainerSpec]) -> Result<Vec<ContainerSpec>, String> {
+        let mut made = vec![];
+        let r: Result<Vec<_>, _> = specs
+            .iter()
+            .map(|s| self.check_making(s, &mut made))
+            .collect();
+        if r.is_err() {
+            unmake(&made);
+        }
+        r
+    }
+
+    /// `check`, recording each writable directory it made in `made`, kept on
+    /// refusal: a caller that refuses later removes them with `unmake`.
+    pub fn check_making(
+        &self,
+        spec: &ContainerSpec,
+        made: &mut Vec<PathBuf>,
+    ) -> Result<ContainerSpec, String> {
         let mut spec = spec.clone();
         self.check_image(&spec.image)?;
         if !spec.labels.contains_key(LABEL_DEPLOYMENT) {
@@ -285,7 +341,7 @@ impl AgentPolicy {
                 && p.components()
                     .all(|c| !matches!(c, Component::ParentDir | Component::CurDir));
             if self.node && lexical && !m.read_only {
-                self.own_rw_dir(p, &dep)?;
+                self.own_rw_dir(p, &dep, made)?;
             }
             // A path that does not exist is refused; symlinks are resolved before any check.
             let real = if lexical { p.canonicalize().ok() } else { None };
@@ -329,6 +385,14 @@ impl AgentPolicy {
             m.host_path = real.expect("checked above").to_string_lossy().into_owned();
         }
         Ok(spec)
+    }
+}
+
+/// Removes the directories a refused `check_making` made; only empty ones go,
+/// and only these, never one that existed before (a running container may mount it).
+pub fn unmake(made: &[PathBuf]) {
+    for d in made.iter().rev() {
+        let _ = std::fs::remove_dir(d);
     }
 }
 

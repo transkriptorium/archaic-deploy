@@ -53,7 +53,16 @@ impl NodeState {
 
 /// Writes `control.json` through a 0600 temp file, so it is never half written.
 pub fn save_pin(dir: &Path, pin: &ControlPin) -> Result<(), String> {
-    let (tmp, dest) = (dir.join("control.json.tmp"), dir.join(PIN_FILE));
+    write_private(
+        dir,
+        PIN_FILE,
+        &serde_json::to_vec_pretty(pin).expect("pin serialises"),
+    )
+}
+
+/// Writes `dir/name` through a 0600 temp file and a rename, so it is never half written.
+pub fn write_private(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
+    let (tmp, dest) = (dir.join(format!("{name}.tmp")), dir.join(name));
     let err = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
     let _ = std::fs::remove_file(&tmp);
     let mut f = std::fs::OpenOptions::new()
@@ -62,7 +71,7 @@ pub fn save_pin(dir: &Path, pin: &ControlPin) -> Result<(), String> {
         .mode(0o600)
         .open(&tmp)
         .map_err(|e| err(&tmp, e))?;
-    f.write_all(&serde_json::to_vec_pretty(pin).expect("pin serialises"))
+    f.write_all(bytes)
         .and_then(|()| f.sync_all())
         .map_err(|e| err(&tmp, e))?;
     std::fs::rename(&tmp, &dest).map_err(|e| err(&dest, e))

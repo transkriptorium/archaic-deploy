@@ -7,6 +7,7 @@
 //! only inside, after the `PolicyHost` was taken (as `run` does).
 
 use archaic_deploy_agent::AgentPolicy;
+use archaic_deploy_agent::server::unmake;
 use archaic_deploy_core::{
     ContainerId, ContainerRuntime, ContainerSpec, ContainerState, GpuInfo, GpuSource, HostError,
     LABEL_FLEET, ManagedContainer,
@@ -25,12 +26,29 @@ pub struct PolicyHost<H> {
 
 impl<H: ContainerRuntime> PolicyHost<H> {
     /// `fleet` comes from the node's `control.json`, never from the wire.
-    pub fn new(inner: H, policy: AgentPolicy, fleet: String) -> Self {
-        Self {
+    /// Only a policy made by `AgentPolicy::for_node` is taken.
+    pub fn new(inner: H, policy: AgentPolicy, fleet: String) -> Result<Self, String> {
+        if !policy.is_node() {
+            return Err("a node needs a node policy (AgentPolicy::for_node)".into());
+        }
+        Ok(Self {
             inner,
             policy,
             fleet,
+        })
+    }
+
+    /// The fleet label and the policy for every spec, all or nothing; a
+    /// refusal leaves nothing made on disk. For a clean refusal of a whole
+    /// desired set before anything starts (each start checks again).
+    pub fn check_all(&self, specs: &[ContainerSpec]) -> Result<(), String> {
+        if let Some(s) = specs
+            .iter()
+            .find(|s| s.labels.get(LABEL_FLEET) != Some(&self.fleet))
+        {
+            return Err(format!("{} does not carry this node's fleet label", s.name));
         }
+        self.policy.check_all(specs).map(drop)
     }
 
     /// True for this fleet's container, false for one that no longer exists
@@ -48,16 +66,17 @@ impl<H: ContainerRuntime> PolicyHost<H> {
     }
 }
 
-#[async_trait]
-impl<H: ContainerRuntime> ContainerRuntime for PolicyHost<H> {
-    async fn start(&self, spec: &ContainerSpec) -> Result<ContainerId, HostError> {
-        if spec.labels.get(LABEL_FLEET) != Some(&self.fleet) {
-            return Err(HostError::Refused(format!(
-                "{} does not carry this node's fleet label",
-                spec.name
-            )));
-        }
-        let spec = self.policy.check(spec).map_err(HostError::Refused)?;
+impl<H: ContainerRuntime> PolicyHost<H> {
+    /// The spec `start` may create, or why not.
+    async fn checked(
+        &self,
+        spec: &ContainerSpec,
+        made: &mut Vec<std::path::PathBuf>,
+    ) -> Result<ContainerSpec, HostError> {
+        let spec = self
+            .policy
+            .check_making(spec, made)
+            .map_err(HostError::Refused)?;
         // Starting replaces a container of the same name; never one that is not ours.
         let all = self.inner.list_managed().await?;
         if let Some(c) = all.iter().find(|c| c.name == spec.name)
@@ -75,7 +94,25 @@ impl<H: ContainerRuntime> ContainerRuntime for PolicyHost<H> {
                 spec.name
             )));
         }
-        self.inner.start(&spec).await
+        Ok(spec)
+    }
+}
+
+#[async_trait]
+impl<H: ContainerRuntime> ContainerRuntime for PolicyHost<H> {
+    async fn start(&self, spec: &ContainerSpec) -> Result<ContainerId, HostError> {
+        if spec.labels.get(LABEL_FLEET) != Some(&self.fleet) {
+            return Err(HostError::Refused(format!(
+                "{} does not carry this node's fleet label",
+                spec.name
+            )));
+        }
+        let mut made = vec![];
+        let r = self.checked(spec, &mut made).await;
+        if r.is_err() {
+            unmake(&made);
+        }
+        self.inner.start(&r?).await
     }
     // An id the runtime does not list may still name an unlabelled container
     // (the gateway, say), so it never reaches the runtime: gone is stopped.
