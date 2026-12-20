@@ -85,6 +85,8 @@ impl ContainerRuntime for Fake {
         Ok(id)
     }
     async fn stop(&self, id: &ContainerId) -> Result<(), HostError> {
+        // A real stop is I/O; yielding lets a concurrent printer run first.
+        tokio::task::yield_now().await;
         if self.fail_stop.as_deref() == Some(id.0.as_str()) {
             return Err(HostError::Other("stop refused".into()));
         }
@@ -611,6 +613,95 @@ async fn move_to_another_host_starts_first_and_stops_the_old_one_after() {
     .await;
     assert_eq!(code, 1);
     assert!(old.calls().is_empty(), "{:?}", old.calls());
+}
+
+/// Not ready for its first probes, then ready: the wait sees "starting" before "ready".
+struct SlowProbe(std::time::Instant);
+
+#[async_trait]
+impl Probe for SlowProbe {
+    async fn probe(&self, u: &Url, k: ServiceKind) -> Observed {
+        if self.0.elapsed() < std::time::Duration::from_millis(200) {
+            return Observed::default();
+        }
+        Probing(true).probe(u, k).await
+    }
+}
+
+/// Records, for every write, whether the old host had been told to stop by then.
+struct Tap {
+    log: Log,
+    lines: Arc<Mutex<Vec<(String, bool)>>>,
+}
+
+impl std::io::Write for Tap {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        let stopped = self
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.starts_with("gpu2 stop"));
+        for l in String::from_utf8_lossy(b).lines().filter(|l| !l.is_empty()) {
+            self.lines.lock().unwrap().push((l.to_string(), stopped));
+        }
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn apply_prints_each_line_as_it_happens_and_stops_the_old_one_after_ready() {
+    let d = derived();
+    let log: Log = Arc::default();
+    let old = Fake::tagged(vec![mc(&d[0], Some("example"), true)], "gpu2", &log);
+    let mut live = applied();
+    live.remove(0);
+    let new = Fake::tagged(live, "gpu1", &log);
+    let mut args = recipe_set("transcribe-pages", &["--allow-moves", "--force-leases"]);
+    args[3] = "apply".into();
+    let hosts: BTreeMap<HostName, Arc<dyn Host>> = [("gpu1", &new), ("gpu2", &old)]
+        .iter()
+        .map(|(n, f)| {
+            (
+                HostName::try_new(*n).unwrap(),
+                Arc::clone(f) as Arc<dyn Host>,
+            )
+        })
+        .collect();
+    let lines = Arc::default();
+    let mut tap = Tap {
+        log: log.clone(),
+        lines: Arc::clone(&lines),
+    };
+    let mut err = vec![];
+    let code = run_with_probe(
+        args,
+        Some(hosts),
+        Some(Arc::new(SlowProbe(std::time::Instant::now()))),
+        &mut tap,
+        &mut err,
+    )
+    .await;
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+    let lines: Vec<(String, bool)> = lines.lock().unwrap().clone();
+    let at = |what: &str| {
+        lines
+            .iter()
+            .position(|(l, _)| l.contains(what))
+            .unwrap_or_else(|| panic!("{what} in {lines:?}"))
+    };
+    let name = d[0].name.to_string();
+    let (starting, ready, stopped) = (
+        at(&format!("{name}: starting")),
+        at(&format!("{name}: ready")),
+        at(&format!("stopped {name}")),
+    );
+    assert!(starting < ready && ready < stopped, "{lines:?}");
+    // Live: when "ready" was written the old container was still running.
+    assert!(!lines[ready].1 && lines[stopped].1, "{lines:?}");
 }
 
 #[tokio::test]

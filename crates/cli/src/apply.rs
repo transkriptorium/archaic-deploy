@@ -6,7 +6,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use archaic_deploy_core::{
-    Action, ApplyOpts, ApplyStep, Plan, StepOutcome, apply_items, check_fresh,
+    Action, ApplyOpts, ApplyStep, Fail, Plan, Skip, StepOutcome, apply_items, check_fresh,
+    state_line,
 };
 
 use crate::{Computed, Probe, R};
@@ -19,21 +20,23 @@ pub(crate) struct Opts<'a> {
     pub poll: Duration,
 }
 
-/// The line each step has always printed.
-fn line(s: &ApplyStep) -> String {
+/// The line each step has always printed; `None` for steps the state lines already told.
+fn line(s: &ApplyStep) -> Option<String> {
     let n = &s.name;
-    match &s.outcome {
+    Some(match &s.outcome {
         StepOutcome::Stopped => format!("stopped {n} on {}", s.host),
-        StepOutcome::Started => format!("{n}: starting"),
-        StepOutcome::Ready => format!("{n}: ready"),
+        StepOutcome::Progress { state, why } => state_line(n.as_ref(), *state, why.as_deref()),
         StepOutcome::LeftOnDemand => format!("{n}: left to start on demand"),
-        StepOutcome::Skipped(w) if w.ends_with("lease(s) appeared") => {
-            format!("skipped stopping {n}: {w}")
+        StepOutcome::Skipped(Skip::LateLeases { n: k }) => {
+            format!("skipped stopping {n}: {k} lease(s) appeared")
         }
         StepOutcome::Skipped(w) => format!("skipped {n}: {w}"),
-        StepOutcome::Failed(w) if w.starts_with("is down") => format!("{n} {w}"),
-        StepOutcome::Failed(w) => format!("{n}: {w}"),
-    }
+        StepOutcome::Failed(Fail::Down(e)) => format!("{n} is down: {e}"),
+        StepOutcome::Failed(Fail::DownUnlessReady) => {
+            format!("{n} is down unless it reported ready above")
+        }
+        StepOutcome::Started | StepOutcome::Ready => return None,
+    })
 }
 
 pub(crate) async fn apply(c: Computed, probe: Probe, o: &Opts<'_>, out: &mut dyn Write) -> R<i32> {
@@ -78,22 +81,24 @@ pub(crate) async fn apply(c: Computed, probe: Probe, o: &Opts<'_>, out: &mut dyn
             }
         })
     };
-    // The sink must be Send and `out` is not, so the lines are printed once the steps are done.
-    let mut steps = Vec::new();
-    let r = apply_items(
-        plan,
-        &c.d.file,
-        &c.live,
-        &c.hosts,
-        probe,
-        &ao,
-        &late,
-        &mut |s| steps.push(s),
-    )
-    .await;
-    for s in &steps {
-        writeln!(out, "{}", line(s)).map_err(w)?;
-    }
+    // Each step is printed as it arrives; `out` stays on this task.
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let run = async {
+        let r = apply_items(plan, &c.d.file, &c.live, &c.hosts, probe, &ao, &late, &tx).await;
+        drop(tx);
+        r
+    };
+    let print = async {
+        let mut res = Ok(());
+        while let Some(s) = rx.recv().await {
+            if let (Some(l), Ok(())) = (line(&s), &res) {
+                res = writeln!(out, "{l}").map_err(w);
+            }
+        }
+        res
+    };
+    let (r, printed) = tokio::join!(run, print);
+    printed?;
     let sum = r?;
     if !sum.ready {
         writeln!(out, "starts are not ready: nothing more was stopped").map_err(w)?;

@@ -111,7 +111,7 @@ async fn run(
     late: BTreeMap<DeploymentName, u32>,
 ) -> (Result<ApplySummary, String>, Vec<StepOutcome>) {
     let plan = make_plan(F, &r.p, live, Some(&leases), &BTreeMap::new()).unwrap();
-    let mut steps = vec![];
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let res = apply_items(
         &plan,
         &r.file,
@@ -123,9 +123,17 @@ async fn run(
             let l = late.clone();
             Box::pin(async move { Ok(l) })
         },
-        &mut |s| steps.push(s.outcome),
+        &tx,
     )
     .await;
+    drop(tx);
+    let mut steps = vec![];
+    while let Some(s) = rx.recv().await {
+        // Progress lines depend on how many polls the wait took.
+        if !matches!(s.outcome, StepOutcome::Progress { .. }) {
+            steps.push(s.outcome);
+        }
+    }
     (res, steps)
 }
 
@@ -177,7 +185,7 @@ async fn late_lease_check_skips_a_stop_that_gained_a_lease() {
     let late = [(gone.clone(), 1)].into();
     let (res, steps) = run(&r, &[old], [(gone, 0)].into(), late).await;
     assert!(res.unwrap().skipped);
-    assert!(steps.contains(&StepOutcome::Skipped("1 lease(s) appeared".into())));
+    assert!(steps.contains(&StepOutcome::Skipped(Skip::LateLeases { n: 1 })));
     assert!(!r.host.calls().iter().any(|c| c.starts_with("stop")));
 }
 

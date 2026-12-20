@@ -26,14 +26,52 @@ pub struct ApplyOpts {
     pub poll: Duration,
 }
 
+/// Why an item was left alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Skip {
+    NeedsAllowMoves,
+    HoldsLeases {
+        n: u32,
+    },
+    /// Leases appeared while the replacements were starting, so the old container stays.
+    LateLeases {
+        n: u32,
+    },
+}
+
+impl std::fmt::Display for Skip {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NeedsAllowMoves => write!(f, "needs --allow-moves"),
+            Self::HoldsLeases { n } => {
+                write!(f, "holds {n} active lease(s), needs --force-leases")
+            }
+            Self::LateLeases { n } => write!(f, "{n} lease(s) appeared"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Fail {
+    /// The replacement did not start; this item's old container is already stopped.
+    Down(String),
+    /// The replacements were not ready in time; this item stays down unless one reported ready.
+    DownUnlessReady,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StepOutcome {
     Stopped,
     Started,
     Ready,
-    Skipped(String),
+    /// A start's state changed while waiting.
+    Progress {
+        state: State,
+        why: Option<String>,
+    },
+    Skipped(Skip),
     LeftOnDemand,
-    Failed(String),
+    Failed(Fail),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,7 +82,9 @@ pub struct ApplyStep {
     pub outcome: StepOutcome,
 }
 
-/// `skipped`: something was left alone; `ready`: every start became ready.
+/// `skipped`: something was left alone. `ready`: every start became ready (true when there was
+/// nothing to start); false means the old containers that were to follow were not stopped.
+/// The CLI exits 1 when `skipped` or not `ready`.
 pub struct ApplySummary {
     pub skipped: bool,
     pub ready: bool,
@@ -52,6 +92,15 @@ pub struct ApplySummary {
 
 pub fn state_str(s: State) -> String {
     format!("{s:?}").to_lowercase()
+}
+
+/// `name: state` with the last failure after it, as the wait has always printed it.
+pub fn state_line(name: &str, s: State, why: Option<&str>) -> String {
+    format!(
+        "{name}: {}{}",
+        state_str(s),
+        why.map_or(String::new(), |w| format!(": {w}"))
+    )
 }
 
 /// Where `wait_ready` reads states from; one poll may first nudge a manager that nothing else drives.
@@ -74,7 +123,7 @@ pub async fn wait_ready(
     names: &[String],
     poll: Duration,
     limit: Duration,
-    sink: &mut dyn FnMut(String),
+    sink: &mut dyn FnMut(&str, State, Option<&str>),
 ) -> R<bool> {
     let deadline = tokio::time::Instant::now() + limit;
     let mut seen: BTreeMap<String, State> = BTreeMap::new();
@@ -88,12 +137,7 @@ pub async fn wait_ready(
                 .find(|s| s.name.as_ref() as &str == n)
                 .ok_or(format!("unknown deployment {n}"))?;
             if seen.insert(n.clone(), s.state) != Some(s.state) {
-                let why = s
-                    .last_failure
-                    .as_deref()
-                    .map(|w| format!(": {w}"))
-                    .unwrap_or_default();
-                sink(format!("{n}: {}{why}", state_str(s.state)));
+                sink(n, s.state, s.last_failure.as_deref());
             }
             if s.state == State::Stopped {
                 return Err(format!("{n} is stopped"));
@@ -199,7 +243,8 @@ fn step(it: &PlanItem, host: &HostName, outcome: StepOutcome) -> ApplyStep {
     }
 }
 
-type Sink<'a> = &'a mut (dyn FnMut(ApplyStep) + Send);
+/// Steps go down a channel, so the caller prints each as it happens on its own task.
+pub type Sink = tokio::sync::mpsc::UnboundedSender<ApplyStep>;
 
 /// Stops each item's container, one by one; a failure names what is already down.
 async fn stop_items(
@@ -208,8 +253,11 @@ async fn stop_items(
     live: &[Live],
     hosts: &BTreeMap<HostName, Arc<dyn Host>>,
     stopped: &mut Vec<String>,
-    sink: Sink<'_>,
+    sink: &Sink,
 ) -> R<()> {
+    let tell = |s: ApplyStep| {
+        let _ = sink.send(s);
+    };
     for it in items {
         let Some(l) = victim(live, it) else {
             continue;
@@ -235,7 +283,7 @@ async fn stop_items(
             });
         }
         stopped.push(format!("{} on {}", it.name, l.host));
-        sink(step(it, &l.host, StepOutcome::Stopped));
+        tell(step(it, &l.host, StepOutcome::Stopped));
     }
     Ok(())
 }
@@ -249,8 +297,11 @@ pub async fn apply_items(
     probe: Arc<dyn Probe>,
     o: &ApplyOpts,
     late_leases: &(dyn Fn() -> BoxFuture<'static, R<BTreeMap<DeploymentName, u32>>> + Send + Sync),
-    sink: Sink<'_>,
+    sink: &Sink,
 ) -> R<ApplySummary> {
+    let tell = |s: ApplyStep| {
+        let _ = sink.send(s);
+    };
     let fleet = plan.fleet.as_str();
     let changing = |i: &&PlanItem| !matches!(i.action, Action::Keep | Action::Create);
     let unknown: Vec<String> = plan
@@ -270,19 +321,18 @@ pub async fn apply_items(
     let (mut starts, mut deletes): (Vec<&PlanItem>, Vec<&PlanItem>) = (vec![], vec![]);
     for it in plan.items.iter().filter(|i| i.action != Action::Keep) {
         let why = if matches!(it.action, Action::Move | Action::Adopt) && !o.allow_moves {
-            Some("needs --allow-moves".to_string())
+            Some(Skip::NeedsAllowMoves)
         } else if it.action != Action::Create && it.leases.unwrap_or(0) > 0 && !o.force_leases {
-            Some(format!(
-                "holds {} active lease(s), needs --force-leases",
-                it.leases.unwrap_or(0)
-            ))
+            Some(Skip::HoldsLeases {
+                n: it.leases.unwrap_or(0),
+            })
         } else {
             None
         };
         match why {
             Some(why) => {
                 skipped = true;
-                sink(step(it, &it.host, StepOutcome::Skipped(why)));
+                tell(step(it, &it.host, StepOutcome::Skipped(why)));
             }
             None if it.action == Action::Delete => deletes.push(it),
             None => starts.push(it),
@@ -297,7 +347,7 @@ pub async fn apply_items(
         .into_iter()
         .partition(|i| i.action == Action::Create && on_demand(i));
     for it in &left {
-        sink(step(it, &it.host, StepOutcome::LeftOnDemand));
+        tell(step(it, &it.host, StepOutcome::LeftOnDemand));
     }
     // Nothing is touched when a start would land on a container that is not ours.
     for it in &starts {
@@ -334,7 +384,7 @@ pub async fn apply_items(
         .filter(|i| i.action != Action::Create)
         .partition(cross);
     let mut stopped = Vec::new();
-    stop_items(&first, plan, live, hosts, &mut stopped, &mut *sink).await?;
+    stop_items(&first, plan, live, hosts, &mut stopped, sink).await?;
     let started: R<bool> = async {
         if starts.is_empty() {
             return Ok(true);
@@ -371,25 +421,28 @@ pub async fn apply_items(
                 .map_err(|e| format!("{}: {e}", x.name))?;
         }
         for it in &starts {
-            sink(step(
+            tell(step(
                 it,
                 &it.to.as_ref().map_or(&it.host, |t| &t.host).clone(),
                 StepOutcome::Started,
             ));
         }
         let names: Vec<String> = sub.deployments.iter().map(|x| x.name.to_string()).collect();
-        let ready = wait_ready(m.as_ref(), &names, o.poll, o.wait, &mut |_| {}).await?;
-        for it in &starts {
-            let host = it.to.as_ref().map_or(&it.host, |t| &t.host);
-            match m.status(&it.name) {
-                Some(s) if s.state == State::Ready => {
-                    sink(step(it, host, StepOutcome::Ready));
-                }
-                Some(s) if s.state == State::Failed => {
-                    let why = s.last_failure.map_or(String::new(), |w| format!(": {w}"));
-                    sink(step(it, host, StepOutcome::Failed(format!("failed{why}"))));
-                }
-                _ => {}
+        let mut progress = |n: &str, state: State, why: Option<&str>| {
+            if let Some(it) = starts.iter().find(|i| i.name.as_ref() as &str == n) {
+                let host = it.to.as_ref().map_or(&it.host, |t| &t.host);
+                let why = why.map(String::from);
+                tell(step(it, host, StepOutcome::Progress { state, why }));
+            }
+        };
+        let ready = wait_ready(m.as_ref(), &names, o.poll, o.wait, &mut progress).await?;
+        if ready {
+            for it in &starts {
+                tell(step(
+                    it,
+                    it.to.as_ref().map_or(&it.host, |t| &t.host),
+                    StepOutcome::Ready,
+                ));
             }
         }
         Ok(ready)
@@ -399,10 +452,10 @@ pub async fn apply_items(
         Ok(r) => r,
         Err(e) => {
             for it in &first {
-                sink(step(
+                tell(step(
                     it,
                     &it.host,
-                    StepOutcome::Failed(format!("is down: {e}")),
+                    StepOutcome::Failed(Fail::Down(e.clone())),
                 ));
             }
             return Err(e);
@@ -410,10 +463,10 @@ pub async fn apply_items(
     };
     if !ready {
         for it in &first {
-            sink(step(
+            tell(step(
                 it,
                 &it.host,
-                StepOutcome::Failed("is down unless it reported ready above".into()),
+                StepOutcome::Failed(Fail::DownUnlessReady),
             ));
         }
         return Ok(ApplySummary {
@@ -429,10 +482,10 @@ pub async fn apply_items(
             let n = fresh.get(&i.name).copied().unwrap_or(0);
             if n > 0 {
                 skipped = true;
-                sink(step(
+                tell(step(
                     i,
                     &i.host,
-                    StepOutcome::Skipped(format!("{n} lease(s) appeared")),
+                    StepOutcome::Skipped(Skip::LateLeases { n }),
                 ));
             }
             n == 0

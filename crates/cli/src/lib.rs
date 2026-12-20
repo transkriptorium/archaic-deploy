@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use archaic_deploy_core::{
     Deployment, DeploymentName, DeploymentsFile, Host, HostName, Manager, Need, PolicyKind, State,
-    Status, StatusSource, make_plan, state_str, wait_ready,
+    Status, StatusSource, make_plan, state_line, state_str, wait_ready,
 };
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
@@ -355,8 +355,8 @@ async fn wait_all(
     limit: Duration,
     out: &mut dyn Write,
 ) -> R<bool> {
-    wait_ready(b, names, poll, limit, &mut |l| {
-        let _ = writeln!(out, "{l}");
+    wait_ready(b, names, poll, limit, &mut |n, s, why| {
+        let _ = writeln!(out, "{}", state_line(n, s, why));
     })
     .await
 }
