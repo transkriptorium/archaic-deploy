@@ -11,9 +11,9 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Action, Catalogue, DeploymentName, DeploymentsFile, FleetFile, GpuInfo, Host, HostName, Live,
-    Manager, Placed, Plan, PlanItem, PolicyKind, Probe, RecipeReqs, State, Status, SystemClock,
-    Timing, check_fit, container_spec, derive, place, requested_mib,
+    Action, Catalogue, Deployment, DeploymentName, DeploymentsFile, FleetFile, GpuInfo, Host,
+    HostName, Live, Manager, Placed, Plan, PlanItem, PolicyKind, Probe, RecipeReqs, State, Status,
+    SystemClock, Timing, Wanted, check_fit, container_spec, derive, place, requested_mib,
 };
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -198,7 +198,17 @@ pub fn derive_placed(
     fleet: &FleetFile,
 ) -> R<(DeploymentsFile, Placed)> {
     let wanted = derive(reqs, cat, fleet).map_err(|e| e.to_string())?;
-    let placed = place(&wanted, fleet, &[]).map_err(|e| e.to_string())?;
+    place_checked(&wanted, fleet, &[])
+}
+
+/// `place` (keeping `current` where it still fits), then the per-card fit and file checks
+/// `derive_placed` runs: for a caller that narrows the wanted set first, as a control does.
+pub fn place_checked(
+    wanted: &[Wanted],
+    fleet: &FleetFile,
+    current: &[Deployment],
+) -> R<(DeploymentsFile, Placed)> {
+    let placed = place(wanted, fleet, current).map_err(|e| e.to_string())?;
     // Each deployment must fit beside the other always-on ones on its card.
     for d in &placed.deployments {
         let b = placed
