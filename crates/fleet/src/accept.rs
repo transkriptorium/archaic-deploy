@@ -1,11 +1,13 @@
 //! One listener, two configs: the ClientHello's ALPN picks pairing or pinned.
 
 use std::sync::Arc;
+use std::time::Duration;
 
-use axum::extract::Request;
-use axum::http::{Method, StatusCode};
-use axum::middleware::Next;
-use axum::response::{IntoResponse, Response};
+use axum::handler::Handler;
+use axum::http::StatusCode;
+use axum::routing::post;
+use hyper_util::rt::TokioIo;
+use hyper_util::service::TowerToHyperService;
 use rustls::ServerConfig;
 use rustls::server::Acceptor;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -13,53 +15,81 @@ use tokio::net::TcpStream;
 use tokio_rustls::LazyConfigAcceptor;
 use tokio_rustls::server::TlsStream;
 
-use crate::pin::ALPN_PAIR;
+use crate::Fingerprint;
+use crate::pin::{ALPN_PAIR, peer_fingerprint};
 
 pub const PAIR_PATH: &str = "/node/v1/pair";
 
+/// What a listener passes to `accept` unless it has a reason not to.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
 #[derive(Debug)]
 pub enum Accepted<IO = TcpStream> {
-    /// Any key; serve it only through `pairing_only`.
-    Pairing(TlsStream<IO>),
+    /// Any key; the stream is not handed out, only `PairingConn::serve`.
+    Pairing(PairingConn<IO>),
     /// A key in the pinned set.
     Node(TlsStream<IO>),
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("fleet TLS handshake: {0}")]
-pub struct AcceptError(#[from] std::io::Error);
+pub enum AcceptError {
+    #[error("fleet TLS handshake: {0}")]
+    Handshake(#[from] std::io::Error),
+    #[error("fleet TLS handshake took longer than {0:?}")]
+    TimedOut(Duration),
+}
 
 /// `archaic-pair/1` in the ClientHello takes `pairing`; anything else,
-/// including no ALPN, takes `pinned`. The handshake is complete, client
-/// certificate verified, when this returns. The caller bounds its duration.
+/// including no ALPN, takes `pinned`. The whole handshake, client certificate
+/// verified, must finish within `timeout`.
 pub async fn accept<IO: AsyncRead + AsyncWrite + Unpin>(
     io: IO,
     pinned: Arc<ServerConfig>,
     pairing: Arc<ServerConfig>,
+    timeout: Duration,
 ) -> Result<Accepted<IO>, AcceptError> {
-    let start = LazyConfigAcceptor::new(Acceptor::default(), io).await?;
-    let wants_pairing = start
-        .client_hello()
-        .alpn()
-        .is_some_and(|mut protos| protos.any(|p| p == ALPN_PAIR));
-    Ok(if wants_pairing {
-        Accepted::Pairing(start.into_stream(pairing).await?)
-    } else {
-        Accepted::Node(start.into_stream(pinned).await?)
-    })
+    let handshake = async {
+        let start = LazyConfigAcceptor::new(Acceptor::default(), io).await?;
+        let wants_pairing = start
+            .client_hello()
+            .alpn()
+            .is_some_and(|mut protos| protos.any(|p| p == ALPN_PAIR));
+        Ok(if wants_pairing {
+            Accepted::Pairing(PairingConn(start.into_stream(pairing).await?))
+        } else {
+            Accepted::Node(start.into_stream(pinned).await?)
+        })
+    };
+    tokio::time::timeout(timeout, handshake)
+        .await
+        .map_err(|_| AcceptError::TimedOut(timeout))?
 }
 
-/// What a pairing connection serves: `POST /node/v1/pair` reaches `router`,
-/// every other method and path is 403 before routing. Apply it last, to the
-/// finished router.
-pub fn pairing_only(router: axum::Router) -> axum::Router {
-    router.layer(axum::middleware::from_fn(
-        |req: Request, next: Next| async move {
-            if req.method() == Method::POST && req.uri().path() == PAIR_PATH {
-                next.run(req).await
-            } else {
-                Response::from(StatusCode::FORBIDDEN.into_response())
-            }
-        },
-    ))
+/// A pairing connection: an unpinned key, so it can only ever be served by a
+/// router this module builds, holding `POST /node/v1/pair` and nothing else.
+#[derive(Debug)]
+pub struct PairingConn<IO = TcpStream>(TlsStream<IO>);
+
+impl<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static> PairingConn<IO> {
+    /// The key the peer proved it holds; the pair handler records it.
+    pub fn fingerprint(&self) -> Option<Fingerprint> {
+        peer_fingerprint(self.0.get_ref().1)
+    }
+
+    /// Serves HTTP/1.1 until the peer closes: `POST /node/v1/pair` reaches
+    /// `pair`, every other method or path gets 403.
+    pub async fn serve<H, T>(self, pair: H) -> Result<(), hyper::Error>
+    where
+        H: Handler<T, ()>,
+        T: 'static,
+    {
+        let forbidden = || async { StatusCode::FORBIDDEN };
+        let router = axum::Router::new()
+            .route(PAIR_PATH, post(pair))
+            .method_not_allowed_fallback(forbidden)
+            .fallback(forbidden);
+        hyper::server::conn::http1::Builder::new()
+            .serve_connection(TokioIo::new(self.0), TowerToHyperService::new(router))
+            .await
+    }
 }

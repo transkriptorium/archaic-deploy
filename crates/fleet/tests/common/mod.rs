@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use archaic_deploy_fleet::{AcceptError, Accepted, accept};
+use archaic_deploy_fleet::{AcceptError, Accepted, HANDSHAKE_TIMEOUT, accept};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, ServerConfig, SignatureScheme};
@@ -22,7 +22,7 @@ pub async fn handshake(
     let (c, s) = tokio::io::duplex(64 * 1024);
     let name = ServerName::try_from("control.example").unwrap();
     tokio::join!(
-        accept(s, pinned, pairing),
+        accept(s, pinned, pairing, HANDSHAKE_TIMEOUT),
         TlsConnector::from(client).connect(name, c)
     )
 }

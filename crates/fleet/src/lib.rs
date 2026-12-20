@@ -5,7 +5,7 @@ pub mod bundle;
 pub mod identity;
 pub mod pin;
 
-pub use accept::{AcceptError, Accepted, PAIR_PATH, accept, pairing_only};
+pub use accept::{AcceptError, Accepted, HANDSHAKE_TIMEOUT, PAIR_PATH, PairingConn, accept};
 pub use bundle::{Bundle, BundleError, PAIRING_TTL_SECS, Secret};
 pub use identity::{Fingerprint, Identity, IdentityError};
 pub use pin::{

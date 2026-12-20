@@ -1,4 +1,9 @@
 //! TLS 1.3 configs that trust a key by its pinned fingerprint, never by a CA.
+//!
+//! Session resumption is off on both sides and must stay off: a resumed
+//! TLS 1.3 session skips the certificate verifier, so a key that was unpaired
+//! or rotated out of the pins could reconnect on an old ticket.
+//! `a_key_unpinned_later_cannot_resume_its_session` guards this.
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, RwLock};
@@ -191,8 +196,9 @@ pub fn pinned_server_config(me: &Identity, client_pins: Pins) -> Arc<ServerConfi
 }
 
 /// The control's pairing listener: a client certificate is still required and
-/// its signature verified, but any key is taken. Serve it only through
-/// `pairing_only`, which lets nothing but `POST /node/v1/pair` through.
+/// its signature verified, but any key is taken. `accept` hands such a
+/// connection out only as a `PairingConn`, which serves `POST /node/v1/pair`
+/// and nothing else.
 pub fn pairing_server_config(me: &Identity) -> Arc<ServerConfig> {
     server_config(me, PinVerifier::new(None), ALPN_PAIR)
 }
