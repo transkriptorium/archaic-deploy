@@ -84,7 +84,7 @@ fn ffd_fills_the_card_then_the_next() {
             .placement
             .gpu
     };
-    // a (750) then c (500) does not fit beside it, so c opens card 1; b (250) first-fits card 0.
+    // a (750) then c (500) does not fit beside it, so c opens card 1; b (250) best-fits card 0 (250 left, card 1 has 500).
     assert_eq!((gpu("-a-"), gpu("-c-"), gpu("-b-")), (0, 1, 0));
     assert_eq!(p.budgets[0].always_on_mib, 1000);
     assert_eq!(p.budgets[1].always_on_mib, 500);
@@ -122,7 +122,8 @@ fn pin_wins_and_reserves_its_port() {
         .find(|d| d.name.as_ref().contains("-a-"))
         .unwrap();
     assert_eq!((b.placement.gpu, b.placement.port.into_inner()), (1, 8300));
-    assert_eq!((a.placement.gpu, a.placement.port.into_inner()), (0, 8301));
+    // Best fit: card 1 has less room left beside the pin, and a still fits there.
+    assert_eq!((a.placement.gpu, a.placement.port.into_inner()), (1, 8301));
 }
 
 #[test]
@@ -406,7 +407,7 @@ fn shortfall_is_reported_for_one_card() {
         "always_on",
         "",
     )));
-    // a takes card 0 (875, room 125); b first-fits card 1 (3000, room 1000); c: card 0 needs 500
+    // a takes card 0 (875, room 125); b fits only card 1 (3000, room 1000); c: card 0 needs 500
     // with room 125 (short 375), card 1 needs 3000 with room 1000 (short 2000).
     let w = want(&c, &f, &[("org/a", None), ("org/b", None), ("org/c", None)]);
     match place(&w, &f, &[]) {
@@ -555,4 +556,109 @@ fn draining_host_takes_nothing_gpu_or_cpu() {
     let f = cpu_fleet(true);
     let p = place(&svc_wanted(&f, "kraken", 0), &f, &[]).unwrap();
     assert_eq!(p.deployments[0].placement.host.as_ref(), "cpu2");
+}
+
+fn three_models(a: &str, b: &str, small: &str) -> Catalogue {
+    cat(&(vllm("org/a", a, 1, "always_on", "")
+        + &vllm("org/b", b, 1, "always_on", "")
+        + &vllm("org/s", small, 1, "always_on", "")))
+}
+
+fn gpu_of(p: &Placed, n: &str) -> u32 {
+    p.deployments
+        .iter()
+        .find(|d| d.name.as_ref().contains(n))
+        .unwrap()
+        .placement
+        .gpu
+}
+
+#[test]
+fn best_fit_packs_a_small_service_onto_the_fuller_card() {
+    // a (600) pinned on card 1, b (300) on card 0: card 1 has 400 left, card 0 700.
+    // s (200) goes to card 1, the fuller one that still fits; first fit would take card 0.
+    let f = fleet(
+        "{index: 0, total_mib: 1000}, {index: 1, total_mib: 1000}",
+        "pins:\n  - {service: vllm, model: org/a, host: gpu1, gpu: 1}\n  - {service: vllm, model: org/b, host: gpu1, gpu: 0}\n",
+    );
+    let c = three_models(
+        "[{min_card_mib: 1, fraction: 0.6}]",
+        "[{min_card_mib: 1, fraction: 0.3}]",
+        "[{min_card_mib: 1, fraction: 0.2}]",
+    );
+    let w = want(&c, &f, &[("org/a", None), ("org/b", None), ("org/s", None)]);
+    let p = place(&w, &f, &[]).unwrap();
+    assert_eq!(
+        (gpu_of(&p, "-a-"), gpu_of(&p, "-b-"), gpu_of(&p, "-s-")),
+        (1, 0, 1)
+    );
+    // Equal room on both cards: the tie goes to the lower GPU index.
+    let f = fleet(
+        "{index: 0, total_mib: 1000}, {index: 1, total_mib: 1000}",
+        "",
+    );
+    let c = cat(&vllm(
+        "org/s",
+        "[{min_card_mib: 1, fraction: 0.2}]",
+        1,
+        "always_on",
+        "",
+    ));
+    let p = place(&want(&c, &f, &[("org/s", None)]), &f, &[]).unwrap();
+    assert_eq!(gpu_of(&p, "-s-"), 0);
+}
+
+#[test]
+fn best_fit_does_not_move_a_running_service() {
+    // s runs on card 1, the emptier one; best fit alone would put it on card 0.
+    let f = fleet(
+        "{index: 0, total_mib: 1000}, {index: 1, total_mib: 1000}",
+        "pins:\n  - {service: vllm, model: org/a, host: gpu1, gpu: 0}\n  - {service: vllm, model: org/b, host: gpu1, gpu: 1}\n",
+    );
+    let c = three_models(
+        "[{min_card_mib: 1, fraction: 0.6}]",
+        "[{min_card_mib: 1, fraction: 0.3}]",
+        "[{min_card_mib: 1, fraction: 0.2}]",
+    );
+    let w = want(&c, &f, &[("org/a", None), ("org/b", None), ("org/s", None)]);
+    let fresh = place(&w, &f, &[]).unwrap();
+    let mut cur: Vec<Deployment> = fresh
+        .deployments
+        .iter()
+        .filter(|d| d.name.as_ref().contains("-s-"))
+        .cloned()
+        .collect();
+    cur[0].placement.gpu = 1;
+    cur[0].placement.port = Port::try_new(8304).unwrap();
+    let p = place(&w, &f, &cur).unwrap();
+    let s = p
+        .deployments
+        .iter()
+        .find(|d| d.name.as_ref().contains("-s-"))
+        .unwrap();
+    assert_eq!((s.placement.gpu, s.placement.port.into_inner()), (1, 8304));
+}
+
+#[test]
+fn a_pin_wins_over_best_fit() {
+    // s is pinned to card 1; unpinned, best fit puts it beside a (600) on card 0.
+    let f = fleet(
+        "{index: 0, total_mib: 1000}, {index: 1, total_mib: 1000}",
+        "pins:\n  - {service: vllm, model: org/s, host: gpu1, gpu: 1}\n",
+    );
+    let c = three_models(
+        "[{min_card_mib: 1, fraction: 0.6}]",
+        "[{min_card_mib: 1, fraction: 0.6}]",
+        "[{min_card_mib: 1, fraction: 0.2}]",
+    );
+    let w = want(&c, &f, &[("org/a", None), ("org/s", None)]);
+    let p = place(&w, &f, &[]).unwrap();
+    assert_eq!(gpu_of(&p, "-s-"), 1);
+    // Without the pin, s joins a on card 0.
+    let f = fleet(
+        "{index: 0, total_mib: 1000}, {index: 1, total_mib: 1000}",
+        "",
+    );
+    let p = place(&w, &f, &[]).unwrap();
+    assert_eq!((gpu_of(&p, "-a-"), gpu_of(&p, "-s-")), (0, 0));
 }

@@ -7,6 +7,7 @@
 - Key rotation both ways: `archaic-deploy-node rotate`, the control's `POST /node/v1/rotate {rotate_node}` or a key older than 365 days makes a next key that the node announces (`rotate` event) and switches to after the control acknowledges it and a reconnect on it succeeds; `{control_next_fp}` pins the control's next key until the node meets it. A failed switch leaves the old key working.
 - Node image `crates/node/Dockerfile` (about 16 MB on distroless).
 - `apply` and placement derivation moved into `archaic-deploy-core`, so the CLI, the node and a control call the same code; apply steps stream with typed outcomes. Hosts may be `node` (`cpu_only`, `draining`); `cpu_only` stays out of existing spec hashes.
+- Placement is best fit: an unpinned deployment, `always_on` or `on_demand`, goes to the card with the least room left that still fits it (was: first fit for `always_on`, the most room for `on_demand`), so whole cards stay free for big models. Pins still come first, a running deployment keeps its card while it still fits, and ties go to the host name, then the GPU index.
 - `ManagedContainer.port_ip`: the host address the port is published on.
 
 - The shipped catalogue, examples and docs name the registry `registry.example`, and a derivation that still resolves to it is refused like the all-zero digest placeholder: set the real images (same digests) in a `--catalogue` overlay. A hygiene test fails on any tracked file naming another registry host, a tS host or a person.
