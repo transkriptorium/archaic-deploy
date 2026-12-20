@@ -9,6 +9,7 @@ use serde_json::json;
 use url::Url;
 
 const ENGINE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/fake-recipes.sh");
+const REG: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/reg-test.yaml");
 const HOSTS: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../examples/fleet-hosts.yaml"
@@ -154,6 +155,8 @@ fn recipe_set(recipe: &str, extra: &[&str]) -> Vec<String> {
         ENGINE,
         "--hosts",
         HOSTS,
+        "--catalogue",
+        REG,
         "--recipes",
         recipe,
     ]
@@ -219,10 +222,15 @@ async fn apply(extra: &[&str], f: &Arc<Fake>) -> (i32, String, String) {
 }
 
 fn derived() -> Vec<Deployment> {
-    derive_all(&["transcribe-pages".into()], HOSTS.as_ref(), &[], ENGINE)
-        .unwrap()
-        .placed
-        .deployments
+    derive_all(
+        &["transcribe-pages".into()],
+        HOSTS.as_ref(),
+        &[REG.into()],
+        ENGINE,
+    )
+    .unwrap()
+    .placed
+    .deployments
 }
 
 fn mc(dep: &Deployment, fleet: Option<&str>, hash: bool) -> ManagedContainer {
@@ -441,7 +449,7 @@ async fn on_demand_creates_are_left_and_on_demand_replacements_restart() {
     assert!(out.contains("left to start on demand"), "{out}");
     assert!(f.calls().is_empty());
     // Running but stale: replaced, then started again.
-    let w = derive_all(&["only-qwen".into()], HOSTS.as_ref(), &[], ENGINE)
+    let w = derive_all(&["only-qwen".into()], HOSTS.as_ref(), &[REG.into()], ENGINE)
         .unwrap()
         .placed
         .deployments;

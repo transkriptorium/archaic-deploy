@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use serde_json::json;
 
 const ENGINE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/fake-recipes.sh");
+const REG: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/reg-test.yaml");
 const HOSTS: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../examples/fleet-hosts.yaml"
@@ -52,7 +53,13 @@ fn hosts(f: Fake) -> Hosts {
 
 /// What the recipes derive, as the containers `apply` would have left running.
 fn applied() -> Vec<ManagedContainer> {
-    let d = derive_all(&["transcribe-pages".into()], HOSTS.as_ref(), &[], ENGINE).unwrap();
+    let d = derive_all(
+        &["transcribe-pages".into()],
+        HOSTS.as_ref(),
+        &[REG.into()],
+        ENGINE,
+    )
+    .unwrap();
     d.placed
         .deployments
         .iter()
@@ -80,6 +87,8 @@ async fn plan(extra: &[&str], h: Option<Hosts>) -> (i32, String, String) {
             ENGINE,
             "--hosts",
             HOSTS,
+            "--catalogue",
+            REG,
             "--recipes",
             "transcribe-pages",
         ]
@@ -136,6 +145,8 @@ async fn plan_out_writes_the_json() {
         [
             "--out",
             f.to_str().unwrap(),
+            "--catalogue",
+            REG,
             "--recipes",
             "transcribe-pages",
         ]

@@ -6,6 +6,9 @@ use serde::Deserialize;
 
 use crate::{GpuFraction, ImageRef, MaxModelLen, ModelId, Mount, ServiceKind};
 
+/// The registry host the public catalogue carries; a private overlay sets the real one.
+pub const PLACEHOLDER_REGISTRY: &str = "registry.example";
+
 #[derive(Debug, thiserror::Error)]
 pub enum CatalogueError {
     #[error("catalogue yaml: {0}")]
@@ -154,12 +157,14 @@ impl Catalogue {
         Ok(cat)
     }
 
-    /// True when the image digest is the all-zero placeholder of an entry whose image is not published yet.
+    /// True when the image is not real yet: its digest is all zeros (not published) or it sits under the public placeholder registry
+    /// (the real host comes from a private catalogue overlay).
     pub fn is_placeholder(image: &ImageRef) -> bool {
-        image
-            .as_ref()
-            .rsplit_once("@sha256:")
-            .is_some_and(|(_, h)| h.bytes().all(|b| b == b'0'))
+        let s = image.as_ref();
+        s.strip_prefix(PLACEHOLDER_REGISTRY)
+            .is_some_and(|r| r.starts_with('/'))
+            || s.rsplit_once("@sha256:")
+                .is_some_and(|(_, h)| h.bytes().all(|b| b == b'0'))
     }
 
     /// Entries of `over` replace the same-key entries of `self`.

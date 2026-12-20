@@ -9,23 +9,23 @@ Placeholders: `<ip>` is the host's private, non-loopback address (an agent host'
 From `images/`:
 
 ```
-docker build -f pero/Dockerfile   -t registry.transkriptorium.ai/archaic/deploy-pero:<tag>   .
-docker build -f layout/Dockerfile -t registry.transkriptorium.ai/archaic/deploy-layout:<tag> .
-docker build -f tatr/Dockerfile   -t registry.transkriptorium.ai/archaic/deploy-tatr:<tag>   .
+docker build -f pero/Dockerfile   -t registry.example/archaic/deploy-pero:<tag>   .
+docker build -f layout/Dockerfile -t registry.example/archaic/deploy-layout:<tag> .
+docker build -f tatr/Dockerfile   -t registry.example/archaic/deploy-tatr:<tag>   .
 ```
 
-Expected: each build ends with `naming to registry.transkriptorium.ai/archaic/deploy-<name>:<tag>` and exit status 0. A failed `sed` or `grep -q "0.0.0.0"` line in a build is a bug, report it.
+Expected: each build ends with `naming to registry.example/archaic/deploy-<name>:<tag>` and exit status 0. A failed `sed` or `grep -q "0.0.0.0"` line in a build is a bug, report it.
 
 Make `<data>/bne` writable by UID 1000 (`chown 1000:1000 <data>/bne`) and `docker pull vllm/vllm-openai:v0.33.0@sha256:d825baf9ce4b1b6bfc5ecc7b79880c7e6748c65a72d697ce3d47607aafa84c6e`.
 
 ## 2. Fill `images/images.lock`
 
 ```
-docker push registry.transkriptorium.ai/archaic/deploy-pero:<tag>      # likewise layout, tatr
-docker inspect --format '{{index .RepoDigests 0}}' registry.transkriptorium.ai/archaic/deploy-pero:<tag>
+docker push registry.example/archaic/deploy-pero:<tag>      # likewise layout, tatr
+docker inspect --format '{{index .RepoDigests 0}}' registry.example/archaic/deploy-pero:<tag>
 ```
 
-Expected: `registry.transkriptorium.ai/archaic/deploy-pero@sha256:<64 hex>`. Put that `sha256:...` digest in `images/images.lock` (third column) and in `examples/deployments.yaml` in place of `REPLACE_AT_RELEASE`. Then `cargo test -p archaic-deploy-core --test images`, expected `test result: ok`.
+Expected: `registry.example/archaic/deploy-pero@sha256:<64 hex>`. Put that `sha256:...` digest in `images/images.lock` (third column) and in `examples/deployments.yaml` in place of `REPLACE_AT_RELEASE`. Then `cargo test -p archaic-deploy-core --test images`, expected `test result: ok`.
 
 ## 3. Start the agent
 
@@ -33,7 +33,7 @@ Expected: `registry.transkriptorium.ai/archaic/deploy-pero@sha256:<64 hex>`. Put
 head -c 32 /dev/urandom | base64 > agent.key && chmod 600 agent.key
 export ARCHAIC_DEPLOY_KEY_GPU1="$(cat agent.key)"
 archaic-deploy-agent --bind <ip> --key-file agent.key \
-  --allow-image-prefix registry.transkriptorium.ai/archaic/deploy- \
+  --allow-image-prefix registry.example/archaic/deploy- \
   --allow-image-prefix vllm/vllm-openai: \
   --allow-mount-root <data> --allow-mount-root /srv/hf-cache &
 curl -s http://<ip>:7070/healthz

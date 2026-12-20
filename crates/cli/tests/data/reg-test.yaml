@@ -1,0 +1,10 @@
+# Test stand-in for a private overlay: the real registry host replaces the public placeholder, digests unchanged.
+services:
+  layout:
+    image: "reg.test/archaic/deploy-layout@sha256:a143c7e345f36a60c9eb5ac12a1cb1813f86b4039849706a19b14c74d44b9c60"
+  pero:
+    image: "reg.test/archaic/deploy-pero@sha256:d3ad1cc23f87f03ee487b99e9585059f910609a258f8ab22388534af929bb884"
+  tatr:
+    image: "reg.test/archaic/deploy-tatr@sha256:ca840e4cc1e0dd8fc954eb74c97ea9dac95830ea71b4ddb384db4e7be23ed33a"
+  kraken:
+    image: "reg.test/archaic/deploy-kraken@sha256:0000000000000000000000000000000000000000000000000000000000000000"

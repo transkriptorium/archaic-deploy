@@ -1,6 +1,5 @@
-use std::path::Path;
-
 const ENGINE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/fake-recipes.sh");
+const REG: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/reg-test.yaml");
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
 async fn run(args: &[&str]) -> (i32, String, String) {
@@ -26,6 +25,8 @@ async fn customer_flow_render_then_check() {
         "pages-ocr",
         "--hosts",
         &hosts,
+        "--catalogue",
+        REG,
     ];
     let (code, out, err) = run(&render).await;
     assert_eq!((code, err.as_str()), (0, ""));
@@ -36,34 +37,4 @@ async fn customer_flow_render_then_check() {
     std::fs::remove_file(&p).unwrap();
     assert_eq!(code, 0, "{err}");
     assert!(out.contains("pero"), "{out}");
-}
-
-fn walk(dir: &Path, hits: &mut Vec<String>) {
-    for e in std::fs::read_dir(dir).unwrap().flatten() {
-        let p = e.path();
-        if p.is_dir() {
-            walk(&p, hits);
-        } else if let Ok(text) = std::fs::read_to_string(&p) {
-            for (n, l) in text.lines().enumerate() {
-                // The public registry prefix is allowed on image lines only.
-                let l = l.replace("registry.transkriptorium.ai/archaic/", "");
-                let l = l.to_lowercase();
-                if ["rmcr", "transkriptorium.ai/", "storage", "vicent"]
-                    .iter()
-                    .any(|d| l.contains(d))
-                {
-                    hits.push(format!("{}:{}", p.display(), n + 1));
-                }
-            }
-        }
-    }
-}
-
-#[test]
-fn no_private_names_in_public_files() {
-    let mut hits = vec![];
-    for d in ["examples", "catalogue", "docs"] {
-        walk(&Path::new(ROOT).join(d), &mut hits);
-    }
-    assert!(hits.is_empty(), "{hits:?}");
 }

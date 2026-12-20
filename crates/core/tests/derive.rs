@@ -71,7 +71,7 @@ fn same_vllm_model_from_two_recipes_is_one_deployment_with_largest_context() {
 
 #[test]
 fn names_are_stable_and_valid() {
-    let cat = Catalogue::shipped();
+    let cat = real_catalogue();
     let w = derive(
         &[reqs("a", "", r#""pero":{"concurrency":1}"#)],
         &cat,
@@ -96,7 +96,7 @@ fn names_are_stable_and_valid() {
 
 #[test]
 fn live_recipe_makes_always_on_others_on_demand_30() {
-    let cat = Catalogue::shipped();
+    let cat = real_catalogue();
     let rs = [
         reqs("a", "", ""),
         RecipeReqs::from_json(
@@ -128,7 +128,7 @@ fn live_recipe_makes_always_on_others_on_demand_30() {
 
 #[test]
 fn fleet_override_beats_default() {
-    let cat = Catalogue::shipped();
+    let cat = real_catalogue();
     let f = fleet(&format!(
         "policies:\n  - {{service: vllm, policy: always_on}}\n  - {{service: vllm, model: {QWEN}, policy: on_demand}}\n  - {{service: layout, policy: always_on}}\n"
     ));
@@ -233,4 +233,41 @@ fn an_all_zero_digest_is_refused_when_deriving_and_names_the_entry() {
         e.to_string().contains("m/z") && e.to_string().contains("placeholder"),
         "{e}"
     );
+}
+
+const LAYOUT_DIGEST: &str =
+    "sha256:a143c7e345f36a60c9eb5ac12a1cb1813f86b4039849706a19b14c74d44b9c60";
+const PERO_DIGEST: &str = "sha256:d3ad1cc23f87f03ee487b99e9585059f910609a258f8ab22388534af929bb884";
+
+fn pero_req() -> RecipeReqs {
+    RecipeReqs::from_json(r#"{"recipe":"a","models":{},"services":{"pero":{"concurrency":1}}}"#)
+        .unwrap()
+}
+
+#[test]
+fn derivation_refuses_a_placeholder_registry_image() {
+    let e = derive(&[pero_req()], &Catalogue::shipped(), &fleet("")).unwrap_err();
+    assert!(
+        matches!(&e, DeriveError::PlaceholderImage(n) if n == "pero"),
+        "{e}"
+    );
+    assert!(e.to_string().contains("overlay"), "{e}");
+}
+
+#[test]
+fn overlay_with_the_real_host_derives() {
+    let over = Catalogue::from_layers(&[format!(
+        "services:\n  pero:\n    image: \"reg.test/archaic/deploy-pero@{PERO_DIGEST}\"\n"
+    )])
+    .unwrap();
+    let w = derive(&[pero_req()], &over, &fleet("")).unwrap();
+    assert!(w[0].image.as_ref().starts_with("reg.test/"), "{:?}", w[0]);
+}
+
+/// The shipped catalogue with the real registry set, as a private overlay does.
+fn real_catalogue() -> Catalogue {
+    Catalogue::from_layers(&[format!(
+        "services:\n  layout:\n    image: \"reg.test/archaic/deploy-layout@{LAYOUT_DIGEST}\"\n  pero:\n    image: \"reg.test/archaic/deploy-pero@{PERO_DIGEST}\"\n"
+    )])
+    .unwrap()
 }

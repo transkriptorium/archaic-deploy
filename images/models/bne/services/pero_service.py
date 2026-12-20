@@ -102,7 +102,7 @@ class H(BaseHTTPRequestHandler):
             if _rss() > RSS_MAX and LOCK.acquire(timeout=600):   # recycle between requests (holding the lock: no page is mid-way)
                 print(time.strftime('%Y-%m-%d %H:%M:%S'), 'PERO_RSS_RECYCLE', PORT, round(_rss() / 1024 ** 3, 1), 'GB after', N[0], 'pages', file=sys.stderr, flush=True)
                 self.wfile.flush(); os.execv(sys.executable, sys.orig_argv)
-        except Exception as e:   # 20 Nov (Vicent): every 500 is logged with its exception (stderr -> svc_*.log)
+        except Exception as e:   # every 500 is logged with its exception (stderr -> svc_*.log)
             print(time.strftime('%Y-%m-%d %H:%M:%S'), 'PERO_500', PORT, self.headers.get('X-Page-Id', '?'), repr(e)[:500], file=sys.stderr, flush=True)
             self._send(500, dict(error=repr(e)[:500]))
 

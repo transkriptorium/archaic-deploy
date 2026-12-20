@@ -32,6 +32,8 @@ Examples: `examples/fleet-hosts.yaml` (one agent host) and `examples/fleet-local
 - `vllm`: per model id, the `image` (pinned by digest), `default_max_model_len`, `fractions` (a list of `{min_card_mib, fraction}`; the entry with the largest `min_card_mib` not above the card size wins), optional `model_path` (weights mounted at a path: vLLM gets `--model <path> --served-model-name <model id>`), `max_num_seqs`, `limit_mm_per_prompt`, `env`, `mounts`, `extra_args` and `replicas`. The context length is the larger of the default and the largest context a recipe asks for.
 - `services`: per service (`pero`, `layout`, `tatr`, `kraken`), the `image`, `gpu_memory_mib`, `replicas`, `mounts`, `env` and `args`.
 
+The shipped `pero`, `layout`, `tatr` and `kraken` images are under `registry.example`, a placeholder: deriving refuses it until a layer sets the real `image` (same digest) of every service you use.
+
 `--catalogue <file>` layers a file over the shipped catalogue; use it for your own models or mount paths. Repeat the flag to layer several files (for example a shared one, a private one and a host-local one): they merge in order, maps key by key and anything else (a `mounts` list, a value) replaced by the later file, so a later file may hold just the fields it sets. The result is validated once, so an empty `host_path` in one file is fine when a later file fills it, and is refused, naming the entry, when none does. Unknown keys are refused.
 
 ## Naming, placement, policy
