@@ -492,3 +492,43 @@ fn wire_bodies_round_trip_json() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn a_node_that_answers_pings_but_not_requests_times_out() {
+    let svc = Router::new().route("/node/v1/hang", get(std::future::pending::<&'static str>));
+    let (conn, served) = tunnel(svc, Limits::default()).await;
+    tokio::spawn(served); // polled, so pings are answered
+    let t = Instant::now();
+    let err = conn
+        .send_within(get_req("/node/v1/hang"), Duration::from_millis(200))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, TunnelError::TimedOut(_)), "{err:?}");
+    assert!(t.elapsed() < Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn a_path_cannot_climb_out_of_the_node_api() {
+    let svc = Router::new()
+        .route("/node/v1/ping", get(|| async { "pong" }))
+        .route("/admin/v1/secret", get(|| async { "leaked" }))
+        .route("/secret", get(|| async { "leaked" }));
+    let (conn, served) = tunnel(svc, Limits::default()).await;
+    tokio::spawn(served);
+    for path in [
+        "/node/v1/../admin/v1/secret",
+        "/node/v1/%2e%2e/admin/v1/secret",
+        "/node/v1/%2E%2E/secret",
+        "/node/v1/..%2fadmin/v1/secret",
+        "/svc/../admin/v1/secret",
+        "/svc/%2e%2e/%2e%2e/secret",
+        "/node/v1/./../secret",
+        "//admin/v1/secret",
+        "/admin/v1/secret",
+        "/node/v1",
+    ] {
+        let (status, body) = text(conn.send(get_req(path)).await.unwrap()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+        assert_ne!(body, "leaked", "{path}");
+    }
+}

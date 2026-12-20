@@ -15,6 +15,6 @@ pub use pin::{
     pinned_server_config,
 };
 pub use tunnel::{
-    CONNECT_PATH, Limits, NodeConn, Served, TunnelError, UPGRADE, accept_upgraded, dial,
-    serve_node, sse_events,
+    CONNECT_PATH, Limits, NodeConn, SEND_TIMEOUT, Served, TunnelError, UPGRADE, dial, serve_node,
+    sse_events,
 };

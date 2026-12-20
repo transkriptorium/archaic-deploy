@@ -34,6 +34,9 @@ use crate::{ALPN_NODE, Fingerprint, HANDSHAKE_TIMEOUT, peer_fingerprint};
 pub const UPGRADE: &str = "archaic-node/1";
 pub const CONNECT_PATH: &str = "/node/v1/connect";
 
+/// How long `NodeConn::send` waits for a response head.
+pub const SEND_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// The only paths the control can reach on a node.
 const NODE_API: [&str; 2] = ["/node/v1/", "/svc/"];
 
@@ -237,8 +240,9 @@ where
     Ok((fp, accept_upgraded(upgraded, l).await?))
 }
 
-/// Control side: the HTTP/2 client over an upgraded node connection.
-pub async fn accept_upgraded(io: Upgraded, l: &Limits) -> Result<NodeConn, TunnelError> {
+/// Control side: the HTTP/2 client over an upgraded node connection. Only
+/// `serve_node` calls it: the upgraded IO carries no pin evidence of its own.
+pub(crate) async fn accept_upgraded(io: Upgraded, l: &Limits) -> Result<NodeConn, TunnelError> {
     let (send, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
         .timer(TokioTimer::new())
         .initial_max_send_streams(l.max_streams as usize)
@@ -267,10 +271,28 @@ pub struct NodeConn {
 }
 
 impl NodeConn {
+    /// `send_within` with `SEND_TIMEOUT`.
     pub async fn send(&self, req: Request<Body>) -> Result<Response<Incoming>, TunnelError> {
+        self.send_within(req, SEND_TIMEOUT).await
+    }
+
+    /// Sends `req` and waits for the response head for at most `timeout`. Pings
+    /// keep a node that never answers alive, so without this a caller waits
+    /// forever. The body is not covered: the caller bounds it.
+    pub async fn send_within(
+        &self,
+        req: Request<Body>,
+        timeout: Duration,
+    ) -> Result<Response<Incoming>, TunnelError> {
         let mut send = self.send.clone();
-        send.ready().await?;
-        Ok(send.send_request(req).await?)
+        let head = async {
+            send.ready().await?;
+            send.send_request(req).await
+        };
+        match tokio::time::timeout(timeout, head).await {
+            Ok(res) => Ok(res?),
+            Err(_) => Err(TunnelError::TimedOut(timeout)),
+        }
     }
 
     /// Resolves once the connection has ended, for whatever reason.
