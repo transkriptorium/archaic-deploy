@@ -1,0 +1,33 @@
+[package]
+name = "archaic-deploy-node"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+archaic-deploy-agent = { path = "../agent" }
+archaic-deploy-core = { path = "../core" }
+archaic-deploy-docker = { path = "../docker" }
+archaic-deploy-fleet = { path = "../fleet" }
+async-trait.workspace = true
+axum.workspace = true
+clap.workspace = true
+futures-util = "0.3"
+getrandom.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util = { workspace = true, features = ["tokio"] }
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sysinfo = { version = "0.40", default-features = false, features = ["disk", "system"] }
+tokio.workspace = true
+tokio-rustls.workspace = true
+
+[dev-dependencies]
+tower.workspace = true
+
+[[bin]]
+name = "archaic-deploy-node"
+path = "src/main.rs"
