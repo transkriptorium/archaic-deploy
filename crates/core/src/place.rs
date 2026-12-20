@@ -124,8 +124,9 @@ fn is_always(w: &Wanted) -> bool {
     w.policy.kind == PolicyKind::AlwaysOn
 }
 
-/// Best fit: the usable card with the least room that still fits `w`, so whole cards stay
-/// free for big models. Ties go to the first card (host name, then GPU index).
+/// Always-on: best fit, the usable card with the least room that still fits `w`, so whole
+/// cards stay free for big models. On-demand: the most room, so it can wake beside the others.
+/// Ties go to the first card (host name, then GPU index).
 fn pick(cards: &[Card], w: &Wanted, ok: &dyn Fn(&Card) -> bool) -> Option<usize> {
     cards
         .iter()
@@ -133,7 +134,7 @@ fn pick(cards: &[Card], w: &Wanted, ok: &dyn Fn(&Card) -> bool) -> Option<usize>
         .filter(|(_, c)| ok(c) && usable(c, w))
         .map(|(i, c)| (i, c.room(w.service == ServiceKind::Vllm), c))
         .filter(|(_, room, c)| want(w, c.total).is_some_and(|r| r <= *room))
-        .min_by_key(|&(i, room, _)| (room, i))
+        .min_by_key(|&(i, room, _)| (if is_always(w) { room } else { u64::MAX - room }, i))
         .map(|(i, _, _)| i)
 }
 
@@ -386,7 +387,7 @@ pub fn place(
             }
         }
 
-        // Best-fit decreasing: always-on before on-demand, largest request first.
+        // Decreasing size: always-on (best fit) before on-demand (most room), largest first.
         let mut rest: Vec<usize> = order
             .iter()
             .copied()

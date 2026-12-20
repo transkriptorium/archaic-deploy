@@ -670,3 +670,23 @@ fn place_checked_accepts_a_cpu_node_placement() {
     assert!(p.deployments[0].placement.cpu_only);
     assert_eq!(file.deployments.len(), 1);
 }
+
+#[test]
+fn on_demand_goes_to_the_card_with_the_most_room() {
+    // a (600, always-on) pinned on card 0; two on-demand deployments both go to card 1.
+    let f = fleet(
+        "{index: 0, total_mib: 1000}, {index: 1, total_mib: 1000}",
+        "pins:\n  - {service: vllm, model: org/a, host: gpu1, gpu: 0}\npolicies:\n  - {service: vllm, model: org/b, policy: {kind: on_demand, idle_stop_minutes: 30}}\n  - {service: vllm, model: org/s, policy: {kind: on_demand, idle_stop_minutes: 30}}\n",
+    );
+    let c = three_models(
+        "[{min_card_mib: 1, fraction: 0.6}]",
+        "[{min_card_mib: 1, fraction: 0.3}]",
+        "[{min_card_mib: 1, fraction: 0.2}]",
+    );
+    let w = want(&c, &f, &[("org/a", None), ("org/b", None), ("org/s", None)]);
+    let p = place(&w, &f, &[]).unwrap();
+    assert_eq!(
+        (gpu_of(&p, "-a-"), gpu_of(&p, "-b-"), gpu_of(&p, "-s-")),
+        (0, 1, 1)
+    );
+}
