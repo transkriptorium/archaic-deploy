@@ -68,6 +68,7 @@ pub(crate) struct Ctx {
     key_created: u64,
     pub(crate) dir: PathBuf,
     pub(crate) unpaired: Notify,
+    pub(crate) gone: std::sync::atomic::AtomicBool,
     pub(crate) svc_timeout: Duration,
     pub(crate) svc_max_body: usize,
 }
@@ -156,6 +157,7 @@ pub async fn run<H: Host + 'static>(
         key_created: Identity::created_at(dir, KEY_STEM),
         dir: dir.clone(),
         unpaired: Notify::new(),
+        gone: Default::default(),
         svc_timeout: cfg.svc_timeout,
         svc_max_body: cfg.svc_max_body,
     });

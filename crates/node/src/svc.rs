@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use archaic_deploy_core::{DeploymentName, State};
+use archaic_deploy_core::{ContainerState, DeploymentName, State};
 use axum::body::Body;
 use axum::extract::State as Ax;
 use axum::http::header::{CONNECTION, CONTENT_LENGTH, HOST};
@@ -66,7 +66,7 @@ fn split(path: &str) -> Result<(DeploymentName, &str), Fail> {
         )
     })?;
     let lower = tail.to_ascii_lowercase();
-    let tricky = ["%2e", "%2f", "%5c", "%00"]
+    let tricky = ["%2e", "%2f", "%5c", "%00", "%25"]
         .iter()
         .any(|p| lower.contains(p))
         || tail.contains('\\')
@@ -102,11 +102,13 @@ async fn forward(ctx: &Ctx, req: Request<Body>) -> Result<Response, Fail> {
         )
     })?;
     let port = st.url.as_ref().and_then(|u| u.port());
+    // The policy publishes only on 127.0.0.1, so the owned, running container's
+    // published port is the one address this node may reach.
     let mine = owned_containers(ctx.node.host().as_ref(), ctx.node.fleet())
         .await
         .map_err(|e| fail(StatusCode::BAD_GATEWAY, "host_unreachable", e.to_string()))?
         .iter()
-        .any(|c| c.deployment == name);
+        .any(|c| c.deployment == name && c.state == ContainerState::Running && c.port == port);
     let Some(port) = port.filter(|_| st.state == State::Ready && mine) else {
         return Err(fail(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -185,6 +187,7 @@ mod tests {
             "/svc/kraken/a%2Fb",
             "/svc/kraken/a%5cb",
             "/svc/kraken/a\\b",
+            "/svc/kraken/%252e%252e/x",
         ] {
             assert_eq!(split(bad).unwrap_err().0, 400, "{bad}");
         }

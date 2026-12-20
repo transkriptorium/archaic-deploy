@@ -89,6 +89,9 @@ pub(crate) fn router(ctx: Arc<Ctx>) -> Router {
 
 /// The control forgets this node: drop the pin, leave the containers, stop dialing.
 async fn unpair(State(ctx): State<Arc<Ctx>>) -> Result<StatusCode, Fail> {
+    // Not while a phase runs, and no phase after: nothing rewrites desired.json.
+    let _g = ctx.node.hold().await.ok_or_else(busy)?;
+    ctx.gone.store(true, std::sync::atomic::Ordering::SeqCst);
     crate::unpair(&ctx.dir, None)
         .await
         .map_err(|e| Fail(StatusCode::INTERNAL_SERVER_ERROR, "unpair", e))?;
@@ -120,6 +123,14 @@ async fn events(State(ctx): State<Arc<Ctx>>) -> impl IntoResponse {
 }
 
 async fn desired(State(ctx): State<Arc<Ctx>>, Json(a): Json<NodeApply>) -> Response {
+    if ctx.gone.load(std::sync::atomic::Ordering::SeqCst) {
+        return Fail(
+            StatusCode::GONE,
+            "unpaired",
+            "this node was unpaired".into(),
+        )
+        .into_response();
+    }
     match ctx.node.desired(a).await {
         Ok(()) => StatusCode::ACCEPTED.into_response(),
         Err(Refusal::Busy) => busy().into_response(),

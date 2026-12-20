@@ -571,14 +571,14 @@ fn non_loopback_publish_is_refused_on_a_node() {
         "::",
         "fd00::1",
         "::ffff:127.0.0.1",
+        "127.0.0.2",
+        "::1",
     ] {
         spec.publish = Some((ip.parse().unwrap(), 8300, 8000));
         assert!(p.check(&spec).is_err(), "{ip}");
     }
-    for ip in ["127.0.0.1", "127.0.0.2", "::1"] {
-        spec.publish = Some((ip.parse().unwrap(), 8300, 8000));
-        assert!(p.check(&spec).is_ok(), "{ip}");
-    }
+    spec.publish = Some(("127.0.0.1".parse().unwrap(), 8300, 8000));
+    assert!(p.check(&spec).is_ok());
     // The agent's own rule still allows a private address.
     spec.image = "registry.example/vllm:1".into();
     spec.publish = Some(("10.0.0.5".parse().unwrap(), 8300, 8000));

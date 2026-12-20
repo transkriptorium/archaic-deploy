@@ -125,6 +125,14 @@ async fn each_violation_is_refused_at_start() {
             Box::new(|s| s.mounts[1].host_path = rw("").to_string_lossy().into_owned()),
         ),
         (
+            "another loopback address",
+            Box::new(|s| s.publish = Some(("127.0.0.2".parse().unwrap(), 8300, 8000))),
+        ),
+        (
+            "IPv6 loopback bind",
+            Box::new(|s| s.publish = Some(("::1".parse().unwrap(), 8300, 8000))),
+        ),
+        (
             "IPv6 unspecified bind",
             Box::new(|s| s.publish = Some(("::".parse().unwrap(), 8300, 8000))),
         ),

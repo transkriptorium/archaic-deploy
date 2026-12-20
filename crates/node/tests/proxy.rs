@@ -93,6 +93,18 @@ struct Rig {
 
 /// A paired node that adopts `kraken` on `port`, its container labelled `fleet`.
 async fn rig(name: &str, port: u16, fleet: &str, up: bool, tune: impl FnOnce(&mut RunCfg)) -> Rig {
+    rig_with(name, port, fleet, up, tune, |_| {}).await
+}
+
+/// `edit` changes the container the fake host holds.
+async fn rig_with(
+    name: &str,
+    port: u16,
+    fleet: &str,
+    up: bool,
+    tune: impl FnOnce(&mut RunCfg),
+    edit: impl FnOnce(&mut ManagedContainer),
+) -> Rig {
     let c = control().await;
     let dir = temp_dir(name);
     let me: Identity = paired_state(&dir, &c);
@@ -107,7 +119,9 @@ async fn rig(name: &str, port: u16, fleet: &str, up: bool, tune: impl FnOnce(&mu
     )
     .unwrap();
     let fake = FakeHost::default();
-    fake.add(running(&d, fleet));
+    let mut cont = running(&d, fleet);
+    edit(&mut cont);
+    fake.add(cont);
     let policy = AgentPolicy::for_node("reg.test", vec![], vec![]).unwrap();
     let host = Arc::new(PolicyHost::new(fake, policy, "fleet-a".into()).unwrap());
     let mut cfg = RunCfg::new(NodeState::load(&dir).unwrap());
@@ -288,4 +302,28 @@ async fn svc_proxy_bounds_the_body_and_the_wait() {
         StatusCode::GATEWAY_TIMEOUT
     );
     done(r);
+}
+
+#[tokio::test]
+async fn svc_proxy_reaches_only_the_port_the_owned_container_published() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let port = backend(hits.clone()).await;
+    // The Manager says `port`, the container publishes another (a loopback port that
+    // is not this deployment's): refused, and nothing is connected.
+    let r = rig_with(
+        "proxy-port",
+        port,
+        "fleet-a",
+        true,
+        |_| {},
+        |c| c.port = Some(port ^ 1),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        fetch(&r, "/svc/kraken/x").await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    done(r);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
 }

@@ -106,7 +106,7 @@ fn container_id(raw: String) -> Result<ContainerId, (StatusCode, Json<ErrorBody>
 pub struct AgentPolicy {
     image_prefixes: Vec<String>,
     mount_roots: Vec<PathBuf>,
-    /// The node's stricter rule: an image pinned by digest, publish on loopback
+    /// The node's stricter rule: an image pinned by digest, publish on exactly 127.0.0.1
     /// only, only archaic-deploy labels, no symlink anywhere in a mount path,
     /// `mount_roots` read-only and writable mounts only in `rw_roots`.
     node: bool,
@@ -328,7 +328,7 @@ impl AgentPolicy {
             }
         }
         if let Some((ip, host_port, _)) = spec.publish {
-            if BindAddr::new(ip).is_err() || (self.node && !ip.is_loopback()) {
+            if BindAddr::new(ip).is_err() || (self.node && ip != std::net::Ipv4Addr::LOCALHOST) {
                 return Err(format!("publishing on {ip} is not allowed"));
             }
             if Port::try_new(host_port).is_err() {

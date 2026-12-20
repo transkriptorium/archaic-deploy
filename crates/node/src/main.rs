@@ -117,6 +117,9 @@ async fn go(a: Args) -> Result<(), String> {
             cfg.allow_registries = vec![registry];
             cfg.mount_roots = mount_roots.into_iter().chain(rw_roots).collect();
             run(cfg, host, Arc::new(HttpProbe::new()), Arc::new(SystemClock)).await;
+            // `run` only returns when the control unpaired this node.
+            eprintln!("unpaired by the control; exiting");
+            std::process::exit(archaic_deploy_node::EXIT_UNPAIRED);
         }
         Cmd::Unpair { state_dir, stop } => {
             let docker = stop
