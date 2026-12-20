@@ -1,0 +1,23 @@
+[package]
+name = "archaic-deploy-fleet"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+archaic-deploy-core = { path = "../core" }
+nutype.workspace = true
+base64.workspace = true
+getrandom.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+x509-parser.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true
