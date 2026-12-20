@@ -105,6 +105,8 @@ fn container_id(raw: String) -> Result<ContainerId, (StatusCode, Json<ErrorBody>
 pub struct AgentPolicy {
     pub image_prefixes: Vec<String>,
     pub mount_roots: Vec<PathBuf>,
+    /// The node's stricter rule: an image pinned by digest, publish on loopback only.
+    pub node: bool,
 }
 
 impl AgentPolicy {
@@ -112,6 +114,15 @@ impl AgentPolicy {
     pub fn new(image_prefixes: Vec<String>, mount_roots: Vec<PathBuf>) -> Result<Self, String> {
         if image_prefixes.is_empty() || image_prefixes.iter().any(String::is_empty) {
             return Err("at least one non-empty --allow-image-prefix is required".into());
+        }
+        // A bare host would also match a look-alike host that merely starts with it.
+        if let Some(p) = image_prefixes
+            .iter()
+            .find(|p| p.split_once('/').is_none_or(|(host, _)| host.is_empty()))
+        {
+            return Err(format!(
+                "--allow-image-prefix {p} must be a host followed by a /, as in registry.example/archaic/deploy-"
+            ));
         }
         if let Some(r) = mount_roots
             .iter()
@@ -138,19 +149,51 @@ impl AgentPolicy {
         Ok(Self {
             image_prefixes,
             mount_roots,
+            node: false,
         })
     }
 
-    /// The spec to run: the same, with every mount path replaced by the real path that was checked.
-    fn check(&self, spec: &ContainerSpec) -> Result<ContainerSpec, String> {
-        let mut spec = spec.clone();
-        if !self
+    /// A node's policy: images from exactly `registry` (`host[:port]`), pinned by
+    /// digest; publish on loopback only; mounts inside `mount_roots`.
+    pub fn for_node(registry: &str, mount_roots: Vec<PathBuf>) -> Result<Self, String> {
+        let host_ok = !registry.is_empty()
+            && registry
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || ".-:[]".contains(c));
+        if !host_ok {
+            return Err(format!(
+                "--allow-registry {registry:?} must be a registry host[:port]"
+            ));
+        }
+        let mut p = Self::new(vec![format!("{registry}/")], mount_roots)?;
+        p.node = true;
+        Ok(p)
+    }
+
+    /// The image alone: an allowed prefix and, on a node, `@sha256:` and 64
+    /// lowercase hex at the very end and nowhere else.
+    pub fn check_image(&self, image: &str) -> Result<(), String> {
+        let prefixed = self
             .image_prefixes
             .iter()
-            .any(|p| spec.image.starts_with(p.as_str()))
-        {
-            return Err(format!("image {} is not allowed", spec.image));
+            .any(|p| image.starts_with(p.as_str()));
+        let pinned = !self.node
+            || image.split_once('@').is_some_and(|(_, d)| {
+                d.strip_prefix("sha256:").is_some_and(|h| {
+                    h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                })
+            });
+        if prefixed && pinned {
+            Ok(())
+        } else {
+            Err(format!("image {image} is not allowed"))
         }
+    }
+
+    /// The spec to run: the same, with every mount path replaced by the real path that was checked.
+    pub fn check(&self, spec: &ContainerSpec) -> Result<ContainerSpec, String> {
+        let mut spec = spec.clone();
+        self.check_image(&spec.image)?;
         if !spec.labels.contains_key(LABEL_DEPLOYMENT) {
             return Err("the deployment label is required".into());
         }
@@ -162,7 +205,7 @@ impl AgentPolicy {
             return Err(format!("container name {} is not allowed", spec.name));
         }
         if let Some((ip, host_port, _)) = spec.publish {
-            if BindAddr::new(ip).is_err() {
+            if BindAddr::new(ip).is_err() || (self.node && !ip.is_loopback()) {
                 return Err(format!("publishing on {ip} is not allowed"));
             }
             if Port::try_new(host_port).is_err() {

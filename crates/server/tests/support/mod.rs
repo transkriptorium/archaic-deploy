@@ -130,6 +130,9 @@ impl ContainerRuntime for FakeHost {
         }
         Ok(g.containers.clone())
     }
+    async fn pull(&self, _: &str) -> Result<(), HostError> {
+        Ok(())
+    }
 }
 
 #[async_trait]

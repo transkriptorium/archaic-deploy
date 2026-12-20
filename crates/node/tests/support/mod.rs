@@ -127,17 +127,19 @@ pub fn temp_dir(name: &str) -> std::path::PathBuf {
 }
 
 /// Three containers: this fleet's, an agent-managed one (no fleet label) and
-/// another fleet's. `stopped` records what the node stopped.
-#[derive(Default)]
+/// another fleet's. `stopped` records what the node stopped; `calls` records
+/// `start <name>`, `logs <id>` and `pull <image>`. Clones share both logs.
+#[derive(Default, Clone)]
 pub struct FakeHost {
-    pub stopped: std::sync::Mutex<Vec<String>>,
+    pub stopped: Arc<std::sync::Mutex<Vec<String>>>,
+    pub calls: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 pub fn container(id: &str, fleet: Option<&str>) -> ManagedContainer {
     ManagedContainer {
         id: ContainerId(id.into()),
         deployment: archaic_deploy_core::DeploymentName::try_new(id.to_string()).unwrap(),
-        name: id.into(),
+        name: format!("archaic-deploy-{id}"),
         state: ContainerState::Running,
         labels: fleet
             .map(|f| (archaic_deploy_core::LABEL_FLEET.to_string(), f.to_string()))
@@ -150,18 +152,23 @@ pub fn container(id: &str, fleet: Option<&str>) -> ManagedContainer {
 
 #[async_trait]
 impl ContainerRuntime for FakeHost {
-    async fn start(&self, _: &ContainerSpec) -> Result<ContainerId, HostError> {
-        unimplemented!()
+    async fn start(&self, spec: &ContainerSpec) -> Result<ContainerId, HostError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("start {}", spec.name));
+        Ok(ContainerId("new".into()))
     }
     async fn stop(&self, id: &ContainerId) -> Result<(), HostError> {
         self.stopped.lock().unwrap().push(id.0.clone());
         Ok(())
     }
     async fn state(&self, _: &ContainerId) -> Result<ContainerState, HostError> {
-        unimplemented!()
+        Ok(ContainerState::Running)
     }
-    async fn logs(&self, _: &ContainerId, _: usize) -> Result<Vec<String>, HostError> {
-        unimplemented!()
+    async fn logs(&self, id: &ContainerId, _: usize) -> Result<Vec<String>, HostError> {
+        self.calls.lock().unwrap().push(format!("logs {}", id.0));
+        Ok(vec![])
     }
     async fn list_managed(&self) -> Result<Vec<ManagedContainer>, HostError> {
         Ok(vec![
@@ -169,6 +176,10 @@ impl ContainerRuntime for FakeHost {
             container("agent", None),
             container("other", Some("fleet-b")),
         ])
+    }
+    async fn pull(&self, image: &str) -> Result<(), HostError> {
+        self.calls.lock().unwrap().push(format!("pull {image}"));
+        Ok(())
     }
 }
 

@@ -53,6 +53,9 @@ pub async fn pair(bundle: &str, dir: &Path, now: u64) -> Result<ControlPin, Stri
             .connect(name, tcp)
             .await
             .map_err(|e| format!("TLS to the control: {e}"))?;
+        if tls.get_ref().1.alpn_protocol() != Some(ALPN_PAIR) {
+            return Err("the control did not negotiate the pairing protocol".to_string());
+        }
         // Pairing is HTTP/1.1.
         let (mut send, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
             .await

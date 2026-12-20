@@ -27,6 +27,7 @@ tokio-rustls.workspace = true
 
 [dev-dependencies]
 tower.workspace = true
+url.workspace = true
 
 [[bin]]
 name = "archaic-deploy-node"

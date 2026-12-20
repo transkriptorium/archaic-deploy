@@ -290,9 +290,9 @@ async fn oversized_body_is_refused() {
 #[test]
 fn policy_needs_a_prefix_and_sane_roots() {
     assert!(AgentPolicy::new(vec![], vec![]).is_err());
-    assert!(AgentPolicy::new(vec!["a".into()], vec!["/".into()]).is_err());
-    assert!(AgentPolicy::new(vec!["a".into()], vec!["rel".into()]).is_err());
-    assert!(AgentPolicy::new(vec!["a".into()], vec!["/nonexistent-root".into()]).is_err());
+    assert!(AgentPolicy::new(vec!["a/".into()], vec!["/".into()]).is_err());
+    assert!(AgentPolicy::new(vec!["a/".into()], vec!["rel".into()]).is_err());
+    assert!(AgentPolicy::new(vec!["a/".into()], vec!["/nonexistent-root".into()]).is_err());
 }
 
 #[tokio::test]
@@ -423,4 +423,126 @@ fn old_agent_reply_without_labels_still_parses() {
     )
     .unwrap();
     assert!(m.labels.is_empty() && m.image.is_empty());
+}
+
+const DIGEST: &str = "a143c7e345f36a60c9eb5ac12a1cb1813f86b4039849706a19b14c74d44b9c60";
+
+fn node_policy() -> AgentPolicy {
+    AgentPolicy::for_node("reg.test", vec![root()]).unwrap()
+}
+
+#[test]
+fn image_without_digest_is_refused() {
+    let p = node_policy();
+    assert!(p.check_image("reg.test/archaic/x:1").is_err());
+    assert!(
+        p.check_image(&format!("reg.test/archaic/x@sha256:{DIGEST}"))
+            .is_ok()
+    );
+    // Upper-case hex, a short digest and another algorithm are not the anchored form.
+    let upper = DIGEST.to_uppercase();
+    assert!(
+        p.check_image(&format!("reg.test/archaic/x@sha256:{upper}"))
+            .is_err()
+    );
+    assert!(
+        p.check_image(&format!("reg.test/archaic/x@sha256:{}", &DIGEST[1..]))
+            .is_err()
+    );
+    assert!(
+        p.check_image(&format!("reg.test/archaic/x@sha512:{DIGEST}"))
+            .is_err()
+    );
+}
+
+#[test]
+fn digest_with_trailing_junk_is_refused() {
+    let p = node_policy();
+    for image in [
+        format!("reg.test/archaic/x@sha256:{DIGEST}x"),
+        format!("reg.test/archaic/x@sha256:{DIGEST}:1"),
+        format!("reg.test/archaic/x@sha256:{DIGEST}@sha256:{DIGEST}"),
+        format!("reg.test/archaic/x@sha256:{DIGEST} "),
+        // The digest of another image, then a tag of this one.
+        format!("reg.test/archaic/x@sha256:{DIGEST}/../y:1"),
+    ] {
+        assert!(p.check_image(&image).is_err(), "{image}");
+    }
+}
+
+#[test]
+fn look_alike_registry_host_is_refused() {
+    let p = node_policy();
+    for image in [
+        format!("reg.test.evil.example/archaic/x@sha256:{DIGEST}"),
+        format!("reg.test:5000/archaic/x@sha256:{DIGEST}"),
+        format!("reg.testx/archaic/x@sha256:{DIGEST}"),
+        format!("evil.example/reg.test/archaic/x@sha256:{DIGEST}"),
+    ] {
+        assert!(p.check_image(&image).is_err(), "{image}");
+    }
+    for bad in ["", "reg.test/archaic", "reg.test@x", "reg test"] {
+        assert!(AgentPolicy::for_node(bad, vec![]).is_err(), "{bad:?}");
+    }
+    assert!(AgentPolicy::for_node("localhost:5000", vec![]).is_ok());
+}
+
+#[test]
+fn agent_prefix_needs_a_slash_after_the_host() {
+    for bad in ["reg.test", "/archaic/deploy-", "reg.test.evil.example"] {
+        assert!(AgentPolicy::new(vec![bad.into()], vec![]).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn agent_deploy_prefix_keeps_working() {
+    let p = AgentPolicy::new(vec!["reg.test/archaic/deploy-".into()], vec![]).unwrap();
+    assert!(
+        p.check_image(&format!("reg.test/archaic/deploy-pero@sha256:{DIGEST}"))
+            .is_ok()
+    );
+    // The agent keeps accepting tags; only the node insists on a digest.
+    assert!(p.check_image("reg.test/archaic/deploy-pero:1").is_ok());
+    assert!(
+        p.check_image(&format!(
+            "reg.test.evil.example/archaic/deploy-pero@sha256:{DIGEST}"
+        ))
+        .is_err()
+    );
+}
+
+#[test]
+fn docs_example_agent_flag_is_valid() {
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+    let mut seen = 0;
+    for doc in ["docs/gpu-checklist.md", "images/README.md"] {
+        let text = std::fs::read_to_string(format!("{root}/{doc}")).unwrap();
+        for (i, _) in text.match_indices("--allow-image-prefix ") {
+            let value = text[i..].split_whitespace().nth(1).unwrap();
+            let value = value.trim_matches(['`', '\\']);
+            assert!(
+                AgentPolicy::new(vec![value.into()], vec![]).is_ok(),
+                "{doc}: {value}"
+            );
+            seen += 1;
+        }
+    }
+    assert!(seen >= 2, "the docs show the flag with a value");
+}
+
+#[test]
+fn non_loopback_publish_is_refused_on_a_node() {
+    let p = node_policy();
+    let mut spec: ContainerSpec = serde_json::from_value(spec()).unwrap();
+    spec.image = format!("reg.test/archaic/x@sha256:{DIGEST}");
+    for ip in ["10.0.0.5", "172.17.0.1", "0.0.0.0", "192.168.1.2"] {
+        spec.publish = Some((ip.parse().unwrap(), 8300, 8000));
+        assert!(p.check(&spec).is_err(), "{ip}");
+    }
+    spec.publish = Some(("127.0.0.1".parse().unwrap(), 8300, 8000));
+    assert!(p.check(&spec).is_ok());
+    // The agent's own rule still allows a private address.
+    spec.image = "registry.example/vllm:1".into();
+    spec.publish = Some(("10.0.0.5".parse().unwrap(), 8300, 8000));
+    assert!(policy().check(&spec).is_ok());
 }

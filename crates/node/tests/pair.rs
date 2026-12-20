@@ -107,3 +107,26 @@ async fn unpair_stop_stops_only_this_fleets_containers() {
     assert_eq!(host.stopped.lock().unwrap().len(), 1);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[tokio::test]
+async fn pair_needs_the_pairing_alpn() {
+    let c = control().await;
+    let secret = Secret::generate();
+    let bundle = c.bundle(&secret);
+    let dir = temp_dir("pair-alpn");
+    // The control's own pairing config, minus its ALPN.
+    let mut cfg = (*archaic_deploy_fleet::pairing_server_config(&c.id)).clone();
+    cfg.alpn_protocols.clear();
+    let serve = async {
+        let (tcp, _) = c.listener.accept().await.unwrap();
+        let tls = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(cfg))
+            .accept(tcp)
+            .await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        drop(tls);
+    };
+    let (r, ()) = tokio::join!(pair(&bundle, &dir, 0), serve);
+    let e = r.unwrap_err();
+    assert!(e.contains("pairing protocol"), "{e}");
+    assert!(!dir.exists());
+}

@@ -1,10 +1,13 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use archaic_deploy_agent::AgentPolicy;
 use archaic_deploy_agent::nvml::{Nvml, NvmlGpus};
 use archaic_deploy_core::{CombinedHost, ContainerRuntime, SystemClock};
 use archaic_deploy_docker::DockerRuntime;
-use archaic_deploy_node::{NodeState, OptionalGpus, RunCfg, pair, read_registry_auth, run, unpair};
+use archaic_deploy_node::{
+    NETWORK, NodeState, OptionalGpus, PolicyHost, RunCfg, pair, read_registry_auth, run, unpair,
+};
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
@@ -33,13 +36,13 @@ enum Cmd {
             default_value = "/var/lib/archaic-deploy-node"
         )]
         state_dir: PathBuf,
-        /// Registries the control may pull from (repeatable).
+        /// The one registry (`host[:port]`) images come from, pinned by digest.
         #[arg(long = "allow-registry")]
-        registries: Vec<String>,
+        registry: String,
         /// Host directories a container may mount, itself and below (repeatable).
         #[arg(long = "allow-mount-root")]
         mount_roots: Vec<PathBuf>,
-        /// File with registry credentials; must not be readable by others.
+        /// File holding `user:password` for the registry; must not be readable by others.
         #[arg(long)]
         registry_auth_file: Option<PathBuf>,
         #[arg(long, default_value_t = 5)]
@@ -70,24 +73,36 @@ async fn go(a: Args) -> Result<(), String> {
         }
         Cmd::Run {
             state_dir,
-            registries,
+            registry,
             mount_roots,
             registry_auth_file,
             heartbeat_secs,
         } => {
             let state = NodeState::load(&state_dir)?;
+            let policy = AgentPolicy::for_node(&registry, mount_roots.clone())?;
+            let mut docker = DockerRuntime::connect_local()
+                .map_err(|e| e.to_string())?
+                .with_network(NETWORK);
             // Read now so a loose file stops the node before it dials.
-            let _auth = registry_auth_file
-                .as_deref()
-                .map(read_registry_auth)
-                .transpose()?;
-            let host = CombinedHost {
-                runtime: DockerRuntime::connect_local().map_err(|e| e.to_string())?,
-                gpus: OptionalGpus(Nvml::new().ok().map(NvmlGpus)),
-            };
+            if let Some(auth) = registry_auth_file.as_deref().map(read_registry_auth) {
+                let auth = auth?;
+                let (user, password) = auth
+                    .split_once(':')
+                    .ok_or("the registry auth file must hold user:password")?;
+                docker = docker.with_auth(user, password);
+            }
+            let fleet = state.control.fleet.clone();
+            let host = PolicyHost::new(
+                CombinedHost {
+                    runtime: docker,
+                    gpus: OptionalGpus(Nvml::new().ok().map(NvmlGpus)),
+                },
+                policy,
+                fleet,
+            );
             let mut cfg = RunCfg::new(state);
             cfg.heartbeat = std::time::Duration::from_secs(heartbeat_secs.max(1));
-            cfg.allow_registries = registries;
+            cfg.allow_registries = vec![registry];
             cfg.mount_roots = mount_roots;
             run(cfg, Arc::new(host), Arc::new(SystemClock)).await;
         }

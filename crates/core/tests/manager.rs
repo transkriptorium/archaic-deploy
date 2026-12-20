@@ -647,3 +647,14 @@ async fn manager_launch_uses_the_files_fleet() {
     assert_eq!(s.labels[LABEL_FLEET], "f1");
     assert!(s.labels.contains_key(LABEL_SPEC_HASH));
 }
+
+#[tokio::test]
+async fn combined_host_forwards_pull() {
+    let host = CombinedHost {
+        runtime: FakeHost::new(),
+        gpus: FakeHost::new(),
+    };
+    host.pull("reg.test/archaic/x@sha256:00").await.unwrap();
+    assert_eq!(host.runtime.calls(), ["pull reg.test/archaic/x@sha256:00"]);
+    assert!(host.gpus.calls().is_empty());
+}

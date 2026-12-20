@@ -11,8 +11,13 @@ pub async fn owned_containers(
     fleet: &str,
 ) -> Result<Vec<ManagedContainer>, HostError> {
     let mut all = host.list_managed().await?;
-    all.retain(|c| c.labels.get(LABEL_FLEET).is_some_and(|f| f == fleet));
+    all.retain(|c| is_owned(c, fleet));
     Ok(all)
+}
+
+/// The one test of ownership: the container's fleet label equals `fleet`.
+pub fn is_owned(c: &ManagedContainer, fleet: &str) -> bool {
+    c.labels.get(LABEL_FLEET).is_some_and(|f| f == fleet)
 }
 
 /// Stops every container of `fleet`; returns how many.

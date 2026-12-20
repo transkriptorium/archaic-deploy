@@ -116,7 +116,7 @@ States: `pending`, `starting` (container up, no health yet), `loading` (health u
 
 - `--bind` must be a loopback, RFC1918 or unique-local address; `0.0.0.0` and public addresses are refused.
 - `--key-file` holds the bearer key and must not be readable by group or others (mode 600). Every route except `/healthz` needs `Authorization: Bearer <key>`.
-- `--allow-image-prefix` (repeatable, at least one): an image to start must begin with one of these.
+- `--allow-image-prefix` (repeatable, at least one): an image to start must begin with one of these. Each names a host followed by a `/` (`registry.example/archaic/deploy-`), so a look-alike host cannot match.
 - `--allow-mount-root` (repeatable, none by default): host directories a container may mount. `/`, paths with `..` and any `docker.sock` are always refused.
 - Published ports must bind a private address, and containers must carry the archaic-deploy label. Stop, state and logs only reach containers archaic-deploy created; others answer 404.
 

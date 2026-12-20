@@ -112,6 +112,9 @@ impl ContainerRuntime for Fake {
     async fn list_managed(&self) -> Result<Vec<ManagedContainer>, HostError> {
         Ok(self.containers())
     }
+    async fn pull(&self, _: &str) -> Result<(), HostError> {
+        Ok(())
+    }
 }
 
 #[async_trait]

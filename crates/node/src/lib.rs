@@ -3,14 +3,19 @@
 pub mod hardware;
 pub mod owned;
 pub mod pair;
+pub mod policy;
 pub mod run;
 pub mod state;
 
 pub use hardware::{OptionalGpus, hardware};
 pub use owned::{owned_containers, stop_owned};
 pub use pair::pair;
+pub use policy::PolicyHost;
 pub use run::{RunCfg, run};
 pub use state::{ControlPin, NodeState, read_registry_auth};
+
+/// The node's own bridge network: services join it, and cannot reach each other.
+pub const NETWORK: &str = "archaic-deploy-node";
 
 /// Forgets the control: with `stop`, first stops this fleet's containers (and
 /// only those); then deletes the pin, key and certificate.

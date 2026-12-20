@@ -1,6 +1,7 @@
 //! Docker access for archaic-deploy.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use archaic_deploy_core::{
     ContainerId, ContainerRuntime, ContainerSpec, ContainerState, DeploymentName, HostError,
@@ -9,21 +10,29 @@ use archaic_deploy_core::{
 use async_trait::async_trait;
 use bollard::{
     Docker,
+    auth::DockerCredentials,
     errors::Error,
     models::{
-        ContainerCreateBody, ContainerStateStatusEnum, DeviceRequest, HostConfig, PortBinding,
-        RestartPolicy, RestartPolicyNameEnum,
+        ContainerCreateBody, ContainerStateStatusEnum, DeviceRequest, HostConfig,
+        NetworkCreateRequest, PortBinding, RestartPolicy, RestartPolicyNameEnum,
     },
     query_parameters::{
-        CreateContainerOptionsBuilder, ListContainersOptionsBuilder, LogsOptionsBuilder,
-        RemoveContainerOptionsBuilder, StopContainerOptionsBuilder,
+        CreateContainerOptionsBuilder, CreateImageOptionsBuilder, ListContainersOptionsBuilder,
+        LogsOptionsBuilder, RemoveContainerOptionsBuilder, StopContainerOptionsBuilder,
     },
 };
 use futures_util::StreamExt;
 
 pub struct DockerRuntime {
     docker: Docker,
+    /// A bridge network every started container joins, created on first use
+    /// with inter-container traffic off.
+    network: Option<String>,
+    network_ready: AtomicBool,
+    auth: Option<DockerCredentials>,
 }
+
+const ICC: &str = "com.docker.network.bridge.enable_icc";
 
 fn host_err(e: Error) -> HostError {
     match e {
@@ -52,13 +61,70 @@ fn is_404(e: &Error) -> bool {
 impl DockerRuntime {
     pub fn connect_local() -> Result<Self, HostError> {
         let docker = Docker::connect_with_local_defaults().map_err(host_err)?;
-        Ok(Self { docker })
+        Ok(Self::over(docker))
     }
 
     pub fn connect_http(addr: &str) -> Result<Self, HostError> {
         let docker =
             Docker::connect_with_http(addr, 120, bollard::API_DEFAULT_VERSION).map_err(host_err)?;
-        Ok(Self { docker })
+        Ok(Self::over(docker))
+    }
+
+    fn over(docker: Docker) -> Self {
+        Self {
+            docker,
+            network: None,
+            network_ready: AtomicBool::new(false),
+            auth: None,
+        }
+    }
+
+    pub fn with_network(mut self, name: impl Into<String>) -> Self {
+        self.network = Some(name.into());
+        self
+    }
+
+    /// Credentials sent with every pull.
+    pub fn with_auth(mut self, username: &str, password: &str) -> Self {
+        self.auth = Some(DockerCredentials {
+            username: Some(username.into()),
+            password: Some(password.into()),
+            ..Default::default()
+        });
+        self
+    }
+
+    /// Creates the network if missing; refuses one that exists with
+    /// inter-container traffic on, since it would not isolate anything.
+    async fn ensure_network(&self, name: &str) -> Result<(), HostError> {
+        if self.network_ready.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        match self.docker.inspect_network(name, None).await {
+            Ok(n) => {
+                let icc_off = n
+                    .options
+                    .is_some_and(|o| o.get(ICC).is_some_and(|v| v == "false"));
+                if !icc_off {
+                    return Err(HostError::Refused(format!(
+                        "network {name} exists without {ICC}=false"
+                    )));
+                }
+            }
+            Err(e) if is_404(&e) => {
+                let req = NetworkCreateRequest {
+                    name: name.into(),
+                    driver: Some("bridge".into()),
+                    options: Some(HashMap::from([(ICC.to_string(), "false".to_string())])),
+                    ..Default::default()
+                };
+                // A concurrent create gets 409 here; the next start inspects again.
+                self.docker.create_network(req).await.map_err(host_err)?;
+            }
+            Err(e) => return Err(host_err(e)),
+        }
+        self.network_ready.store(true, Ordering::Relaxed);
+        Ok(())
     }
 
     async fn remove(&self, id: &str) -> Result<(), HostError> {
@@ -73,6 +139,9 @@ impl DockerRuntime {
 #[async_trait]
 impl ContainerRuntime for DockerRuntime {
     async fn start(&self, spec: &ContainerSpec) -> Result<ContainerId, HostError> {
+        if let Some(n) = &self.network {
+            self.ensure_network(n).await?;
+        }
         match self.docker.inspect_container(&spec.name, None).await {
             Err(e) if is_404(&e) => {}
             Err(e) => return Err(host_err(e)),
@@ -128,6 +197,7 @@ impl ContainerRuntime for DockerRuntime {
                     name: Some(RestartPolicyNameEnum::NO),
                     maximum_retry_count: None,
                 }),
+                network_mode: self.network.clone(),
                 ..Default::default()
             }),
             ..Default::default()
@@ -235,6 +305,17 @@ impl ContainerRuntime for DockerRuntime {
             });
         }
         Ok(out)
+    }
+
+    async fn pull(&self, image: &str) -> Result<(), HostError> {
+        let opts = CreateImageOptionsBuilder::new().from_image(image).build();
+        let mut progress = self
+            .docker
+            .create_image(Some(opts), None, self.auth.clone());
+        while let Some(step) = progress.next().await {
+            step.map_err(host_err)?;
+        }
+        Ok(())
     }
 }
 
