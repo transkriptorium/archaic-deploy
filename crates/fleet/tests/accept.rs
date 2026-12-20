@@ -1,16 +1,21 @@
 mod common;
 
 use archaic_deploy_fleet::{
-    ALPN_PAIR, AcceptError, Accepted, Fingerprint, Identity, PAIR_PATH, Pins, accept,
-    client_config, pairing_server_config, pinned_server_config,
+    ALPN_PAIR, AcceptError, Accepted, Fingerprint, HANDSHAKE_TIMEOUT, Identity, PAIR_PATH, Pins,
+    accept, client_config, pairing_server_config, pinned_server_config,
 };
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
-use common::{handshake, loose_client};
+use common::{handshake, loose_client, server_refusal};
 use http_body_util::BodyExt;
 use hyper_util::rt::TokioIo;
+use rustls::{CertificateError, Error as TlsError};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
+
+fn unpinned() -> TlsError {
+    TlsError::InvalidCertificate(CertificateError::ApplicationVerificationFailure)
+}
 
 fn pins(fps: impl IntoIterator<Item = Fingerprint>) -> Pins {
     let p = Pins::new();
@@ -50,7 +55,11 @@ async fn pairing_alpn_takes_an_unknown_key_but_needs_a_certificate() {
         pairing_server_config(&control),
     )
     .await;
-    assert!(server.is_err(), "pairing without a certificate: {server:?}");
+    assert_eq!(
+        server_refusal(server),
+        TlsError::NoCertificatesPresented,
+        "pairing without a certificate"
+    );
 }
 
 #[tokio::test]
@@ -72,7 +81,7 @@ async fn no_alpn_gets_the_pinned_config() {
         pairing.clone(),
     )
     .await;
-    assert!(server.is_err(), "unknown key, no ALPN: {server:?}");
+    assert_eq!(server_refusal(server), unpinned(), "unknown key, no ALPN");
 
     let (server, _) = handshake(
         loose_client(vec![known], Some(known_key), &[], rustls::DEFAULT_VERSIONS),
@@ -98,7 +107,7 @@ async fn an_unknown_alpn_is_refused_even_for_a_pinned_key() {
         pairing_server_config(&control),
     )
     .await;
-    assert!(server.is_err(), "{server:?}");
+    assert_eq!(server_refusal(server), TlsError::NoApplicationProtocol);
 }
 
 #[tokio::test]
@@ -117,7 +126,7 @@ async fn a_pairing_connection_reaches_only_post_pair() {
     // The pair handler sees the key the connection proved; nothing else is routable,
     // since serve takes a handler, not a router a caller could add routes to.
     let fp = s.fingerprint().unwrap();
-    tokio::spawn(s.serve(move || async move { fp.to_string() }));
+    tokio::spawn(s.serve(move || async move { fp.to_string() }, HANDSHAKE_TIMEOUT));
     let (mut send, conn) = hyper::client::conn::http1::handshake(TokioIo::new(client.unwrap()))
         .await
         .unwrap();
@@ -160,6 +169,32 @@ async fn a_client_that_stalls_mid_handshake_is_dropped_at_the_timeout() {
         Duration::from_millis(200),
     )
     .await;
+    assert!(matches!(res, Err(AcceptError::TimedOut(_))), "{res:?}");
+    assert!(t.elapsed() < Duration::from_secs(5));
+    drop(client);
+}
+
+#[tokio::test]
+async fn a_slow_pairing_client_is_dropped_at_the_serve_deadline() {
+    let control = Identity::generate("archaic-control");
+    let stranger = Identity::generate("node1");
+    let (server, client) = handshake(
+        client_config(&stranger, pins([control.fingerprint()]), ALPN_PAIR),
+        pinned_server_config(&control, Pins::new()),
+        pairing_server_config(&control),
+    )
+    .await;
+    let Ok(Accepted::Pairing(s)) = server else {
+        panic!("{server:?}")
+    };
+    let mut client = client.unwrap();
+    // Half a request line, then silence, with the connection held open.
+    client.write_all(b"POST /node/v1/pa").await.unwrap();
+    client.flush().await.unwrap();
+    let t = Instant::now();
+    let res = s
+        .serve(|| async { "paired" }, Duration::from_millis(200))
+        .await;
     assert!(matches!(res, Err(AcceptError::TimedOut(_))), "{res:?}");
     assert!(t.elapsed() < Duration::from_secs(5));
     drop(client);

@@ -1,0 +1,128 @@
+//! The bodies that cross the tunnel. Every struct refuses unknown fields, so a
+//! field one side does not know is an error, never silently dropped.
+
+use std::collections::BTreeMap;
+
+use archaic_deploy_core::{
+    ApplyStep, Deployment, DeploymentName, GpuInfo, ManagedContainer, PlanItem, Status,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::Fingerprint;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Hardware {
+    pub gpus: Vec<GpuInfo>,
+    pub cpu_cores: u32,
+    pub ram_total_mib: u64,
+    pub ram_free_mib: u64,
+    pub disks: Vec<DiskFree>,
+}
+
+/// Free space on the disk that holds a mount root.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiskFree {
+    pub root: String,
+    pub free_mib: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Heartbeat {
+    pub seq: u64,
+    /// Unix seconds.
+    pub at: u64,
+    pub hardware: Hardware,
+    pub containers: Vec<ManagedContainer>,
+    pub statuses: Vec<Status>,
+    /// The plan id of the desired state the node holds.
+    pub desired_plan: Option<String>,
+    pub key_age_days: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Phase {
+    Start,
+    Stop,
+}
+
+/// One phase of a plan for one node. No fleet, live or foreign set: the node
+/// takes those from its own state, never from the wire.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeApply {
+    pub plan_id: String,
+    pub plan_hash: String,
+    pub actor: String,
+    pub phase: Phase,
+    pub items: Vec<PlanItem>,
+    pub deployments: Vec<Deployment>,
+    pub allow_moves: bool,
+    pub force_leases: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApplyEvent {
+    pub plan_id: String,
+    pub phase: Phase,
+    pub step: ApplyStep,
+    /// Unix seconds.
+    pub at: u64,
+}
+
+/// Control-held lease counts per deployment, for `PUT /node/v1/leases`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Leases(pub BTreeMap<DeploymentName, u32>);
+
+/// `POST /node/v1/rotate`: rotate the node's key now, and/or the control's
+/// next key the node should pin beside the current one.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RotateRequest {
+    pub rotate_node: bool,
+    pub control_next_fp: Option<Fingerprint>,
+}
+
+/// One SSE event on `GET /node/v1/events`: the SSE name is `event`, the JSON
+/// in `data` is the payload.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(
+    tag = "event",
+    content = "data",
+    rename_all = "lowercase",
+    deny_unknown_fields
+)]
+pub enum NodeEvent {
+    Heartbeat(Heartbeat),
+    Apply(ApplyEvent),
+    Rotate { node_next_fp: Fingerprint },
+}
+
+impl NodeEvent {
+    pub fn name(&self) -> &'static str {
+        match self {
+            NodeEvent::Heartbeat(_) => "heartbeat",
+            NodeEvent::Apply(_) => "apply",
+            NodeEvent::Rotate { .. } => "rotate",
+        }
+    }
+
+    /// The node's side: this event as SSE.
+    pub fn sse(&self) -> axum::response::sse::Event {
+        let mut v = serde_json::to_value(self).expect("wire bodies serialise");
+        axum::response::sse::Event::default()
+            .event(self.name())
+            .data(v["data"].take().to_string())
+    }
+
+    /// The control's side: an SSE `event` name and its `data`.
+    pub fn parse(name: &str, data: &str) -> Result<NodeEvent, serde_json::Error> {
+        let data: serde_json::Value = serde_json::from_str(data)?;
+        serde_json::from_value(serde_json::json!({ "event": name, "data": data }))
+    }
+}

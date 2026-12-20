@@ -35,8 +35,10 @@ pub enum Accepted<IO = TcpStream> {
 pub enum AcceptError {
     #[error("fleet TLS handshake: {0}")]
     Handshake(#[from] std::io::Error),
-    #[error("fleet TLS handshake took longer than {0:?}")]
+    #[error("fleet connection took longer than {0:?}")]
     TimedOut(Duration),
+    #[error("fleet HTTP: {0}")]
+    Http(#[from] hyper::Error),
 }
 
 /// `archaic-pair/1` in the ClientHello takes `pairing`; anything else,
@@ -76,9 +78,11 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static> PairingConn<IO> {
         peer_fingerprint(self.0.get_ref().1)
     }
 
-    /// Serves HTTP/1.1 until the peer closes: `POST /node/v1/pair` reaches
-    /// `pair`, every other method or path gets 403.
-    pub async fn serve<H, T>(self, pair: H) -> Result<(), hyper::Error>
+    /// Serves HTTP/1.1 until the peer closes or `timeout` has passed, whichever
+    /// comes first: `POST /node/v1/pair` reaches `pair`, every other method or
+    /// path gets 403. One deadline bounds slow headers, slow bodies and idle
+    /// keep-alive alike, since any key can open a pairing connection.
+    pub async fn serve<H, T>(self, pair: H, timeout: Duration) -> Result<(), AcceptError>
     where
         H: Handler<T, ()>,
         T: 'static,
@@ -88,8 +92,10 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static> PairingConn<IO> {
             .route(PAIR_PATH, post(pair))
             .method_not_allowed_fallback(forbidden)
             .fallback(forbidden);
-        hyper::server::conn::http1::Builder::new()
-            .serve_connection(TokioIo::new(self.0), TowerToHyperService::new(router))
+        let conn = hyper::server::conn::http1::Builder::new()
+            .serve_connection(TokioIo::new(self.0), TowerToHyperService::new(router));
+        Ok(tokio::time::timeout(timeout, conn)
             .await
+            .map_err(|_| AcceptError::TimedOut(timeout))??)
     }
 }

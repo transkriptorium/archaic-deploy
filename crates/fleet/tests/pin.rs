@@ -4,10 +4,15 @@ use archaic_deploy_fleet::{
     ALPN_NODE, ALPN_PAIR, Accepted, Fingerprint, Identity, Pins, client_config,
     pairing_server_config, peer_fingerprint, pinned_server_config,
 };
-use common::{ca_signed_leaf, handshake, loose_client};
+use common::{ca_signed_leaf, client_refusal, handshake, loose_client, server_refusal};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::{CertificateError, Error as TlsError};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+fn unpinned() -> TlsError {
+    TlsError::InvalidCertificate(CertificateError::ApplicationVerificationFailure)
+}
 
 fn pins(ids: &[&Identity]) -> Pins {
     let p = Pins::new();
@@ -46,7 +51,7 @@ async fn client_refuses_a_server_key_it_did_not_pin() {
             pairing_server_config(&control),
         )
         .await;
-        assert!(client.is_err(), "client accepted an unpinned control");
+        assert_eq!(client_refusal(client), unpinned());
     }
 }
 
@@ -61,7 +66,7 @@ async fn pinned_config_refuses_an_unknown_client_in_the_handshake() {
         pairing_server_config(&control),
     )
     .await;
-    assert!(server.is_err(), "{server:?}");
+    assert_eq!(server_refusal(server), unpinned());
 }
 
 #[tokio::test]
@@ -74,7 +79,7 @@ async fn a_normal_connection_without_a_client_certificate_is_refused() {
         pairing_server_config(&control),
     )
     .await;
-    assert!(server.is_err(), "{server:?}");
+    assert_eq!(server_refusal(server), TlsError::NoCertificatesPresented);
 }
 
 #[tokio::test]
@@ -104,7 +109,7 @@ async fn either_of_two_pins_is_accepted_during_rotation() {
         pairing,
     )
     .await;
-    assert!(server.is_err(), "retired key still accepted: {server:?}");
+    assert_eq!(server_refusal(server), unpinned(), "retired key");
 }
 
 #[tokio::test]
@@ -126,7 +131,7 @@ async fn a_key_unpinned_later_cannot_resume_its_session() {
     client_side.unwrap().read_exact(&mut byte).await.unwrap();
     server_pins.set([]);
     let (server, _) = handshake(client, pinned, pairing).await;
-    assert!(server.is_err(), "resumed past the pin: {server:?}");
+    assert_eq!(server_refusal(server), unpinned(), "resumed past the pin");
 }
 
 #[tokio::test]
@@ -150,7 +155,10 @@ async fn tls12_is_refused() {
         pairing_server_config(&control),
     )
     .await;
-    assert!(server.is_err(), "{server:?}");
+    assert_eq!(
+        server_refusal(server),
+        TlsError::PeerIncompatible(rustls::PeerIncompatible::Tls12NotOfferedOrEnabled)
+    );
 }
 
 #[tokio::test]
@@ -172,7 +180,7 @@ async fn a_ca_signed_cert_with_the_wrong_key_is_refused() {
         pairing_server_config(&control),
     )
     .await;
-    assert!(server.is_err(), "{server:?}");
+    assert_eq!(server_refusal(server), unpinned());
 
     // A control presenting a CA-signed chain to a node that pinned the CA.
     let node = Identity::generate("node1");
@@ -190,7 +198,7 @@ async fn a_ca_signed_cert_with_the_wrong_key_is_refused() {
         pairing_server_config(&control),
     )
     .await;
-    assert!(client.is_err(), "node accepted a CA-signed control");
+    assert_eq!(client_refusal(client), unpinned(), "CA-signed control");
 }
 
 #[tokio::test]
@@ -205,6 +213,11 @@ async fn a_pinned_certificate_without_its_key_is_refused() {
             pairing_server_config(&control),
         )
         .await;
-        assert!(server.is_err(), "{server:?}");
+        assert_eq!(
+            server_refusal(server),
+            TlsError::InvalidCertificate(CertificateError::BadSignature),
+            "{}",
+            String::from_utf8_lossy(alpn)
+        );
     }
 }

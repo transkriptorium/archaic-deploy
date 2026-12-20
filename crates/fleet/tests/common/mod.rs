@@ -147,3 +147,24 @@ pub fn client_with_stolen_cert(cert: Vec<u8>, key: Vec<u8>, alpn: &[u8]) -> Arc<
     c.alpn_protocols = vec![alpn.to_vec()];
     Arc::new(c)
 }
+
+/// The rustls error under a failed handshake's I/O error.
+pub fn tls_error(e: &std::io::Error) -> rustls::Error {
+    e.get_ref()
+        .and_then(|i| i.downcast_ref::<rustls::Error>())
+        .cloned()
+        .unwrap_or_else(|| panic!("not a TLS error: {e:?}"))
+}
+
+/// Why the server side refused the handshake.
+pub fn server_refusal(s: ServerSide) -> rustls::Error {
+    match s {
+        Err(AcceptError::Handshake(e)) => tls_error(&e),
+        other => panic!("not a handshake refusal: {other:?}"),
+    }
+}
+
+/// Why the client side refused the handshake.
+pub fn client_refusal(c: ClientSide) -> rustls::Error {
+    tls_error(&c.expect_err("the client accepted"))
+}
