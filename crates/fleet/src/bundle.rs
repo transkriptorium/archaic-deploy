@@ -110,9 +110,14 @@ impl Bundle {
             .decode(body)
             .map_err(|e| invalid(e.to_string()))?;
         let b: Bundle = serde_json::from_slice(&json).map_err(|e| invalid(e.to_string()))?;
-        let port_ok = b.control.rsplit_once(':').is_some_and(|(host, port)| {
-            !host.is_empty() && port.parse::<u16>().is_ok_and(|p| p > 0)
-        });
+        // A bare hostname or IP (IPv6 in brackets): no scheme, path, user or spaces.
+        let host_ok = |h: &str| {
+            !h.is_empty() && h.bytes().all(|c| c.is_ascii_graphic()) && url::Host::parse(h).is_ok()
+        };
+        let port_ok = b
+            .control
+            .rsplit_once(':')
+            .is_some_and(|(host, port)| host_ok(host) && port.parse::<u16>().is_ok_and(|p| p > 0));
         if !port_ok {
             return Err(invalid(format!("control {:?} is not host:port", b.control)));
         }

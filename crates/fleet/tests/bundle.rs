@@ -58,6 +58,11 @@ fn malformed_bundles_are_refused() {
         ("node", serde_json::json!("no such node!")),
         ("control", serde_json::json!("control.example")),
         ("control", serde_json::json!("control.example:notaport")),
+        ("control", serde_json::json!("https://control.example:7443")),
+        ("control", serde_json::json!("control example:7443")),
+        ("control", serde_json::json!("control.example/x:7443")),
+        ("control", serde_json::json!("admin@control.example:7443")),
+        ("control", serde_json::json!("::1:7443")),
     ] {
         let mut v = good.clone();
         v[field] = bad;
@@ -71,6 +76,15 @@ fn malformed_bundles_are_refused() {
             matches!(Bundle::decode(&s, 0), Err(BundleError::Invalid(_))),
             "{s}"
         );
+    }
+}
+
+#[test]
+fn control_may_be_a_hostname_or_an_ip() {
+    for control in ["control.example:7443", "10.0.0.1:7443", "[::1]:7443"] {
+        let mut b = bundle();
+        b.control = control.into();
+        assert_eq!(Bundle::decode(&b.encode(), 0).unwrap(), b, "{control}");
     }
 }
 

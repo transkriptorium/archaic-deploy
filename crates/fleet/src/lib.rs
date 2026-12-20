@@ -1,7 +1,14 @@
 //! Fleet identity and pairing: what a node and the control trust each other by.
 
+pub mod accept;
 pub mod bundle;
 pub mod identity;
+pub mod pin;
 
+pub use accept::{AcceptError, Accepted, PAIR_PATH, accept, pairing_only};
 pub use bundle::{Bundle, BundleError, PAIRING_TTL_SECS, Secret};
 pub use identity::{Fingerprint, Identity, IdentityError};
+pub use pin::{
+    ALPN_NODE, ALPN_PAIR, Pins, client_config, pairing_server_config, peer_fingerprint,
+    pinned_server_config,
+};

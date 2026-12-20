@@ -123,8 +123,12 @@ name = "archaic-deploy-fleet"
 version = "0.2.0"
 dependencies = [
  "archaic-deploy-core",
+ "axum",
  "base64 0.22.1",
  "getrandom 0.4.4",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "nutype",
  "rcgen",
  "rustls",
@@ -133,6 +137,9 @@ dependencies = [
  "sha2",
  "subtle",
  "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "url",
  "x509-parser",
  "zeroize",
 ]

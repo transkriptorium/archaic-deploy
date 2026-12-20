@@ -80,14 +80,23 @@ fn key_that_is_not_the_certificates_is_refused() {
 
 #[test]
 fn identity_debug_never_prints_the_key() {
-    let dir = tempdir();
     let id = Identity::generate("node1");
-    id.save(&dir, "node").unwrap();
-    let pem = std::fs::read_to_string(dir.join("node.key")).unwrap();
-    let body: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
-    let debug = format!("{id:?}");
-    assert!(!debug.contains(&body[..20]), "{debug}");
-    assert!(debug.contains(id.fingerprint().as_ref()), "{debug}");
+    // The exact text: a derived Debug would add the key, in any encoding.
+    assert_eq!(
+        format!("{id:?}"),
+        format!("Identity {{ fingerprint: {:?}, .. }}", id.fingerprint())
+    );
+}
+
+#[test]
+fn a_failed_save_leaves_no_copy_of_the_key() {
+    let dir = tempdir();
+    // A directory where the certificate's temp file goes makes the save fail
+    // after the key's temp file was written.
+    std::fs::create_dir(dir.join("node.crt.tmp")).unwrap();
+    assert!(Identity::generate("node1").save(&dir, "node").is_err());
+    assert!(!dir.join("node.key.tmp").exists());
+    assert!(!dir.join("node.key").exists());
 }
 
 fn tempdir() -> std::path::PathBuf {

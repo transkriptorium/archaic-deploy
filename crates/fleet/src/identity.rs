@@ -28,7 +28,7 @@ fn valid_fingerprint(s: &str) -> bool {
 }
 
 /// `sha256:` + 64 lowercase hex of a certificate's SubjectPublicKeyInfo DER.
-#[nutype(validate(predicate = |s| valid_fingerprint(s)), derive(Debug, Clone, PartialEq, Eq, Hash, Display, AsRef, Serialize, Deserialize))]
+#[nutype(validate(predicate = |s| valid_fingerprint(s)), derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Display, AsRef, Serialize, Deserialize))]
 pub struct Fingerprint(String);
 
 impl Fingerprint {
@@ -90,6 +90,11 @@ impl Identity {
         }
     }
 
+    /// A copy of the key for rustls, which holds it for the config's life.
+    pub(crate) fn key(&self) -> PrivateKeyDer<'static> {
+        PrivatePkcs8KeyDer::from(self.key_der.to_vec()).into()
+    }
+
     pub fn fingerprint(&self) -> Fingerprint {
         Fingerprint::of_cert(&self.cert_der).expect("own certificate parses")
     }
@@ -145,13 +150,20 @@ impl Identity {
         let (crt, key) = paths(dir, stem);
         let key_pem = Zeroizing::new(pem("PRIVATE KEY", &self.key_der));
         let key_tmp = write_temp(dir, &format!("{stem}.key.tmp"), key_pem.as_bytes())?;
-        let crt_tmp = write_temp(
+        let crt_tmp = dir.join(format!("{stem}.crt.tmp"));
+        let moved = write_temp(
             dir,
             &format!("{stem}.crt.tmp"),
             pem("CERTIFICATE", &self.cert_der).as_bytes(),
-        )?;
-        std::fs::rename(&key_tmp, &key).map_err(|e| io(&key, e))?;
-        std::fs::rename(&crt_tmp, &crt).map_err(|e| io(&crt, e))
+        )
+        .and_then(|_| std::fs::rename(&key_tmp, &key).map_err(|e| io(&key, e)))
+        .and_then(|()| std::fs::rename(&crt_tmp, &crt).map_err(|e| io(&crt, e)));
+        if moved.is_err() {
+            // No stray copy of the key stays on disk after a failed save.
+            let _ = std::fs::remove_file(&key_tmp);
+            let _ = std::fs::remove_file(&crt_tmp);
+        }
+        moved
     }
 
     /// Seconds since the epoch the key file was written; 0 when it is missing,
