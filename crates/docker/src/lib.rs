@@ -116,11 +116,13 @@ impl ContainerRuntime for DockerRuntime {
             host_config: Some(HostConfig {
                 binds: Some(binds),
                 port_bindings,
-                device_requests: Some(vec![DeviceRequest {
-                    device_ids: Some(vec![spec.gpu.to_string()]),
-                    capabilities: Some(vec![vec!["gpu".to_string()]]),
-                    ..Default::default()
-                }]),
+                device_requests: (!spec.cpu_only).then(|| {
+                    vec![DeviceRequest {
+                        device_ids: Some(vec![spec.gpu.to_string()]),
+                        capabilities: Some(vec![vec!["gpu".to_string()]]),
+                        ..Default::default()
+                    }]
+                }),
                 // archaic-deploy restarts containers, not Docker.
                 restart_policy: Some(RestartPolicy {
                     name: Some(RestartPolicyNameEnum::NO),

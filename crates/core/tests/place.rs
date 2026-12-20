@@ -502,3 +502,57 @@ fn a_port_pin_needs_a_replica_to_say_which() {
         e => panic!("{e:?}"),
     }
 }
+
+const Z: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000001";
+
+/// A node host `cpu1` (no cards) and a second `cpu2`, optionally draining.
+fn cpu_fleet(drain1: bool) -> FleetFile {
+    let host = |n: &str, d: bool| {
+        format!(
+            "  {n}:\n    kind: node\n    gpus: []\n    bind: 127.0.0.1\n    ports: {{from: 8300, to: 8305}}\n    draining: {d}\n"
+        )
+    };
+    FleetFile::from_yaml(&format!(
+        "fleet: f\nhosts:\n{}{}",
+        host("cpu1", drain1),
+        host("cpu2", false)
+    ))
+    .unwrap()
+}
+
+fn svc_wanted(f: &FleetFile, kind: &str, mib: u32) -> Vec<Wanted> {
+    let c = Catalogue::from_layers(&[format!(
+        "services:\n  {kind}:\n    image: \"reg.test/s@{Z}\"\n    gpu_memory_mib: {mib}\n"
+    )])
+    .unwrap();
+    let r = RecipeReqs::from_json(&format!(
+        r#"{{"recipe":"a","models":{{}},"services":{{"{kind}":{{"concurrency":1}}}}}}"#
+    ))
+    .unwrap();
+    derive(&[r], &c, f).unwrap()
+}
+
+#[test]
+fn zero_mib_service_places_on_cpu_node() {
+    let f = cpu_fleet(false);
+    let p = place(&svc_wanted(&f, "kraken", 0), &f, &[]).unwrap();
+    assert_eq!(p.deployments[0].placement.host.as_ref(), "cpu1");
+    assert!(p.deployments[0].placement.cpu_only);
+    assert!(p.budgets.is_empty());
+    let spec = container_spec(&p.deployments[0], None).unwrap();
+    assert!(spec.cpu_only);
+}
+
+#[test]
+fn gpu_service_never_places_on_cpu_node() {
+    let f = cpu_fleet(false);
+    let e = place(&svc_wanted(&f, "pero", 2500), &f, &[]).unwrap_err();
+    assert!(matches!(e, PlaceError::NoCards { .. }), "{e}");
+}
+
+#[test]
+fn draining_host_takes_nothing_gpu_or_cpu() {
+    let f = cpu_fleet(true);
+    let p = place(&svc_wanted(&f, "kraken", 0), &f, &[]).unwrap();
+    assert_eq!(p.deployments[0].placement.host.as_ref(), "cpu2");
+}

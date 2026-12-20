@@ -99,6 +99,7 @@ fn spec() -> ContainerSpec {
         labels: [(LABEL_DEPLOYMENT.to_string(), "qwen".to_string())].into(),
         publish: Some(("127.0.0.1".parse().unwrap(), 8300, 8000)),
         gpu: 0,
+        cpu_only: false,
         mounts: vec![
             Mount {
                 host_path: "/m".into(),
@@ -284,4 +285,21 @@ async fn docker_list_managed_fills_labels() {
     assert_eq!(list[0].image, "img:1");
     assert_eq!(list[0].labels["archaic-deploy.spec-hash"], "h1");
     assert!(list[1].labels.contains_key(LABEL_DEPLOYMENT) && list[1].image.is_empty());
+}
+
+#[tokio::test]
+async fn a_cpu_only_spec_asks_for_no_device() {
+    let (rt, calls) = serve().await;
+    rt.start(&ContainerSpec {
+        cpu_only: true,
+        ..spec()
+    })
+    .await
+    .unwrap();
+    let calls = calls.lock().unwrap();
+    let create = calls
+        .iter()
+        .find(|c| c.1.starts_with("/containers/create"))
+        .unwrap();
+    assert!(create.2["HostConfig"].get("DeviceRequests").is_none());
 }

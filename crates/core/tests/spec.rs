@@ -172,6 +172,7 @@ fn hash_golden_vector() {
         labels: Default::default(),
         publish: Some(("127.0.0.1".parse().unwrap(), 8300, 8000)),
         gpu: 1,
+        cpu_only: false,
         mounts: vec![base_mount()],
     };
     assert_eq!(
@@ -200,4 +201,16 @@ fn a_model_path_is_the_only_model_flag_and_the_id_is_served_as_the_name() {
             .args
             .contains(&"--served-model-name".to_string())
     );
+}
+
+#[test]
+fn spec_hash_unchanged_for_gpu_specs() {
+    let s = cs(&dep("vllm", VLLM));
+    assert!(!s.cpu_only);
+    assert_eq!(
+        hash(&s),
+        "939df0aabb8e380e19624d16d68c526c6b3b887280554501538522060e108467"
+    );
+    // the field is absent from the wire body unless set
+    assert!(!serde_json::to_string(&s).unwrap().contains("cpu_only"));
 }

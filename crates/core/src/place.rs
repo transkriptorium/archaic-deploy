@@ -97,6 +97,8 @@ struct Card {
     host: HostName,
     gpu: u32,
     total: u64,
+    /// The pseudo-slot of a card-less host: only zero-MiB services use it.
+    cpu: bool,
     always: u64,
     vllm: u64,
     on_demand: Vec<(DeploymentName, u64)>,
@@ -113,6 +115,11 @@ impl Card {
     }
 }
 
+/// A card-less slot takes a service that asks for no memory, never a model server.
+fn usable(c: &Card, w: &Wanted) -> bool {
+    !c.cpu || (w.service != ServiceKind::Vllm && want(w, 0) == Some(0))
+}
+
 fn is_always(w: &Wanted) -> bool {
     w.policy.kind == PolicyKind::AlwaysOn
 }
@@ -120,7 +127,11 @@ fn is_always(w: &Wanted) -> bool {
 /// First fit for always-on, the most room for on-demand.
 fn pick(cards: &[Card], w: &Wanted, ok: &dyn Fn(&Card) -> bool) -> Option<usize> {
     let mut best: Option<(usize, u64)> = None;
-    for (i, c) in cards.iter().enumerate().filter(|(_, c)| ok(c)) {
+    for (i, c) in cards
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| ok(c) && usable(c, w))
+    {
         let room = c.room(w.service == ServiceKind::Vllm);
         if want(w, c.total).is_none_or(|r| r > room) {
             continue;
@@ -142,7 +153,7 @@ fn shortfall(
     ok: &dyn Fn(&Card) -> bool,
 ) -> Result<(u64, u64), PlaceError> {
     let name = w.name.clone();
-    let mut it = cards.iter().filter(|c| ok(c)).peekable();
+    let mut it = cards.iter().filter(|c| ok(c) && usable(c, w)).peekable();
     if it.peek().is_none() {
         return Err(PlaceError::NoCards { name });
     }
@@ -239,13 +250,22 @@ pub fn place(
     let mut cards: Vec<Card> = fleet
         .hosts
         .iter()
+        .filter(|(_, fh)| !fh.draining)
         .flat_map(|(h, fh)| {
             let mut g: Vec<_> = fh.gpus.iter().collect();
             g.sort_by_key(|g| g.index);
-            g.into_iter().map(|g| Card {
+            let mut slots: Vec<_> = g
+                .into_iter()
+                .map(|g| (g.index, g.total_mib, false))
+                .collect();
+            if slots.is_empty() {
+                slots.push((0, 0, true));
+            }
+            slots.into_iter().map(|(gpu, total, cpu)| Card {
                 host: h.clone(),
-                gpu: g.index,
-                total: g.total_mib,
+                gpu,
+                total,
+                cpu,
                 always: 0,
                 vllm: 0,
                 on_demand: vec![],
@@ -406,7 +426,7 @@ pub fn place(
 
     // On-demand is not reserved, but it must be able to start beside the always-on set.
     let mut budgets = Vec::new();
-    for c in &cards {
+    for c in cards.iter().filter(|c| !c.cpu) {
         let on_demand = c
             .on_demand
             .iter()
@@ -460,6 +480,7 @@ pub fn place(
                 gpu: card.gpu,
                 port,
                 bind: fh.bind,
+                cpu_only: card.cpu,
             },
             policy: w.policy.clone(),
         };

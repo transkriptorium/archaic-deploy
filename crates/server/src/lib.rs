@@ -47,6 +47,11 @@ pub fn build_hosts(
                 runtime: DockerRuntime::connect_local().map_err(|e| bad(e.to_string()))?,
                 gpus: NvmlGpus(Nvml::new().map_err(|e| bad(e.to_string()))?),
             }),
+            HostSpec::Node => {
+                return Err(bad(
+                    "node hosts are reached through the control gateway".into()
+                ));
+            }
             HostSpec::Agent { url, key_env } => {
                 let key = env(key_env)
                     .map(|k| k.trim().to_string())
