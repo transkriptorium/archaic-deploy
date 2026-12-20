@@ -58,13 +58,16 @@ pub struct Node {
     dir: PathBuf,
     probe: Arc<dyn Probe>,
     clock: Arc<dyn Clock>,
-    /// Held by a running phase, the start and stop routes and every reconcile pass.
+    /// Held while a phase runs: a second phase, start and stop get 409.
+    phase: Arc<tokio::sync::Mutex<()>>,
+    /// Held by each reconcile pass, a phase's changes, start and stop: they wait for each other.
     busy: Arc<tokio::sync::Mutex<()>>,
     desired: Mutex<Desired>,
     leases: Mutex<Vec<Lease>>,
     events: broadcast::Sender<NodeEvent>,
     wait: Duration,
     poll: Duration,
+    pull_timeout: Duration,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -84,6 +87,7 @@ impl Node {
         clock: Arc<dyn Clock>,
         timing: Timing,
         poll: Duration,
+        pull_timeout: Duration,
     ) -> Node {
         let desired = match std::fs::read(dir.join(DESIRED_FILE)) {
             Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|e| {
@@ -107,6 +111,7 @@ impl Node {
             timing,
         ));
         m.set_fleet(Some(fleet.clone()));
+        m.set_adopt_by_hash(true);
         let node = Node {
             host,
             check_all: Box::new(move |s| check.check_all(s)),
@@ -116,12 +121,14 @@ impl Node {
             dir,
             probe,
             clock,
+            phase: Arc::default(),
             busy: Arc::default(),
             desired: Mutex::new(desired.clone()),
             leases: Mutex::default(),
             events: broadcast::channel(1024).0,
             wait,
             poll,
+            pull_timeout,
         };
         if let Err(e) = node.m.adopt(&node.file(desired.deployments)).await {
             eprintln!("adopt {DESIRED_FILE}: {e}");
@@ -167,9 +174,16 @@ impl Node {
         self.m.reconcile().await;
     }
 
-    /// The start and stop routes: refused while a phase runs.
-    pub fn try_busy(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
-        self.busy.try_lock().ok()
+    /// The start and stop routes: `None` while a phase runs; otherwise both
+    /// locks, after waiting out a reconcile pass in progress.
+    pub async fn hold(
+        &self,
+    ) -> Option<(
+        tokio::sync::MutexGuard<'_, ()>,
+        tokio::sync::MutexGuard<'_, ()>,
+    )> {
+        let phase = self.phase.try_lock().ok()?;
+        Some((phase, self.busy.lock().await))
     }
 
     /// Holds exactly the control's counts as Manager leases; the new ones are
@@ -194,7 +208,7 @@ impl Node {
     /// events. A refusal changes nothing and calls no runtime method that acts.
     pub async fn desired(self: &Arc<Self>, a: NodeApply) -> Result<(), Refusal> {
         let guard = self
-            .busy
+            .phase
             .clone()
             .try_lock_owned()
             .map_err(|_| Refusal::Busy)?;
@@ -311,7 +325,7 @@ impl Node {
         a: NodeApply,
         plan: Plan,
         live: Vec<Live>,
-        _busy: OwnedMutexGuard<()>,
+        _phase: OwnedMutexGuard<()>,
     ) {
         let tell = {
             let (events, clock, plan_id, phase) = (
@@ -353,11 +367,17 @@ impl Node {
             .map(|d| d.image.as_ref() as &str)
             .collect();
         for img in images {
-            if let Err(e) = self.host.pull(img).await {
-                not_started(&format!("pull {img}: {e}"), &BTreeSet::new());
-                return;
-            }
+            // Reconcile goes on meanwhile: a stalled registry never pauses crash-restart.
+            let why = match tokio::time::timeout(self.pull_timeout, self.host.pull(img)).await {
+                Ok(Ok(())) => continue,
+                Ok(Err(e)) => format!("pull {img}: {e}"),
+                Err(_) => format!("pull {img}: no answer in {:?}", self.pull_timeout),
+            };
+            not_started(&why, &BTreeSet::new());
+            return;
         }
+        // From here the phase changes containers: no reconcile pass runs beside it.
+        let _busy = self.busy.clone().lock_owned().await;
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ApplyStep>();
         let forward = {
             let (tell, a) = (tell.clone(), a.clone());

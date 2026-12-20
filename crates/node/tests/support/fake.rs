@@ -18,6 +18,7 @@ struct Inner {
     containers: Vec<ManagedContainer>,
     calls: Vec<String>,
     next: u32,
+    stall_pull: bool,
 }
 
 #[derive(Default, Clone)]
@@ -33,6 +34,10 @@ impl FakeHost {
                 c.state = state;
             }
         }
+    }
+    /// Pulls never answer, as from a registry stalled mid-layer.
+    pub fn stall_pull(&self, on: bool) {
+        self.0.lock().unwrap().stall_pull = on;
     }
     pub fn calls(&self) -> Vec<String> {
         self.0.lock().unwrap().calls.clone()
@@ -83,7 +88,14 @@ impl ContainerRuntime for FakeHost {
         Ok(self.0.lock().unwrap().containers.clone())
     }
     async fn pull(&self, image: &str) -> Result<(), HostError> {
-        self.0.lock().unwrap().calls.push(format!("pull {image}"));
+        let stall = {
+            let mut g = self.0.lock().unwrap();
+            g.calls.push(format!("pull {image}"));
+            g.stall_pull
+        };
+        if stall {
+            std::future::pending::<()>().await;
+        }
         Ok(())
     }
 }
@@ -95,21 +107,34 @@ impl GpuSource for FakeHost {
     }
 }
 
-/// Every service is healthy while `up` is true, down otherwise.
+/// Every service is healthy while `up` is true, down otherwise. Each probe
+/// takes `delay_ms`; `inflight` counts the probes under way.
 #[derive(Clone)]
-pub struct SwitchProbe(pub Arc<AtomicBool>);
+pub struct SwitchProbe {
+    pub up: Arc<AtomicBool>,
+    pub delay_ms: Arc<AtomicU64>,
+    pub inflight: Arc<AtomicU64>,
+}
 
 impl SwitchProbe {
     pub fn up() -> Self {
-        Self(Arc::new(AtomicBool::new(true)))
+        Self {
+            up: Arc::new(AtomicBool::new(true)),
+            delay_ms: Arc::default(),
+            inflight: Arc::default(),
+        }
     }
 }
 
 #[async_trait]
 impl Probe for SwitchProbe {
     async fn probe(&self, _: &Url, _: ServiceKind) -> Observed {
+        self.inflight.fetch_add(1, Ordering::SeqCst);
+        let ms = self.delay_ms.load(Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+        self.inflight.fetch_sub(1, Ordering::SeqCst);
         Observed {
-            health: self.0.load(Ordering::SeqCst).then_some(HealthReport {
+            health: self.up.load(Ordering::SeqCst).then_some(HealthReport {
                 ok: true,
                 model: None,
             }),

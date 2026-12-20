@@ -95,4 +95,9 @@ fn cpu_only_fits_a_host_without_cards() {
     assert_eq!(check_fit(&d, &[]), Err(FitError::NoSuchGpu(0)));
     d.placement.cpu_only = true;
     assert_eq!(check_fit(&d, &[]), Ok(0));
+    // Marked cpu_only by hand, a GPU-asking deployment still needs its card.
+    for mut g in [dep("kraken", "{gpu_memory_mib: 500}", 0), vllm(0.5, 0)] {
+        g.placement.cpu_only = true;
+        assert_eq!(check_fit(&g, &[]), Err(FitError::NoSuchGpu(0)));
+    }
 }

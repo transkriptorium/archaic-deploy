@@ -536,8 +536,24 @@ async fn a_container_on_the_wrong_host_is_not_adopted() {
 }
 
 #[tokio::test]
-async fn a_container_of_another_spec_hash_is_not_adopted() {
+async fn by_default_a_stale_hash_container_is_adopted_as_before() {
+    // The agent and server: upgrading them must restart nothing.
     let r = rig();
+    r.host.add_container("abc", "qwen", ContainerState::Running);
+    r.host
+        .set_container_label("abc", LABEL_SPEC_HASH, "another-spec");
+    r.mgr
+        .apply(&file(&[yaml("qwen", 8300, "here", "always_on")]))
+        .await
+        .unwrap();
+    assert_eq!(state(&r, "qwen"), State::Starting);
+    assert!(r.host.calls().is_empty(), "{:?}", r.host.calls());
+}
+
+#[tokio::test]
+async fn by_hash_a_container_of_another_spec_hash_is_not_adopted() {
+    let r = rig();
+    r.mgr.set_adopt_by_hash(true);
     r.host.add_container("abc", "qwen", ContainerState::Running);
     r.host
         .set_container_label("abc", LABEL_SPEC_HASH, "another-spec");

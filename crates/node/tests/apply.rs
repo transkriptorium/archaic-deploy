@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use archaic_deploy_agent::AgentPolicy;
 use archaic_deploy_core::{
-    Action, ApplyStep, ContainerId, ContainerState, Deployment, DeploymentName, HostName,
+    Action, ApplyStep, ContainerId, ContainerState, Deployment, DeploymentName, Fail, HostName,
     ManagedContainer, PlanItem, State, StepOutcome, Timing, container_spec,
 };
 use archaic_deploy_fleet::wire::{Heartbeat, NodeApply, NodeEvent, Phase};
@@ -131,6 +131,7 @@ async fn rig(
     cfg.backoff_max = Duration::from_millis(100);
     cfg.tick = Duration::from_millis(20);
     cfg.poll = Duration::from_millis(10);
+    cfg.pull_timeout = Duration::from_secs(1);
     cfg.timing = Timing {
         start_timeout_secs: 3,
         restart_delay_secs: 0,
@@ -488,7 +489,7 @@ async fn leases_hold_off_idle_stop_and_drop_on_disconnect() {
 #[tokio::test]
 async fn second_desired_while_one_runs_gets_409() {
     let (r, c, me) = rig("apply-busy", FakeHost::default(), true, |_| {}).await;
-    r.probe.0.store(false, Ordering::SeqCst);
+    r.probe.up.store(false, Ordering::SeqCst);
     let (conn, mut evs) = connect(c.as_ref().unwrap(), &me).await;
     let d = dep("kraken", 8300, false);
     let a = apply(
@@ -505,7 +506,7 @@ async fn second_desired_while_one_runs_gets_409() {
         StatusCode::CONFLICT
     );
     // Once ready, the phase ends and the node takes work again.
-    r.probe.0.store(true, Ordering::SeqCst);
+    r.probe.up.store(true, Ordering::SeqCst);
     steps_until(&mut evs, |s| s.outcome == StepOutcome::Ready).await;
     let mut code = StatusCode::CONFLICT;
     for _ in 0..100 {
@@ -516,5 +517,153 @@ async fn second_desired_while_one_runs_gets_409() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(code, StatusCode::OK);
+    done(r);
+}
+
+#[tokio::test]
+async fn an_on_demand_start_during_a_reconcile_succeeds() {
+    let (slow, lazy) = (dep("slow", 8300, false), dep("lazy", 8301, true));
+    let fake = FakeHost::default();
+    fake.add(running(&slow, "c-slow", "fleet-a"));
+    let (r, c, me) = rig("apply-slowpass", fake, true, |dir| {
+        write_desired(dir, vec![slow.clone(), lazy.clone()])
+    })
+    .await;
+    let (conn, _evs) = connect(c.as_ref().unwrap(), &me).await;
+    // Each pass now probes for 300 ms; send while one is under way.
+    r.probe.delay_ms.store(300, Ordering::SeqCst);
+    eventually("a reconcile pass is probing", || {
+        r.probe.inflight.load(Ordering::SeqCst) > 0
+    })
+    .await;
+    let path = "/node/v1/deployments/lazy/start";
+    assert_eq!(
+        send(&conn, "POST", path, serde_json::json!(null)).await,
+        StatusCode::OK
+    );
+    assert!(
+        r.fake
+            .calls()
+            .contains(&"start archaic-deploy-lazy".to_string())
+    );
+    eventually("another pass is probing", || {
+        r.probe.inflight.load(Ordering::SeqCst) > 0
+    })
+    .await;
+    let d = dep("fresh", 8302, false);
+    let a = apply(
+        Phase::Start,
+        vec![item("fresh", Action::Create, None)],
+        vec![d],
+    );
+    assert_eq!(put_desired(&conn, &a).await, StatusCode::ACCEPTED);
+    done(r);
+}
+
+#[tokio::test]
+async fn a_stalled_pull_reports_not_started_and_crash_restart_goes_on() {
+    let d = dep("kraken", 8300, false);
+    let fake = FakeHost::default();
+    fake.add(running(&d, "c-kraken", "fleet-a"));
+    fake.stall_pull(true);
+    let (r, c, me) = rig("apply-stall", fake, true, |dir| {
+        write_desired(dir, vec![d.clone()])
+    })
+    .await;
+    let (conn, mut evs) = connect(c.as_ref().unwrap(), &me).await;
+    let other = dep("other", 8301, false);
+    let a = apply(
+        Phase::Start,
+        vec![item("other", Action::Create, None)],
+        vec![other],
+    );
+    assert_eq!(put_desired(&conn, &a).await, StatusCode::ACCEPTED);
+    eventually("the pull is under way", || {
+        r.fake.calls().iter().any(|c| c.starts_with("pull"))
+    })
+    .await;
+    // The pull hangs; a crash is restarted all the same.
+    r.fake
+        .set_state("c-kraken", ContainerState::Exited { code: 1 });
+    // Well inside the 1 s pull timeout, so the phase still hangs on the pull.
+    let restarted = tokio::time::timeout(Duration::from_millis(600), async {
+        while !r
+            .fake
+            .calls()
+            .contains(&"start archaic-deploy-kraken".to_string())
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(
+        restarted.is_ok(),
+        "no restart while the pull hung: {:?}",
+        r.fake.calls()
+    );
+    let steps = steps_until(&mut evs, |s| s.name.as_ref() as &str == "other").await;
+    let last = steps.last().unwrap();
+    assert!(
+        matches!(&last.outcome, StepOutcome::Failed(Fail::NotStarted(w)) if w.contains("no answer")),
+        "{last:?}"
+    );
+    assert!(
+        !r.fake
+            .calls()
+            .contains(&"start archaic-deploy-other".to_string())
+    );
+    done(r);
+}
+
+#[tokio::test]
+async fn an_update_replaces_the_container_once_and_adopts_the_new_one() {
+    let mut old = dep("kraken", 8300, false);
+    let archaic_deploy_core::Settings::Service(s) = &mut old.settings else {
+        unreachable!()
+    };
+    s.args.push("--old".into());
+    let new = dep("kraken", 8300, false);
+    let fake = FakeHost::default();
+    fake.add(running(&old, "c-kraken", "fleet-a"));
+    let (r, c, me) = rig("apply-update", fake, true, |dir| {
+        write_desired(dir, vec![old.clone()])
+    })
+    .await;
+    let (conn, mut evs) = connect(c.as_ref().unwrap(), &me).await;
+    let a = apply(
+        Phase::Start,
+        vec![item("kraken", Action::Update, Some("c-kraken"))],
+        vec![new.clone()],
+    );
+    assert_eq!(put_desired(&conn, &a).await, StatusCode::ACCEPTED);
+    let steps = steps_until(&mut evs, |s| s.outcome == StepOutcome::Ready).await;
+    let outcomes: Vec<_> = steps.iter().map(|s| s.outcome.clone()).collect();
+    assert_eq!(
+        outcomes,
+        [
+            StepOutcome::Stopped,
+            StepOutcome::Started,
+            StepOutcome::Ready
+        ]
+    );
+    let hb = beat_where(&mut evs, |hb| {
+        hb.desired_plan.as_deref() == Some("p1")
+            && state_of(hb, "kraken").is_some_and(|(s, _)| s == State::Ready)
+    })
+    .await;
+    assert_eq!(hb.statuses.len(), 1);
+    // Later passes keep the new container: no second start, no stop of it.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        r.fake.calls(),
+        [
+            format!("pull {}", new.image),
+            "stop c-kraken".into(),
+            "start archaic-deploy-kraken".into()
+        ]
+    );
+    let kept: Desired =
+        serde_json::from_slice(&std::fs::read(r.dir.join(DESIRED_FILE)).unwrap()).unwrap();
+    assert_eq!(kept.deployments, [new]);
     done(r);
 }

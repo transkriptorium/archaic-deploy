@@ -72,8 +72,10 @@ pub fn requested_mib(d: &Deployment, gpu: &GpuInfo) -> u64 {
 
 /// Returns the MiB requested. Reads only the free figure; the holders are for the message.
 pub fn check_fit(d: &Deployment, gpus: &[GpuInfo]) -> Result<u64, FitError> {
-    // A CPU-only placement asks for no card, on a host that may have none.
-    if d.placement.cpu_only {
+    // A CPU-only placement of a service that asks for no card memory fits a host with none.
+    // vLLM, or a service asking for MiB, needs its card even when marked cpu_only.
+    if d.placement.cpu_only && matches!(&d.settings, Settings::Service(s) if s.gpu_memory_mib == 0)
+    {
         return Ok(0);
     }
     let idx = d.placement.gpu;

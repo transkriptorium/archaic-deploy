@@ -51,6 +51,9 @@ enum Cmd {
         registry_auth_file: Option<PathBuf>,
         #[arg(long, default_value_t = 5)]
         heartbeat_secs: u64,
+        /// How long one image pull may take (GPU images are large).
+        #[arg(long, default_value_t = 1800)]
+        pull_timeout_secs: u64,
     },
     /// Forget the control and this node's key.
     Unpair {
@@ -82,6 +85,7 @@ async fn go(a: Args) -> Result<(), String> {
             rw_roots,
             registry_auth_file,
             heartbeat_secs,
+            pull_timeout_secs,
         } => {
             let state = NodeState::load(&state_dir)?;
             let mut docker = DockerRuntime::connect_local()
@@ -109,6 +113,7 @@ async fn go(a: Args) -> Result<(), String> {
             )?);
             let mut cfg = RunCfg::new(state);
             cfg.heartbeat = std::time::Duration::from_secs(heartbeat_secs.max(1));
+            cfg.pull_timeout = std::time::Duration::from_secs(pull_timeout_secs.max(1));
             cfg.allow_registries = vec![registry];
             cfg.mount_roots = mount_roots.into_iter().chain(rw_roots).collect();
             run(cfg, host, Arc::new(HttpProbe::new()), Arc::new(SystemClock)).await;

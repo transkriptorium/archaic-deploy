@@ -31,6 +31,8 @@ pub struct RunCfg {
     pub tick: Duration,
     /// How often an apply polls for ready.
     pub poll: Duration,
+    /// How long one image pull may take before the phase gives up on it.
+    pub pull_timeout: Duration,
 }
 
 impl RunCfg {
@@ -46,6 +48,7 @@ impl RunCfg {
             tick: Duration::from_secs(timing.tick_secs),
             timing,
             poll: Duration::from_secs(2),
+            pull_timeout: Duration::from_secs(30 * 60),
         }
     }
 }
@@ -118,6 +121,7 @@ pub async fn run<H: Host + 'static>(
             clock,
             cfg.timing.clone(),
             cfg.poll,
+            cfg.pull_timeout,
         )
         .await,
     );

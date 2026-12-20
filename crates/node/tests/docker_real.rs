@@ -104,6 +104,7 @@ async fn images_really_are_pulled_by_digest() {
                 ..Timing::default()
             },
             Duration::from_millis(100),
+            Duration::from_secs(300),
         )
         .await,
     );

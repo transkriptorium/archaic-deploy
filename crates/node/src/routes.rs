@@ -119,13 +119,13 @@ async fn leases(State(ctx): State<Arc<Ctx>>, Json(l): Json<Leases>) -> StatusCod
 
 async fn start(State(ctx): State<Arc<Ctx>>, Path(n): Path<String>) -> Result<Json<Status>, Fail> {
     let n = name(n)?;
-    let _g = ctx.node.try_busy().ok_or_else(busy)?;
+    let _g = ctx.node.hold().await.ok_or_else(busy)?;
     Ok(Json(ctx.node.manager().start(&n).await?))
 }
 
 async fn stop(State(ctx): State<Arc<Ctx>>, Path(n): Path<String>) -> Result<Json<Status>, Fail> {
     let n = name(n)?;
-    let _g = ctx.node.try_busy().ok_or_else(busy)?;
+    let _g = ctx.node.hold().await.ok_or_else(busy)?;
     Ok(Json(ctx.node.manager().stop(&n).await?))
 }
 
