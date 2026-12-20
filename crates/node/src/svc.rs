@@ -1,0 +1,195 @@
+//! `/svc/{deployment}/...`: the control reaches a service through the tunnel.
+//! The target is never taken from the request: it is `127.0.0.1` and the port
+//! of a Ready deployment of this node's Manager whose container carries this
+//! node's fleet label. Only the path and query are forwarded.
+
+use std::sync::Arc;
+
+use archaic_deploy_core::{DeploymentName, State};
+use axum::body::Body;
+use axum::extract::State as Ax;
+use axum::http::header::{CONNECTION, CONTENT_LENGTH, HOST};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Request, StatusCode};
+use axum::response::{IntoResponse, Response};
+use http_body_util::Limited;
+use hyper_util::rt::TokioIo;
+use tokio::net::TcpStream;
+
+use crate::owned::owned_containers;
+use crate::routes::Fail;
+use crate::run::Ctx;
+
+/// RFC 9110 7.6.1, plus `proxy-connection`; a header named by `Connection` goes too.
+const HOP: [&str; 9] = [
+    "connection",
+    "proxy-connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+];
+
+fn strip_hop(h: &mut HeaderMap) {
+    let named: Vec<HeaderName> = h
+        .get_all(CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .filter_map(|t| HeaderName::from_bytes(t.trim().as_bytes()).ok())
+        .collect();
+    for n in named {
+        h.remove(n);
+    }
+    for n in HOP {
+        h.remove(n);
+    }
+}
+
+fn fail(s: StatusCode, code: &'static str, why: impl Into<String>) -> Fail {
+    Fail(s, code, why.into())
+}
+
+/// The deployment name and the path to forward, from the raw request path.
+fn split(path: &str) -> Result<(DeploymentName, &str), Fail> {
+    let rest = path.strip_prefix("/svc/").unwrap_or_default();
+    let (raw, tail) = rest
+        .split_once('/')
+        .map_or((rest, "/"), |(n, _)| (n, &rest[n.len()..]));
+    let name = DeploymentName::try_new(raw).map_err(|_| {
+        fail(
+            StatusCode::NOT_FOUND,
+            "unknown_deployment",
+            format!("unknown deployment {raw}"),
+        )
+    })?;
+    let lower = tail.to_ascii_lowercase();
+    let tricky = ["%2e", "%2f", "%5c", "%00"]
+        .iter()
+        .any(|p| lower.contains(p))
+        || tail.contains('\\')
+        || tail.split('/').any(|s| s == "." || s == "..");
+    if tricky {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            "bad_path",
+            "dot segments, encoded slashes and backslashes are refused",
+        ));
+    }
+    Ok((name, tail))
+}
+
+pub(crate) async fn svc(Ax(ctx): Ax<Arc<Ctx>>, req: Request<Body>) -> Response {
+    match forward(&ctx, req).await {
+        Ok(r) => r,
+        Err(f) => f.into_response(),
+    }
+}
+
+async fn forward(ctx: &Ctx, req: Request<Body>) -> Result<Response, Fail> {
+    let (name, tail) = split(req.uri().path())?;
+    let target = match req.uri().query() {
+        Some(q) => format!("{tail}?{q}"),
+        None => tail.to_string(),
+    };
+    let st = ctx.node.manager().status(&name).ok_or_else(|| {
+        fail(
+            StatusCode::NOT_FOUND,
+            "unknown_deployment",
+            name.to_string(),
+        )
+    })?;
+    let port = st.url.as_ref().and_then(|u| u.port());
+    let mine = owned_containers(ctx.node.host().as_ref(), ctx.node.fleet())
+        .await
+        .map_err(|e| fail(StatusCode::BAD_GATEWAY, "host_unreachable", e.to_string()))?
+        .iter()
+        .any(|c| c.deployment == name);
+    let Some(port) = port.filter(|_| st.state == State::Ready && mine) else {
+        return Err(fail(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "not_ready",
+            format!("{name} is not ready"),
+        ));
+    };
+    let max = ctx.svc_max_body;
+    let (mut parts, body) = req.into_parts();
+    let declared = parts
+        .headers
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok()?.parse::<usize>().ok());
+    if declared.is_some_and(|n| n > max) {
+        return Err(fail(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "too_large",
+            "body too large",
+        ));
+    }
+    strip_hop(&mut parts.headers);
+    parts.headers.insert(
+        HOST,
+        HeaderValue::from_str(&format!("127.0.0.1:{port}")).expect("host is ascii"),
+    );
+    let mut up = Request::builder()
+        .method(parts.method)
+        .uri(target)
+        .body(Body::new(Limited::new(body, max)))
+        .map_err(|e| fail(StatusCode::BAD_REQUEST, "bad_request", e.to_string()))?;
+    *up.headers_mut() = parts.headers;
+
+    let head = async {
+        let tcp = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .map_err(|e| e.to_string())?;
+        let (mut tx, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
+            .await
+            .map_err(|e| e.to_string())?;
+        tokio::spawn(conn);
+        tx.send_request(up).await.map_err(|e| e.to_string())
+    };
+    // shortcut: the time bound covers connect to response head; a response body that
+    // trickles is bounded by size only, upgrade to a per-frame deadline if one stalls.
+    let res = tokio::time::timeout(ctx.svc_timeout, head)
+        .await
+        .map_err(|_| {
+            fail(
+                StatusCode::GATEWAY_TIMEOUT,
+                "timeout",
+                "the service did not answer",
+            )
+        })?
+        .map_err(|e| fail(StatusCode::BAD_GATEWAY, "service_error", e))?;
+    let (mut rp, rb) = res.into_parts();
+    strip_hop(&mut rp.headers);
+    Ok(Response::from_parts(rp, Body::new(Limited::new(rb, max))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split;
+
+    #[test]
+    fn split_refuses_path_tricks_and_keeps_the_rest() {
+        assert_eq!(split("/svc/kraken").unwrap().1, "/");
+        assert_eq!(split("/svc/kraken/a/b").unwrap().1, "/a/b");
+        assert_eq!(
+            split("/svc/kraken//evil.test/x").unwrap().1,
+            "//evil.test/x"
+        );
+        for bad in [
+            "/svc/kraken/../x",
+            "/svc/kraken/./x",
+            "/svc/kraken/%2e%2E/x",
+            "/svc/kraken/a%2Fb",
+            "/svc/kraken/a%5cb",
+            "/svc/kraken/a\\b",
+        ] {
+            assert_eq!(split(bad).unwrap_err().0, 400, "{bad}");
+        }
+        for bad in ["/svc/../x", "/svc/%2e%2e/x", "/svc//x", "/svc/a:80/x"] {
+            assert_eq!(split(bad).unwrap_err().0, 404, "{bad}");
+        }
+    }
+}

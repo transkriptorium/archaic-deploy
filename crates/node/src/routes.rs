@@ -11,7 +11,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::sse::{KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{any, get, post, put};
 use axum::{Json, Router};
 use futures_util::StreamExt;
 use serde::Deserialize;
@@ -25,7 +25,12 @@ use crate::run::Ctx;
 /// As the agent: a larger tail is cut to this.
 const MAX_TAIL: usize = 10_000;
 
-struct Fail(StatusCode, &'static str, String);
+#[derive(Debug)]
+pub(crate) struct Fail(
+    pub(crate) StatusCode,
+    pub(crate) &'static str,
+    pub(crate) String,
+);
 
 impl IntoResponse for Fail {
     fn into_response(self) -> Response {
@@ -76,7 +81,19 @@ pub(crate) fn router(ctx: Arc<Ctx>) -> Router {
         .route("/node/v1/deployments/{name}/start", post(start))
         .route("/node/v1/deployments/{name}/stop", post(stop))
         .route("/node/v1/deployments/{name}/logs", get(logs))
+        .route("/node/v1/unpair", post(unpair))
+        .route("/svc/{deployment}", any(crate::svc::svc))
+        .route("/svc/{deployment}/{*path}", any(crate::svc::svc))
         .with_state(ctx)
+}
+
+/// The control forgets this node: drop the pin, leave the containers, stop dialing.
+async fn unpair(State(ctx): State<Arc<Ctx>>) -> Result<StatusCode, Fail> {
+    crate::unpair(&ctx.dir, None)
+        .await
+        .map_err(|e| Fail(StatusCode::INTERNAL_SERVER_ERROR, "unpair", e))?;
+    ctx.unpaired.notify_one();
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Heartbeats on the interval, and each apply step as it happens.

@@ -9,6 +9,7 @@ use std::time::Duration;
 use archaic_deploy_core::{Clock, Host, Probe, Timing};
 use archaic_deploy_fleet::wire::Heartbeat;
 use archaic_deploy_fleet::{ALPN_NODE, Identity, Limits, Pins, client_config, dial};
+use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use crate::apply::Node;
@@ -33,6 +34,10 @@ pub struct RunCfg {
     pub poll: Duration,
     /// How long one image pull may take before the phase gives up on it.
     pub pull_timeout: Duration,
+    /// How long a service may take to answer a proxied request's head.
+    pub svc_timeout: Duration,
+    /// The most bytes a proxied request or response body may carry.
+    pub svc_max_body: usize,
 }
 
 impl RunCfg {
@@ -49,6 +54,8 @@ impl RunCfg {
             timing,
             poll: Duration::from_secs(2),
             pull_timeout: Duration::from_secs(30 * 60),
+            svc_timeout: Duration::from_secs(10 * 60),
+            svc_max_body: 1 << 30,
         }
     }
 }
@@ -59,6 +66,10 @@ pub(crate) struct Ctx {
     pub(crate) every: Duration,
     seq: AtomicU64,
     key_created: u64,
+    pub(crate) dir: PathBuf,
+    pub(crate) unpaired: Notify,
+    pub(crate) svc_timeout: Duration,
+    pub(crate) svc_max_body: usize,
 }
 
 impl Ctx {
@@ -137,13 +148,18 @@ pub async fn run<H: Host + 'static>(
     let pins = Pins::new();
     pins.set(std::iter::once(control.control_fp.clone()).chain(control.control_next_fp.clone()));
     let tls = client_config(me, pins, ALPN_NODE);
-    let router = crate::routes::router(Arc::new(Ctx {
+    let ctx = Arc::new(Ctx {
         node: node.clone(),
         roots: cfg.mount_roots.clone(),
         every: cfg.heartbeat,
         seq: AtomicU64::new(0),
         key_created: Identity::created_at(dir, KEY_STEM),
-    }));
+        dir: dir.clone(),
+        unpaired: Notify::new(),
+        svc_timeout: cfg.svc_timeout,
+        svc_max_body: cfg.svc_max_body,
+    });
+    let router = crate::routes::router(ctx.clone());
     let connect = async {
         let mut wait = cfg.backoff_min;
         loop {
@@ -172,5 +188,13 @@ pub async fn run<H: Host + 'static>(
             wait = (wait * 2).min(cfg.backoff_max);
         }
     };
-    tokio::join!(reconcile, connect);
+    let mut main = std::pin::pin!(async { tokio::join!(reconcile, connect) });
+    tokio::select! {
+        _ = &mut main => {}
+        // The control unpaired this node: its pin is gone. Keep the tunnel up a moment
+        // so the reply gets out, then end.
+        () = ctx.unpaired.notified() => {
+            let _ = tokio::time::timeout(Duration::from_millis(200), &mut main).await;
+        }
+    }
 }

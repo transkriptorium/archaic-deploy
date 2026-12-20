@@ -16,7 +16,7 @@ clap.workspace = true
 futures-util = "0.3"
 getrandom.workspace = true
 http-body-util.workspace = true
-hyper.workspace = true
+hyper = { workspace = true, features = ["client", "http1"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 rustls.workspace = true
 serde.workspace = true

@@ -8,6 +8,7 @@ pub mod policy;
 pub mod routes;
 pub mod run;
 pub mod state;
+mod svc;
 
 pub use apply::{DESIRED_FILE, Desired, Node, Refusal};
 pub use hardware::{OptionalGpus, hardware};
