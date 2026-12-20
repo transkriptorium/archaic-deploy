@@ -12,6 +12,7 @@ use rcgen::PublicKeyData;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
@@ -47,7 +48,7 @@ impl Fingerprint {
 
 pub struct Identity {
     pub cert_der: Vec<u8>,
-    key_der: Vec<u8>,
+    key_der: Zeroizing<Vec<u8>>,
 }
 
 impl fmt::Debug for Identity {
@@ -85,7 +86,7 @@ impl Identity {
         let cert = params.self_signed(&key).expect("self-signed certificate");
         Identity {
             cert_der: cert.der().to_vec(),
-            key_der: key.serialize_der(),
+            key_der: Zeroizing::new(key.serialize_der()),
         }
     }
 
@@ -110,7 +111,7 @@ impl Identity {
         }
         // The parse error is not passed on: it could quote a line of the key.
         let key_der = match PrivateKeyDer::from_pem_file(&key) {
-            Ok(PrivateKeyDer::Pkcs8(k)) => k.secret_pkcs8_der().to_vec(),
+            Ok(PrivateKeyDer::Pkcs8(k)) => Zeroizing::new(k.secret_pkcs8_der().to_vec()),
             _ => {
                 return Err(IdentityError(format!(
                     "{}: not a PKCS#8 PEM private key",
@@ -136,24 +137,21 @@ impl Identity {
         Ok(id)
     }
 
-    /// Writes `<stem>.crt` and `<stem>.key`; the key is created 0600 and moved
-    /// into place, so it is never readable by others, even for a moment.
+    /// Writes `<stem>.crt` and `<stem>.key`, each to a 0600 temp file moved
+    /// into place, so the key is never readable by others and neither file is
+    /// ever half written. A crash between the two renames leaves a mismatched
+    /// pair, which `load` refuses.
     pub fn save(&self, dir: &Path, stem: &str) -> Result<(), IdentityError> {
         let (crt, key) = paths(dir, stem);
-        let tmp = dir.join(format!("{stem}.key.tmp"));
-        let key_pem = pem("PRIVATE KEY", &self.key_der);
-        let _ = std::fs::remove_file(&tmp);
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)
-            .map_err(|e| io(&tmp, e))?;
-        f.write_all(key_pem.as_bytes())
-            .and_then(|()| f.sync_all())
-            .map_err(|e| io(&tmp, e))?;
-        std::fs::write(&crt, pem("CERTIFICATE", &self.cert_der)).map_err(|e| io(&crt, e))?;
-        std::fs::rename(&tmp, &key).map_err(|e| io(&key, e))
+        let key_pem = Zeroizing::new(pem("PRIVATE KEY", &self.key_der));
+        let key_tmp = write_temp(dir, &format!("{stem}.key.tmp"), key_pem.as_bytes())?;
+        let crt_tmp = write_temp(
+            dir,
+            &format!("{stem}.crt.tmp"),
+            pem("CERTIFICATE", &self.cert_der).as_bytes(),
+        )?;
+        std::fs::rename(&key_tmp, &key).map_err(|e| io(&key, e))?;
+        std::fs::rename(&crt_tmp, &crt).map_err(|e| io(&crt, e))
     }
 
     /// Seconds since the epoch the key file was written; 0 when it is missing,
@@ -165,6 +163,21 @@ impl Identity {
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map_or(0, |d| d.as_secs())
     }
+}
+
+fn write_temp(dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf, IdentityError> {
+    let tmp = dir.join(name);
+    let _ = std::fs::remove_file(&tmp);
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|e| io(&tmp, e))?;
+    f.write_all(bytes)
+        .and_then(|()| f.sync_all())
+        .map_err(|e| io(&tmp, e))?;
+    Ok(tmp)
 }
 
 fn pem(tag: &str, der: &[u8]) -> String {

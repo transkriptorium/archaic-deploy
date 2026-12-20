@@ -31,3 +31,4 @@ tokio = { version = "1.54", features = ["full"] }
 tower = { version = "0.5", features = ["util"] }
 url = { version = "2", features = ["serde"] }
 x509-parser = "0.18"
+zeroize = "1"

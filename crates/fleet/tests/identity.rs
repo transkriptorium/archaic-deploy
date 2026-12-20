@@ -46,6 +46,11 @@ fn identity_saves_with_a_0600_key_and_loads_back() {
         .permissions()
         .mode();
     assert_eq!(mode & 0o777, 0o600);
+    let names: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names.len(), 2, "no temp file left behind: {names:?}");
     let back = Identity::load(&dir, "node").unwrap();
     assert_eq!(back.fingerprint(), id.fingerprint());
     assert_eq!(back.cert_der, id.cert_der);
