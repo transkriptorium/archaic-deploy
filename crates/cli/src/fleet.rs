@@ -4,8 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use archaic_deploy_core::{
-    Action, Catalogue, DeploymentsFile, FleetFile, GpuInfo, Placed, Plan, PolicyKind, RecipeReqs,
-    check_fit, derive, place, requested_mib,
+    Action, Catalogue, DeploymentsFile, FleetFile, Live, Placed, Plan, RecipeReqs, derive_placed,
 };
 
 type R<T> = Result<T, String>;
@@ -38,15 +37,20 @@ fn read(p: &Path) -> R<String> {
     std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))
 }
 
-/// Recipes, hosts and catalogue to a placed, validated deployments file.
+pub fn load_fleet(hosts: &Path) -> R<FleetFile> {
+    FleetFile::from_yaml(&read(hosts)?).map_err(|e| format!("{}: {e}", hosts.display()))
+}
+
+/// Recipes, hosts and catalogue to a placed, validated deployments file; what `live`
+/// already runs keeps its card while it still fits.
 pub fn derive_all(
     recipes: &[PathBuf],
     hosts: &Path,
     overlays: &[PathBuf],
     engine: &str,
+    live: &[Live],
 ) -> R<Derived> {
-    let fleet =
-        FleetFile::from_yaml(&read(hosts)?).map_err(|e| format!("{}: {e}", hosts.display()))?;
+    let fleet = load_fleet(hosts)?;
     // Later files merge over earlier ones; the result is validated once, so an entry may be filled by a later file.
     let cat = Catalogue::from_layers(&overlays.iter().map(|p| read(p)).collect::<R<Vec<_>>>()?)
         .map_err(|e| format!("catalogue: {e}"))?;
@@ -54,36 +58,7 @@ pub fn derive_all(
         .iter()
         .map(|r| requirements_of(engine, r))
         .collect::<R<Vec<_>>>()?;
-    let wanted = derive(&reqs, &cat, &fleet).map_err(|e| e.to_string())?;
-    let placed = place(&wanted, &fleet, &[]).map_err(|e| e.to_string())?;
-    // Each deployment must fit beside the other always-on ones on its card.
-    for d in &placed.deployments {
-        let b = placed
-            .budgets
-            .iter()
-            .find(|b| b.host == d.placement.host && b.gpu == d.placement.gpu)
-            .ok_or_else(|| format!("{}: its card is not in the budgets", d.name))?;
-        let mut card = GpuInfo {
-            index: b.gpu,
-            total_mib: b.total_mib,
-            free_mib: b.total_mib,
-            holders: vec![],
-        };
-        if d.policy.kind == PolicyKind::AlwaysOn {
-            card.free_mib -= b.always_on_mib - requested_mib(d, &card);
-        } else {
-            card.free_mib -= b.always_on_mib;
-        }
-        check_fit(d, &[card]).map_err(|e| format!("{}: {e}", d.name))?;
-    }
-    let file = DeploymentsFile {
-        fleet: Some(fleet.fleet.clone()),
-        hosts: fleet.hosts_map(),
-        deployments: placed.deployments.clone(),
-    };
-    // The rendered text must be what `check` and `up` will accept.
-    let yaml = serde_yaml::to_string(&file).map_err(|e| e.to_string())?;
-    DeploymentsFile::from_yaml(&yaml).map_err(|e| format!("rendered file is invalid: {e}"))?;
+    let (file, placed) = derive_placed(&reqs, &cat, &fleet, live)?;
     Ok(Derived {
         fleet,
         file,

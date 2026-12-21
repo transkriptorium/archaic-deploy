@@ -5,7 +5,8 @@ use std::{
 };
 
 use archaic_deploy_core::{
-    BindAddr, ContainerId, ContainerSpec, DeploymentName, Host, HostError, LABEL_DEPLOYMENT, Port,
+    BindAddr, ContainerId, ContainerSpec, DeploymentName, Host, HostError, LABEL_DEPLOYMENT,
+    LABEL_FLEET, LABEL_SPEC_HASH, Port,
 };
 use axum::{
     Json, Router,
@@ -103,8 +104,38 @@ fn container_id(raw: String) -> Result<ContainerId, (StatusCode, Json<ErrorBody>
 /// What a key holder may run. The key is root-equivalent within this policy and no further.
 #[derive(Debug, Clone)]
 pub struct AgentPolicy {
-    pub image_prefixes: Vec<String>,
-    pub mount_roots: Vec<PathBuf>,
+    image_prefixes: Vec<String>,
+    mount_roots: Vec<PathBuf>,
+    /// The node's stricter rule: an image pinned by digest, publish on exactly 127.0.0.1
+    /// only, only archaic-deploy labels, no symlink anywhere in a mount path,
+    /// `mount_roots` read-only and writable mounts only in `rw_roots`.
+    node: bool,
+    /// Node only: a writable mount is exactly `<rw root>/<deployment>`, made by the node.
+    rw_roots: Vec<PathBuf>,
+}
+
+/// Trees no node root may hold, sit in or contain: the kernel's, and Docker's
+/// default data root, where every container's writable layer lives.
+const OFF_LIMITS: [&str; 5] = ["/proc", "/sys", "/dev", "/run", "/var/lib/docker"];
+
+/// Each root as a real path: absolute, existing, not `/`.
+fn real_roots(roots: &[PathBuf], flag: &str) -> Result<Vec<PathBuf>, String> {
+    roots
+        .iter()
+        .map(|r| {
+            if !r.is_absolute() || r.parent().is_none() {
+                return Err(format!("{flag} {} must be absolute and not /", r.display()));
+            }
+            // Real paths, so a symlink inside a root cannot lead out of it.
+            let real = r
+                .canonicalize()
+                .map_err(|e| format!("{flag} {}: {e}", r.display()))?;
+            if real.parent().is_none() {
+                return Err(format!("{flag} {} resolves to /", r.display()));
+            }
+            Ok(real)
+        })
+        .collect()
 }
 
 impl AgentPolicy {
@@ -113,56 +144,191 @@ impl AgentPolicy {
         if image_prefixes.is_empty() || image_prefixes.iter().any(String::is_empty) {
             return Err("at least one non-empty --allow-image-prefix is required".into());
         }
-        if let Some(r) = mount_roots
+        // A bare host would also match a look-alike host that merely starts with it.
+        if let Some(p) = image_prefixes
             .iter()
-            .find(|r| !r.is_absolute() || r.parent().is_none())
+            .find(|p| p.split_once('/').is_none_or(|(host, _)| host.is_empty()))
         {
             return Err(format!(
-                "--allow-mount-root {} must be absolute and not /",
-                r.display()
+                "--allow-image-prefix {p} must be a host followed by a /, as in registry.example/archaic/deploy-"
             ));
         }
-        // Real paths, so a symlink inside a root cannot lead out of it.
-        let mount_roots = mount_roots
-            .iter()
-            .map(|r| {
-                let real = r
-                    .canonicalize()
-                    .map_err(|e| format!("--allow-mount-root {}: {e}", r.display()))?;
-                if real.parent().is_none() {
-                    return Err(format!("--allow-mount-root {} resolves to /", r.display()));
-                }
-                Ok(real)
-            })
-            .collect::<Result<_, String>>()?;
+        let mount_roots = real_roots(&mount_roots, "--allow-mount-root")?;
         Ok(Self {
             image_prefixes,
             mount_roots,
+            node: false,
+            rw_roots: vec![],
         })
     }
 
-    /// The spec to run: the same, with every mount path replaced by the real path that was checked.
-    fn check(&self, spec: &ContainerSpec) -> Result<ContainerSpec, String> {
-        let mut spec = spec.clone();
-        if !self
+    /// A node's policy: images from exactly `registry` (`host[:port]`), pinned by
+    /// digest; publish on loopback only; read-only mounts inside `ro_roots`,
+    /// writable ones only as `<rw root>/<deployment>`. No root may hold another.
+    pub fn for_node(
+        registry: &str,
+        ro_roots: Vec<PathBuf>,
+        rw_roots: Vec<PathBuf>,
+    ) -> Result<Self, String> {
+        // Docker reads a first part without `.` or `:` (other than localhost)
+        // as a Docker Hub user, and would send our credentials there.
+        let (host, port) = registry.split_once(':').unwrap_or((registry, "80"));
+        let host_ok = !host.is_empty()
+            && host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || ".-".contains(c))
+            && (host.contains('.') || host == "localhost" || registry.contains(':'))
+            && !port.is_empty()
+            && port.bytes().all(|b| b.is_ascii_digit());
+        if !host_ok {
+            return Err(format!(
+                "--allow-registry {registry:?} must be a registry host[:port] with a . or a port, or localhost"
+            ));
+        }
+        let mut p = Self::new(vec![format!("{registry}/")], ro_roots)?;
+        p.rw_roots = real_roots(&rw_roots, "--allow-rw-root")?;
+        let all: Vec<&PathBuf> = p.mount_roots.iter().chain(&p.rw_roots).collect();
+        for (i, a) in all.iter().enumerate() {
+            if let Some(b) = all[i + 1..]
+                .iter()
+                .find(|b| a.starts_with(b) || b.starts_with(a))
+            {
+                return Err(format!(
+                    "mount roots {} and {} overlap",
+                    a.display(),
+                    b.display()
+                ));
+            }
+        }
+        p.node = true;
+        OFF_LIMITS
+            .iter()
+            .try_fold(p, |p, o| p.keep_off(FsPath::new(o)))
+    }
+
+    /// True for a policy made by `for_node`.
+    pub fn is_node(&self) -> bool {
+        self.node
+    }
+
+    /// Refuses a root at, above or below `tree` (Docker's real data root, say).
+    pub fn keep_off(self, tree: &FsPath) -> Result<Self, String> {
+        let t = tree.canonicalize().unwrap_or_else(|_| tree.to_path_buf());
+        match self
+            .mount_roots
+            .iter()
+            .chain(&self.rw_roots)
+            .find(|r| r.starts_with(&t) || t.starts_with(r))
+        {
+            Some(r) => Err(format!(
+                "mount root {} overlaps {}",
+                r.display(),
+                t.display()
+            )),
+            None => Ok(self),
+        }
+    }
+
+    /// Makes `<rw root>/<dep>` when `p` names it and it is missing; refuses a
+    /// symlink or a non-directory there.
+    fn own_rw_dir(&self, p: &FsPath, dep: &str, made: &mut Vec<PathBuf>) -> Result<(), String> {
+        if !self.rw_roots.iter().any(|root| p == root.join(dep)) {
+            return Err(format!(
+                "writable mount {} is not <rw root>/{dep}",
+                p.display()
+            ));
+        }
+        match std::fs::create_dir(p) {
+            Ok(()) => made.push(p.into()),
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+                return Err(format!("{}: {e}", p.display()));
+            }
+            Err(_) => {}
+        }
+        match std::fs::symlink_metadata(p) {
+            Ok(md) if md.is_dir() => Ok(()),
+            _ => Err(format!("{} is not a plain directory", p.display())),
+        }
+    }
+
+    /// The image alone: an allowed prefix and, on a node, `@sha256:` and 64
+    /// lowercase hex at the very end and nowhere else.
+    pub fn check_image(&self, image: &str) -> Result<(), String> {
+        let prefixed = self
             .image_prefixes
             .iter()
-            .any(|p| spec.image.starts_with(p.as_str()))
-        {
-            return Err(format!("image {} is not allowed", spec.image));
+            .any(|p| image.starts_with(p.as_str()));
+        let pinned = !self.node
+            || image.split_once('@').is_some_and(|(_, d)| {
+                d.strip_prefix("sha256:").is_some_and(|h| {
+                    h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                })
+            });
+        if prefixed && pinned {
+            Ok(())
+        } else {
+            Err(format!("image {image} is not allowed"))
         }
+    }
+
+    /// The spec to run: the same, with every mount path replaced by the real path that was checked.
+    /// A refused spec leaves no writable directory it made behind.
+    pub fn check(&self, spec: &ContainerSpec) -> Result<ContainerSpec, String> {
+        self.check_all(std::slice::from_ref(spec))
+            .map(|mut v| v.remove(0))
+    }
+
+    /// `check` of every spec, all or nothing: one refusal removes every
+    /// writable directory the others made.
+    pub fn check_all(&self, specs: &[ContainerSpec]) -> Result<Vec<ContainerSpec>, String> {
+        let mut made = vec![];
+        let r: Result<Vec<_>, _> = specs
+            .iter()
+            .map(|s| self.check_making(s, &mut made))
+            .collect();
+        if r.is_err() {
+            unmake(&made);
+        }
+        r
+    }
+
+    /// `check`, recording each writable directory it made in `made`, kept on
+    /// refusal: a caller that refuses later removes them with `unmake`.
+    pub fn check_making(
+        &self,
+        spec: &ContainerSpec,
+        made: &mut Vec<PathBuf>,
+    ) -> Result<ContainerSpec, String> {
+        let mut spec = spec.clone();
+        self.check_image(&spec.image)?;
         if !spec.labels.contains_key(LABEL_DEPLOYMENT) {
             return Err("the deployment label is required".into());
         }
-        let name_ok = spec
+        let Some(dep) = spec
             .name
             .strip_prefix("archaic-deploy-")
-            .is_some_and(|n| DeploymentName::try_new(n).is_ok());
-        if !name_ok {
+            .filter(|n| DeploymentName::try_new(*n).is_ok())
+            .map(str::to_owned)
+        else {
             return Err(format!("container name {} is not allowed", spec.name));
+        };
+        if self.node {
+            if spec.labels[LABEL_DEPLOYMENT] != dep {
+                return Err(format!(
+                    "the deployment label of {} is not {dep}",
+                    spec.name
+                ));
+            }
+            if let Some(l) = spec
+                .labels
+                .keys()
+                .find(|k| ![LABEL_DEPLOYMENT, LABEL_FLEET, LABEL_SPEC_HASH].contains(&k.as_str()))
+            {
+                return Err(format!("label {l} is not allowed"));
+            }
         }
         if let Some((ip, host_port, _)) = spec.publish {
-            if BindAddr::new(ip).is_err() {
+            if BindAddr::new(ip).is_err() || (self.node && ip != std::net::Ipv4Addr::LOCALHOST) {
                 return Err(format!("publishing on {ip} is not allowed"));
             }
             if Port::try_new(host_port).is_err() {
@@ -174,14 +340,31 @@ impl AgentPolicy {
             let lexical = p.is_absolute()
                 && p.components()
                     .all(|c| !matches!(c, Component::ParentDir | Component::CurDir));
+            if self.node && lexical && !m.read_only {
+                self.own_rw_dir(p, &dep, made)?;
+            }
             // A path that does not exist is refused; symlinks are resolved before any check.
             let real = if lexical { p.canonicalize().ok() } else { None };
             let socket = |p: &FsPath| {
                 p.file_name()
                     .is_some_and(|n| n.to_string_lossy().contains("docker.sock"))
             };
+            let inside = |r: &FsPath| {
+                if !self.node {
+                    self.mount_roots.iter().any(|root| r.starts_with(root))
+                } else if m.read_only {
+                    self.mount_roots.iter().any(|root| r.starts_with(root))
+                } else {
+                    self.rw_roots.iter().any(|root| r == root.join(&dep))
+                }
+            };
+            // On a node no component may be a symlink: what was checked is what Docker resolves.
             let ok = real.as_ref().is_some_and(|r| {
-                !socket(p) && !socket(r) && self.mount_roots.iter().any(|root| r.starts_with(root))
+                !socket(p)
+                    && !socket(r)
+                    && inside(r)
+                    && !r.to_string_lossy().contains([':', ','])
+                    && (!self.node || r == p)
             });
             if !ok {
                 return Err(format!("mount of {} is not allowed", m.host_path));
@@ -196,11 +379,20 @@ impl AgentPolicy {
                     m.container_path
                 ));
             }
-            // shortcut: only the final path is pinned; a swap of an intermediate directory
-            // between this check and docker's mount is not prevented. Upgrade by mounting from an fd or a root-owned tree.
+            // shortcut: on the agent only the final path is pinned; a swap of an intermediate
+            // directory before docker's mount is not prevented. A node closes it: no container
+            // can write above any mount source, and the node re-checks right before create.
             m.host_path = real.expect("checked above").to_string_lossy().into_owned();
         }
         Ok(spec)
+    }
+}
+
+/// Removes the directories a refused `check_making` made; only empty ones go,
+/// and only these, never one that existed before (a running container may mount it).
+pub fn unmake(made: &[PathBuf]) {
+    for d in made.iter().rev() {
+        let _ = std::fs::remove_dir(d);
     }
 }
 

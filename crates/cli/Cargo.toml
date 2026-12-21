@@ -6,6 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+async-trait.workspace = true
 archaic-deploy-core = { path = "../core" }
 archaic-deploy-agent = { path = "../agent" }
 archaic-deploy-server = { path = "../server" }

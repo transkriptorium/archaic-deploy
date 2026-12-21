@@ -17,7 +17,7 @@ pub enum DeriveError {
     #[error("service {0:?} is not one this deployer runs")]
     UnknownService(String),
     #[error(
-        "{0}: the image digest is the all-zero placeholder; set the real digest before deriving"
+        "{0}: the image is a placeholder (all-zero digest or registry.example); set the real image in a catalogue overlay before deriving"
     )]
     PlaceholderImage(String),
     #[error("requirements json: {0}")]

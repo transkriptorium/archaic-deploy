@@ -5,9 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
 
 use crate::{
-    ConfigError, Deployment, DeploymentName, FleetFile, GpuFraction, HostName, MaxModelLen,
+    ConfigError, Deployment, DeploymentName, FleetFile, GpuFraction, HostName, Live, MaxModelLen,
     ModelId, Mount, Placement, PolicyKind, Port, ServiceKind, ServiceSettings, Settings, VllmEntry,
-    VllmSettings, Wanted, WantedEntry, validate_deployment,
+    VllmSettings, Wanted, WantedEntry, container_spec, spec_hash, validate_deployment,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -97,6 +97,8 @@ struct Card {
     host: HostName,
     gpu: u32,
     total: u64,
+    /// The pseudo-slot of a card-less host: only zero-MiB services use it.
+    cpu: bool,
     always: u64,
     vllm: u64,
     on_demand: Vec<(DeploymentName, u64)>,
@@ -113,26 +115,29 @@ impl Card {
     }
 }
 
+/// A card-less slot takes a service that asks for no memory, never a model server.
+fn usable(c: &Card, w: &Wanted) -> bool {
+    !c.cpu || (w.service != ServiceKind::Vllm && want(w, 0) == Some(0))
+}
+
 fn is_always(w: &Wanted) -> bool {
     w.policy.kind == PolicyKind::AlwaysOn
 }
 
-/// First fit for always-on, the most room for on-demand.
+/// Always-on: best fit, the usable card with the least room that still fits `w`, so whole
+/// cards stay free for big models. On-demand: the most room, so it can wake beside the others;
+/// a service asking no card memory needs no headroom and packs too, so a CPU node takes it
+/// before any card. Ties go to the first card (host name, then GPU index).
 fn pick(cards: &[Card], w: &Wanted, ok: &dyn Fn(&Card) -> bool) -> Option<usize> {
-    let mut best: Option<(usize, u64)> = None;
-    for (i, c) in cards.iter().enumerate().filter(|(_, c)| ok(c)) {
-        let room = c.room(w.service == ServiceKind::Vllm);
-        if want(w, c.total).is_none_or(|r| r > room) {
-            continue;
-        }
-        if is_always(w) {
-            return Some(i);
-        }
-        if best.is_none_or(|(_, b)| room > b) {
-            best = Some((i, room));
-        }
-    }
-    best.map(|(i, _)| i)
+    let pack = is_always(w) || (w.service != ServiceKind::Vllm && want(w, 0) == Some(0));
+    cards
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| ok(c) && usable(c, w))
+        .map(|(i, c)| (i, c.room(w.service == ServiceKind::Vllm), c))
+        .filter(|(_, room, c)| want(w, c.total).is_some_and(|r| r <= *room))
+        .min_by_key(|&(i, room, _)| (if pack { room } else { u64::MAX - room }, i))
+        .map(|(i, _, _)| i)
 }
 
 /// (need, room) of the eligible card with the smallest positive shortfall.
@@ -142,7 +147,7 @@ fn shortfall(
     ok: &dyn Fn(&Card) -> bool,
 ) -> Result<(u64, u64), PlaceError> {
     let name = w.name.clone();
-    let mut it = cards.iter().filter(|c| ok(c)).peekable();
+    let mut it = cards.iter().filter(|c| ok(c) && usable(c, w)).peekable();
     if it.peek().is_none() {
         return Err(PlaceError::NoCards { name });
     }
@@ -192,6 +197,18 @@ fn inside(m: &Mount, roots: &[String]) -> bool {
     !p.components().any(|c| c == Component::ParentDir) && roots.iter().any(|r| p.starts_with(r))
 }
 
+/// Catalogue mounts with `{deployment}` expanded to this replica's name, so each replica
+/// gets its own directory (`<rw root>/<deployment>`). A path without it hashes as before.
+fn expand(w: &Wanted, mounts: &[Mount]) -> Vec<Mount> {
+    mounts
+        .iter()
+        .map(|m| Mount {
+            host_path: m.host_path.replace(DEPLOYMENT_PLACEHOLDER, w.name.as_ref()),
+            ..m.clone()
+        })
+        .collect()
+}
+
 fn settings(w: &Wanted, total: u64) -> Result<Settings, PlaceError> {
     Ok(match &w.entry {
         WantedEntry::Vllm(e) => {
@@ -218,17 +235,69 @@ fn settings(w: &Wanted, total: u64) -> Result<Settings, PlaceError> {
                 limit_mm_per_prompt: e.limit_mm_per_prompt.clone(),
                 extra_args: e.extra_args.clone(),
                 env: e.env.clone(),
-                mounts: e.mounts.clone(),
+                mounts: expand(w, &e.mounts),
             })
         }
         WantedEntry::Service(s) => Settings::Service(ServiceSettings {
             gpu_memory_mib: s.gpu_memory_mib,
             args: s.args.clone(),
             env: s.env.clone(),
-            mounts: s.mounts.clone(),
+            mounts: expand(w, &s.mounts),
             model: None,
         }),
     })
+}
+
+/// The placeholder a catalogue mount `host_path` may hold.
+pub const DEPLOYMENT_PLACEHOLDER: &str = "{deployment}";
+
+/// The deployments live containers already run, for `place`'s `current`: for each wanted
+/// name with a live container, the card on its host whose spec hash equals the live one.
+/// A drifted container matches no card and is placed afresh.
+pub fn current_from_live(wanted: &[Wanted], fleet: &FleetFile, live: &[Live]) -> Vec<Deployment> {
+    let mut out = Vec::new();
+    for w in wanted {
+        for l in live.iter().filter(|l| l.deployment == w.name) {
+            let (Some(fh), Some(hash), Some(port)) = (
+                fleet.hosts.get(&l.host),
+                l.spec_hash.as_deref(),
+                l.port.and_then(|p| Port::try_new(p).ok()),
+            ) else {
+                continue;
+            };
+            let mut slots: Vec<_> = fh
+                .gpus
+                .iter()
+                .map(|g| (g.index, g.total_mib, false))
+                .collect();
+            if slots.is_empty() {
+                slots.push((0, 0, true));
+            }
+            let found = slots.into_iter().find_map(|(gpu, total, cpu_only)| {
+                let d = Deployment {
+                    name: w.name.clone(),
+                    service: w.service,
+                    image: w.image.clone(),
+                    settings: settings(w, total).ok()?,
+                    placement: Placement {
+                        host: l.host.clone(),
+                        gpu,
+                        port,
+                        bind: fh.bind,
+                        cpu_only,
+                    },
+                    policy: w.policy.clone(),
+                };
+                let h = spec_hash(&container_spec(&d, None).ok()?).ok()?;
+                (h == hash).then_some(d)
+            });
+            if let Some(d) = found {
+                out.push(d);
+                break;
+            }
+        }
+    }
+    out
 }
 
 pub fn place(
@@ -239,13 +308,22 @@ pub fn place(
     let mut cards: Vec<Card> = fleet
         .hosts
         .iter()
+        .filter(|(_, fh)| !fh.draining)
         .flat_map(|(h, fh)| {
             let mut g: Vec<_> = fh.gpus.iter().collect();
             g.sort_by_key(|g| g.index);
-            g.into_iter().map(|g| Card {
+            let mut slots: Vec<_> = g
+                .into_iter()
+                .map(|g| (g.index, g.total_mib, false))
+                .collect();
+            if slots.is_empty() {
+                slots.push((0, 0, true));
+            }
+            slots.into_iter().map(|(gpu, total, cpu)| Card {
                 host: h.clone(),
-                gpu: g.index,
-                total: g.total_mib,
+                gpu,
+                total,
+                cpu,
                 always: 0,
                 vllm: 0,
                 on_demand: vec![],
@@ -375,7 +453,7 @@ pub fn place(
             }
         }
 
-        // First-fit decreasing: always-on before on-demand, largest request first.
+        // Decreasing size: always-on (best fit) before on-demand (most room), largest first.
         let mut rest: Vec<usize> = order
             .iter()
             .copied()
@@ -406,7 +484,7 @@ pub fn place(
 
     // On-demand is not reserved, but it must be able to start beside the always-on set.
     let mut budgets = Vec::new();
-    for c in &cards {
+    for c in cards.iter().filter(|c| !c.cpu) {
         let on_demand = c
             .on_demand
             .iter()
@@ -460,6 +538,7 @@ pub fn place(
                 gpu: card.gpu,
                 port,
                 bind: fh.bind,
+                cpu_only: card.cpu,
             },
             policy: w.policy.clone(),
         };

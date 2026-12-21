@@ -29,6 +29,9 @@ pub struct ManagedContainer {
     /// Published host port, when the runtime reports one.
     #[serde(default)]
     pub port: Option<u16>,
+    /// The host address `port` is published on, when the runtime reports it.
+    #[serde(default)]
+    pub port_ip: Option<std::net::IpAddr>,
 }
 
 #[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
@@ -48,6 +51,8 @@ pub trait ContainerRuntime: Send + Sync {
     async fn state(&self, id: &ContainerId) -> Result<ContainerState, HostError>;
     async fn logs(&self, id: &ContainerId, tail: usize) -> Result<Vec<String>, HostError>;
     async fn list_managed(&self) -> Result<Vec<ManagedContainer>, HostError>;
+    /// Fetches `image` so a later `start` finds it locally.
+    async fn pull(&self, image: &str) -> Result<(), HostError>;
 }
 
 #[async_trait]
@@ -80,6 +85,9 @@ impl<R: ContainerRuntime, G: Send + Sync> ContainerRuntime for CombinedHost<R, G
     }
     async fn list_managed(&self) -> Result<Vec<ManagedContainer>, HostError> {
         self.runtime.list_managed().await
+    }
+    async fn pull(&self, image: &str) -> Result<(), HostError> {
+        self.runtime.pull(image).await
     }
 }
 

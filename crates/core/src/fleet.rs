@@ -41,6 +41,9 @@ pub struct FleetHost {
     pub ports: PortRange,
     #[serde(default)]
     pub mount_roots: Vec<String>,
+    /// Takes nothing new, GPU or CPU; what it runs now plans as Move or Delete.
+    #[serde(default)]
+    pub draining: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -85,11 +88,17 @@ impl FleetFile {
         // Via Value because it rejects duplicate keys; map targets would keep the last one.
         let value: serde_yaml::Value = serde_yaml::from_str(yaml)?;
         let file: Self = serde_yaml::from_value(value)?;
+        file.validate()?;
+        Ok(file)
+    }
+
+    /// The checks `from_yaml` runs, for a file built in code.
+    pub fn validate(&self) -> Result<(), FleetError> {
         // Same rule as `HostName`: lowercase alphanumerics and dashes, at most 63.
-        if HostName::try_new(file.fleet.clone()).is_err() {
-            return Err(FleetError::BadFleetName(file.fleet));
+        if HostName::try_new(self.fleet.clone()).is_err() {
+            return Err(FleetError::BadFleetName(self.fleet.clone()));
         }
-        for (name, h) in &file.hosts {
+        for (name, h) in &self.hosts {
             let bad = |reason: &str| {
                 Err(FleetError::BadHost {
                     host: name.to_string(),
@@ -97,7 +106,7 @@ impl FleetFile {
                 })
             };
             let mut seen = BTreeSet::new();
-            if h.gpus.is_empty() {
+            if h.gpus.is_empty() && h.spec != HostSpec::Node {
                 return bad("declares no gpus");
             }
             if !h.gpus.iter().all(|g| seen.insert(g.index)) {
@@ -111,14 +120,14 @@ impl FleetFile {
             }
         }
         let mut used = BTreeSet::new();
-        for (i, p) in file.pins.iter().enumerate() {
+        for (i, p) in self.pins.iter().enumerate() {
             let bad = |reason: &str| {
                 Err(FleetError::BadPin {
                     pin: format!("#{i} ({:?} on {})", p.service, p.host),
                     reason: reason.into(),
                 })
             };
-            let Some(h) = file.hosts.get(&p.host) else {
+            let Some(h) = self.hosts.get(&p.host) else {
                 return bad("names an unknown host");
             };
             if p.gpu.is_some_and(|g| h.gpus.iter().all(|d| d.index != g)) {
@@ -133,7 +142,7 @@ impl FleetFile {
                 }
             }
         }
-        Ok(file)
+        Ok(())
     }
 
     pub fn hosts_map(&self) -> BTreeMap<HostName, HostSpec> {

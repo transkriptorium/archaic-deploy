@@ -2,7 +2,7 @@
 
 Starts, configures and watches the model servers that archaic-recipes need: a vLLM server, a layout detector, PERO text recognition and an optional table-structure service. You declare them in one YAML file; archaic-deploy checks that they fit on the GPU, starts them as containers, waits until they answer, restarts the ones that die and stops the idle ones.
 
-Version 0.2.0. Licence: PolyForm Noncommercial 1.0.0, see [Licence](#licence).
+Version 0.3.0. Licence: PolyForm Noncommercial 1.0.0, see [Licence](#licence).
 
 ## Quick start
 
@@ -116,13 +116,33 @@ States: `pending`, `starting` (container up, no health yet), `loading` (health u
 
 - `--bind` must be a loopback, RFC1918 or unique-local address; `0.0.0.0` and public addresses are refused.
 - `--key-file` holds the bearer key and must not be readable by group or others (mode 600). Every route except `/healthz` needs `Authorization: Bearer <key>`.
-- `--allow-image-prefix` (repeatable, at least one): an image to start must begin with one of these.
+- `--allow-image-prefix` (repeatable, at least one): an image to start must begin with one of these. Each names a host followed by a `/` (`registry.example/archaic/deploy-`), so a look-alike host cannot match.
 - `--allow-mount-root` (repeatable, none by default): host directories a container may mount. `/`, paths with `..` and any `docker.sock` are always refused.
 - Published ports must bind a private address, and containers must carry the archaic-deploy label. Stop, state and logs only reach containers archaic-deploy created; others answer 404.
 
 A deployment whose image is absent on the host fails to start with "No such image". Threat model: the key is root-equivalent within this policy and no further. Anyone holding it can run any allowed image with any allowed mount on the host, so keep it in a mode 600 file, give each agent its own key, and keep the listening address on a private network. The policy bounds a leaked key, with two limits. First, the check pins the final path of a mount, not the directories above it: swapping an intermediate directory between the check and Docker's mount is an accepted race. Second, the docker socket is refused by file name, so never make a directory that contains it (for example `/run` or `/var/run`) a mount root.
 
 The operator key is root-equivalent too: `POST /v1/deployments` can name any image, mounts, env and args. Through an agent that is bounded by the agent's policy; on a `kind: local` host there is no agent policy, so it is root on the manager host. Both the agent and the server speak plain HTTP with no TLS: run them only on a trusted private network or behind a TLS proxy. The server and the CLI also accept their key from `ARCHAIC_DEPLOY_SERVER_KEY` without any mode check, so prefer a mode 600 key file.
+
+## Node
+
+`archaic-deploy-node run --allow-registry <host[:port]> [--allow-mount-root <dir>...] [--allow-rw-root <dir>...] [--registry-auth-file <file>]`
+
+The node enforces its policy on every container start, whatever asked for it. Its threat model is a compromised control:
+
+- Images come from exactly the `--allow-registry` host and end in `@sha256:` plus 64 lowercase hex characters. The host must contain a `.` or a port, or be `localhost`, so that nothing falls back to Docker Hub with the registry credentials. The auth file holds `user:password` and must be mode 600.
+- Published ports bind loopback only. Labels other than `archaic-deploy.*` are refused, and the node stops, inspects or reads logs only of containers carrying its own fleet label.
+- Mounts. No mount path may contain a symlink anywhere, and the node checks every mount again right before the container is created.
+  - `--allow-mount-root` directories are read-only roots: anything inside them may be mounted, but only read-only.
+  - `--allow-rw-root` directories hold the only writable mounts. Each one is exactly `<root>/<deployment>`, and the node creates it if it is missing.
+  - No mount may lie inside a writable root other than its own directory, and roots may not nest.
+  - Roots may not hold, sit in or contain `/proc`, `/sys`, `/dev`, `/run` or Docker's data root (asked of the daemon at start).
+  - So no container can write above any mount source, and the agent's intermediate-directory race is closed on a node.
+- Every container joins the node's own bridge network `archaic-deploy-node`, which has `com.docker.network.bridge.enable_icc=false`. Containers cannot reach each other. Known limit: `enable_icc=false` does not block traffic from a container to the host (through the bridge gateway, which reaches services listening on `0.0.0.0`), to the LAN or to metadata addresses. Block that with host firewall rules (`DOCKER-USER`) for the network's subnet, as the rollout runbook does.
+
+The node takes plans only over its tunnel to the paired control, one phase at a time (a second gets 409). It checks the whole desired set against the policy before touching anything, takes its fleet from `control.json` and its live and foreign containers from the local Docker, pulls every image by digest (each pull gives up after `--pull-timeout-secs`, 1800 by default, and reconciling goes on meanwhile), and keeps the last accepted set in `desired.json`. While a phase changes containers, crash-restart waits for it, at most the start timeout (1200 s by default); start and stop get 409 only while a phase runs. After a restart it adopts the running containers whose spec hash matches, without restarting them. While the control is unreachable it keeps its services, restarts crashed ones per their policy and accepts no plan; the control's leases hold off idle-stop and are dropped when the tunnel ends.
+
+Keys rotate both ways. `archaic-deploy-node rotate`, a request from the control or a node key older than 365 days makes a next key (mode 600) that the node announces and moves to once the control acknowledges it and a reconnect on it succeeds; the old key is then deleted, and a failed switch leaves the old key working. The control's next key is pinned beside the current one until the node meets it in a handshake. The node image is `crates/node/Dockerfile`; run it on the host network with every mount root at its host path. Pairing, the container, the systemd unit (`RestartPreventExitStatus=3`, the exit code after the control unpaired the node) and the rotation protocol are in [docs/node.md](docs/node.md).
 
 ## Server
 
@@ -132,7 +152,7 @@ It applies the file at start (adopting containers it already labelled instead of
 
 ## Images
 
-`images/` builds the `pero`, `layout`, `tatr` and `kraken` images. Weights are not baked in: one host directory is mounted at `/data`, owned by UID 1000 (the images run as the non-root user `svc`; `bne/` under it must be writable for PERO). `images/sync-models.sh <archaic-recipes checkout> [--apply]` shows or recopies the model scripts and records the source commit in `images/models/SOURCE`. The images are published in Transkriptorium's private registry (`registry.transkriptorium.ai/archaic/deploy-<name>`, pinned by digest in `images/images.lock`). Without access, build them from `images/*/Dockerfile` with the documented command and point your deployments file at your own tags. Details and the build commands are in [images/README.md](images/README.md); the first run on a GPU host follows [docs/gpu-checklist.md](docs/gpu-checklist.md).
+`images/` builds the `pero`, `layout`, `tatr` and `kraken` images. Weights are not baked in: one host directory is mounted at `/data`, owned by UID 1000 (the images run as the non-root user `svc`; `bne/` under it must be writable for PERO). `images/sync-models.sh <archaic-recipes checkout> [--apply]` shows or recopies the model scripts and records the source commit in `images/models/SOURCE`. The images are published in a private registry; `registry.example/archaic/deploy-<name>` stands for it, pinned by digest in `images/images.lock`, and the real host comes from a private catalogue overlay (`--catalogue`). Without access, build them from `images/*/Dockerfile` with the documented command and point your deployments file at your own tags. Details and the build commands are in [images/README.md](images/README.md); the first run on a GPU host follows [docs/gpu-checklist.md](docs/gpu-checklist.md).
 
 ## Licence
 

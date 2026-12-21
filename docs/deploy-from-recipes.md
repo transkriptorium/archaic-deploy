@@ -32,12 +32,14 @@ Examples: `examples/fleet-hosts.yaml` (one agent host) and `examples/fleet-local
 - `vllm`: per model id, the `image` (pinned by digest), `default_max_model_len`, `fractions` (a list of `{min_card_mib, fraction}`; the entry with the largest `min_card_mib` not above the card size wins), optional `model_path` (weights mounted at a path: vLLM gets `--model <path> --served-model-name <model id>`), `max_num_seqs`, `limit_mm_per_prompt`, `env`, `mounts`, `extra_args` and `replicas`. The context length is the larger of the default and the largest context a recipe asks for.
 - `services`: per service (`pero`, `layout`, `tatr`, `kraken`), the `image`, `gpu_memory_mib`, `replicas`, `mounts`, `env` and `args`.
 
+The shipped `pero`, `layout`, `tatr` and `kraken` images are under `registry.example`, a placeholder: deriving refuses it until a layer sets the real `image` (same digest) of every service you use.
+
 `--catalogue <file>` layers a file over the shipped catalogue; use it for your own models or mount paths. Repeat the flag to layer several files (for example a shared one, a private one and a host-local one): they merge in order, maps key by key and anything else (a `mounts` list, a value) replaced by the later file, so a later file may hold just the fields it sets. The result is validated once, so an empty `host_path` in one file is fine when a later file fills it, and is refused, naming the entry, when none does. Unknown keys are refused.
 
 ## Naming, placement, policy
 
 - Names are `<service>-<slug>-<n>`: for vLLM the slug is the model id lowercased with other characters turned into `-`; for the other services it is omitted (`pero-0`). At most 63 characters.
-- Placement is deterministic: `always_on` first, then `on_demand` on the card with the most room left. vLLM fractions on one card must sum to at most 1.0; other services count their fixed `gpu_memory_mib`. An `on_demand` deployment is accepted if it fits in what is left after every `always_on` one. If something does not fit, the command fails and says what and where.
+- Placement is deterministic: pins first; then `always_on` is settled (a running one keeps its card while it still fits, the rest go best fit, to the card with the least room left that still fits, so whole cards stay free for big models); then `on_demand` (a running one keeps its card while it still fits, the rest go to the card with the most room, except a service asking no card memory, which goes best fit, so a CPU node takes it first). Ties go to the host name, then the GPU index. vLLM fractions on one card must sum to at most 1.0; other services count their fixed `gpu_memory_mib`. An `on_demand` deployment is accepted if it fits in what is left after every `always_on` one. If something does not fit, the command fails and says what and where.
 - Policy: a service needed by a recipe in `live_recipes` is `always_on`; otherwise `on_demand` with a 30 minute idle stop. `policies` overrides it.
 - The same inputs always give the same output, byte for byte.
 

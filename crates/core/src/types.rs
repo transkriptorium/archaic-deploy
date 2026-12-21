@@ -184,6 +184,9 @@ pub struct Placement {
     pub gpu: u32,
     pub port: Port,
     pub bind: BindAddr,
+    /// Placed on a card-less host: no device request, `gpu` is a dummy 0.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cpu_only: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -247,5 +250,10 @@ pub struct Deployment {
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 pub enum HostSpec {
     Local,
-    Agent { url: Url, key_env: String },
+    Agent {
+        url: Url,
+        key_env: String,
+    },
+    /// Reached through the control gateway; the gateway builds no host for it.
+    Node,
 }

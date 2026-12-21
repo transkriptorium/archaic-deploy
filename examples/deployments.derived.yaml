@@ -7,7 +7,7 @@ hosts:
 deployments:
 - name: layout-0
   service: layout
-  image: registry.transkriptorium.ai/archaic/deploy-layout@sha256:a143c7e345f36a60c9eb5ac12a1cb1813f86b4039849706a19b14c74d44b9c60
+  image: registry.example/archaic/deploy-layout@sha256:a143c7e345f36a60c9eb5ac12a1cb1813f86b4039849706a19b14c74d44b9c60
   settings:
     gpu_memory_mib: 3000
     args: []
@@ -27,7 +27,7 @@ deployments:
     idle_stop_minutes: null
 - name: pero-0
   service: pero
-  image: registry.transkriptorium.ai/archaic/deploy-pero@sha256:d3ad1cc23f87f03ee487b99e9585059f910609a258f8ab22388534af929bb884
+  image: registry.example/archaic/deploy-pero@sha256:d3ad1cc23f87f03ee487b99e9585059f910609a258f8ab22388534af929bb884
   settings:
     gpu_memory_mib: 2500
     args: []
@@ -47,7 +47,7 @@ deployments:
     idle_stop_minutes: null
 - name: pero-1
   service: pero
-  image: registry.transkriptorium.ai/archaic/deploy-pero@sha256:d3ad1cc23f87f03ee487b99e9585059f910609a258f8ab22388534af929bb884
+  image: registry.example/archaic/deploy-pero@sha256:d3ad1cc23f87f03ee487b99e9585059f910609a258f8ab22388534af929bb884
   settings:
     gpu_memory_mib: 2500
     args: []
@@ -67,7 +67,7 @@ deployments:
     idle_stop_minutes: null
 - name: pero-2
   service: pero
-  image: registry.transkriptorium.ai/archaic/deploy-pero@sha256:d3ad1cc23f87f03ee487b99e9585059f910609a258f8ab22388534af929bb884
+  image: registry.example/archaic/deploy-pero@sha256:d3ad1cc23f87f03ee487b99e9585059f910609a258f8ab22388534af929bb884
   settings:
     gpu_memory_mib: 2500
     args: []

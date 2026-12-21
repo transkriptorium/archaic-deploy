@@ -4,7 +4,12 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 
-use crate::{GpuFraction, ImageRef, MaxModelLen, ModelId, Mount, ServiceKind};
+use crate::{
+    DEPLOYMENT_PLACEHOLDER, GpuFraction, ImageRef, MaxModelLen, ModelId, Mount, ServiceKind,
+};
+
+/// The registry host the public catalogue carries; a private overlay sets the real one.
+pub const PLACEHOLDER_REGISTRY: &str = "registry.example";
 
 #[derive(Debug, thiserror::Error)]
 pub enum CatalogueError {
@@ -93,6 +98,24 @@ fn check_image(image: &ImageRef) -> Result<(), CatalogueError> {
     }
 }
 
+/// A mount `host_path` may hold `{deployment}`, the placed deployment's name; any other brace is refused.
+fn check_placeholders(what: impl ToString, mounts: &[Mount]) -> Result<(), CatalogueError> {
+    match mounts.iter().find(|m| {
+        m.host_path
+            .replace(DEPLOYMENT_PLACEHOLDER, "")
+            .contains(['{', '}'])
+    }) {
+        Some(m) => Err(CatalogueError::Entry {
+            entry: what.to_string(),
+            msg: format!(
+                "mount host_path {}: the only placeholder is {DEPLOYMENT_PLACEHOLDER}",
+                m.host_path
+            ),
+        }),
+        None => Ok(()),
+    }
+}
+
 fn check_replicas(what: impl ToString, n: u32) -> Result<(), CatalogueError> {
     if n == 0 {
         return Err(CatalogueError::ZeroReplicas(what.to_string()));
@@ -139,6 +162,7 @@ impl Catalogue {
             if e.fractions.is_empty() {
                 return Err(CatalogueError::NoTiers(model.clone()));
             }
+            check_placeholders(format!("vllm {model}"), &e.mounts)?;
             check_replicas(model, e.replicas)?;
         }
         for (kind, e) in &cat.services {
@@ -149,17 +173,20 @@ impl Catalogue {
             if e.mounts.iter().any(|m| m.host_path.trim().is_empty()) {
                 return Err(CatalogueError::Unfilled(format!("service {kind:?}")));
             }
+            check_placeholders(format!("service {kind:?}"), &e.mounts)?;
             check_replicas(format!("{kind:?}"), e.replicas)?;
         }
         Ok(cat)
     }
 
-    /// True when the image digest is the all-zero placeholder of an entry whose image is not published yet.
+    /// True when the image is not real yet: its digest is all zeros (not published) or it sits under the public placeholder registry
+    /// (the real host comes from a private catalogue overlay).
     pub fn is_placeholder(image: &ImageRef) -> bool {
-        image
-            .as_ref()
-            .rsplit_once("@sha256:")
-            .is_some_and(|(_, h)| h.bytes().all(|b| b == b'0'))
+        let s = image.as_ref();
+        s.strip_prefix(PLACEHOLDER_REGISTRY)
+            .is_some_and(|r| r.starts_with('/'))
+            || s.rsplit_once("@sha256:")
+                .is_some_and(|(_, h)| h.bytes().all(|b| b == b'0'))
     }
 
     /// Entries of `over` replace the same-key entries of `self`.

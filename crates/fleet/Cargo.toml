@@ -1,0 +1,34 @@
+[package]
+name = "archaic-deploy-fleet"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+archaic-deploy-core = { path = "../core" }
+axum.workspace = true
+nutype.workspace = true
+base64.workspace = true
+getrandom.workspace = true
+futures-util = "0.3"
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["server", "client", "http1", "http2"] }
+hyper-util = { workspace = true, features = ["tokio", "service"] }
+rcgen.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+url.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tower.workspace = true
+x509-parser.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+# The TLS 1.2 refusal test needs a client that can speak it.
+rustls = { workspace = true, features = ["tls12"] }

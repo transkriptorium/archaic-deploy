@@ -20,6 +20,8 @@ pub struct ContainerSpec {
     pub labels: BTreeMap<String, String>,
     pub publish: Option<(IpAddr, u16, u16)>,
     pub gpu: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cpu_only: bool,
     pub mounts: Vec<Mount>,
 }
 
@@ -97,6 +99,7 @@ pub fn container_spec(
             CONTAINER_PORT,
         )),
         gpu: d.placement.gpu,
+        cpu_only: d.placement.cpu_only,
         mounts,
     };
     let hash = spec_hash(&spec)?;

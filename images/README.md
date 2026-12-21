@@ -31,17 +31,17 @@ them against a checkout, and `--apply` recopies them and updates `SOURCE`.
 
 ## Build and push
 
-The published images live in Transkriptorium's private registry, `registry.transkriptorium.ai/archaic/deploy-<name>`, at most two versions each. Without access, build them yourself with the commands below and point your deployments file (and `--allow-image-prefix`) at your own tags.
+The published images live in a private registry, written `registry.example/archaic/deploy-<name>` here, at most two versions each. Without access, build them yourself with the commands below and point your deployments file (and `--allow-image-prefix`) at your own tags.
 
 The build context is this directory. The GPU stack is not needed to build, but a GPU and the
 NVIDIA container runtime are needed to run.
 
 ```
-docker build -f pero/Dockerfile   -t registry.transkriptorium.ai/archaic/deploy-pero:<tag>   .
-docker build -f layout/Dockerfile -t registry.transkriptorium.ai/archaic/deploy-layout:<tag> .
-docker build -f tatr/Dockerfile   -t registry.transkriptorium.ai/archaic/deploy-tatr:<tag>   .
-docker build -f kraken/Dockerfile -t registry.transkriptorium.ai/archaic/deploy-kraken:<tag> .
-docker push registry.transkriptorium.ai/archaic/deploy-<name>:<tag>
+docker build -f pero/Dockerfile   -t registry.example/archaic/deploy-pero:<tag>   .
+docker build -f layout/Dockerfile -t registry.example/archaic/deploy-layout:<tag> .
+docker build -f tatr/Dockerfile   -t registry.example/archaic/deploy-tatr:<tag>   .
+docker build -f kraken/Dockerfile -t registry.example/archaic/deploy-kraken:<tag> .
+docker push registry.example/archaic/deploy-<name>:<tag>
 ```
 
 Base images are pinned by digest; `images.lock` lists, per image, the base digest and the built
@@ -54,7 +54,7 @@ digest. CI checks the pins and the lock but never builds.
 ## Agent policy
 
 The agent only starts images and mounts it was told about. For these images start it with
-`--allow-image-prefix registry.transkriptorium.ai/archaic/deploy-` and
+`--allow-image-prefix registry.example/archaic/deploy-` and
 `--allow-mount-root <the host directory mounted at /data>`.
 
 ## Requirements

@@ -30,7 +30,7 @@ class H(BaseHTTPRequestHandler):
                 t = time.time(); res = det.predict(np.asarray(im)[:, :, ::-1].copy(), batch_size=1, layout_nms=True)[0]; s = time.time() - t; N[0] += 1
             regs = [dict(label=b['label'], score=round(float(b['score']), 4), bbox=[round(float(v), 1) for v in b['coordinate']]) for b in res['boxes']]
             self._send(200, dict(W=W, H=H, seconds=round(s, 3), regions=regs, truncated=trunc))
-        except Exception as e:   # 20 Nov (Vicent): every 500 is logged with its exception (stderr -> svc_*.log)
+        except Exception as e:   # every 500 is logged with its exception (stderr -> svc_*.log)
             print(time.strftime('%Y-%m-%d %H:%M:%S'), 'LAYOUT_500', PORT, self.headers.get('X-Page-Id', '?'), repr(e)[:500], file=sys.stderr, flush=True)
             self._send(500, dict(error=repr(e)[:500]))
 

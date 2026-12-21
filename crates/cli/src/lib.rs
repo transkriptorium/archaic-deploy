@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use archaic_deploy_core::{
     Deployment, DeploymentName, DeploymentsFile, Host, HostName, Manager, Need, PolicyKind, State,
-    Status, make_plan,
+    Status, StatusSource, make_plan, state_line, state_str, wait_ready,
 };
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
@@ -202,6 +202,14 @@ fn dep_name(s: &str) -> R<DeploymentName> {
     DeploymentName::try_new(s).map_err(|e| format!("deployment name {s:?}: {e}"))
 }
 
+#[async_trait::async_trait]
+impl StatusSource for Backend {
+    async fn poll(&self) -> R<Vec<Status>> {
+        self.tick().await;
+        self.list().await
+    }
+}
+
 impl Backend {
     async fn list(&self) -> R<Vec<Status>> {
         match self {
@@ -296,10 +304,6 @@ impl Backend {
     }
 }
 
-fn state_str(s: State) -> String {
-    format!("{s:?}").to_lowercase()
-}
-
 fn load(path: &PathBuf) -> R<DeploymentsFile> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     DeploymentsFile::from_yaml(&text).map_err(|e| {
@@ -351,49 +355,10 @@ async fn wait_all(
     limit: Duration,
     out: &mut dyn Write,
 ) -> R<bool> {
-    let deadline = tokio::time::Instant::now() + limit;
-    let mut seen: BTreeMap<String, State> = BTreeMap::new();
-    loop {
-        b.tick().await;
-        let all = b.list().await?;
-        let mut done = true;
-        let mut ready = true;
-        for n in names {
-            let s = all
-                .iter()
-                .find(|s| s.name.as_ref() as &str == n)
-                .ok_or(format!("unknown deployment {n}"))?;
-            if seen.insert(n.clone(), s.state) != Some(s.state) {
-                let why = s
-                    .last_failure
-                    .as_deref()
-                    .map(|w| format!(": {w}"))
-                    .unwrap_or_default();
-                let _ = writeln!(out, "{n}: {}{why}", state_str(s.state));
-            }
-            if s.state == State::Stopped {
-                return Err(format!("{n} is stopped"));
-            }
-            done &= matches!(s.state, State::Ready | State::Failed);
-            ready &= s.state == State::Ready;
-        }
-        if done {
-            return Ok(ready);
-        }
-        if tokio::time::Instant::now() >= deadline {
-            let stuck: Vec<String> = seen
-                .iter()
-                .filter(|(_, s)| !matches!(s, State::Ready | State::Failed))
-                .map(|(n, s)| format!("{n} ({})", state_str(*s)))
-                .collect();
-            return Err(format!(
-                "gave up after {}s waiting for: {}",
-                limit.as_secs(),
-                stuck.join(", ")
-            ));
-        }
-        tokio::time::sleep(poll).await;
-    }
+    wait_ready(b, names, poll, limit, &mut |n, s, why| {
+        let _ = writeln!(out, "{}", state_line(n, s, why));
+    })
+    .await
 }
 
 type Hosts = Option<BTreeMap<HostName, Arc<dyn Host>>>;
@@ -418,13 +383,18 @@ async fn compute(
     catalogue: &[PathBuf],
     engine: &str,
 ) -> R<Computed> {
-    let d = fleet::derive_all(recipes, hosts_file, catalogue, engine)?;
     let hosts = match hosts {
         Some(h) => h.clone(),
-        None => archaic_deploy_server::build_hosts(&d.file.hosts, &|k| std::env::var(k).ok())
-            .map_err(|e| e.to_string())?,
+        None => {
+            archaic_deploy_server::build_hosts(&fleet::load_fleet(hosts_file)?.hosts_map(), &|k| {
+                std::env::var(k).ok()
+            })
+            .map_err(|e| e.to_string())?
+        }
     };
+    // Live first: a running deployment keeps its card, so best fit moves nothing that fits.
     let live = live::read_live(&hosts).await?;
+    let d = fleet::derive_all(recipes, hosts_file, catalogue, engine, &live)?;
     let (server, leases) = if cli.server.is_some() {
         match backend(cli, None, false).await? {
             Backend::Remote(r) => {
@@ -469,7 +439,7 @@ async fn exec(cli: &Cli, hosts: Hosts, probe: Probe, out: &mut dyn Write) -> R<i
             catalogue,
             engine,
         } => {
-            let d = fleet::derive_all(recipes, hosts, catalogue, engine)?;
+            let d = fleet::derive_all(recipes, hosts, catalogue, engine, &[])?;
             let yaml = serde_yaml::to_string(&d.file).map_err(|e| e.to_string())?;
             write!(out, "{yaml}").map_err(w)?;
         }

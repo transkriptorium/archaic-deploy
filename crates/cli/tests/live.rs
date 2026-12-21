@@ -24,6 +24,9 @@ impl ContainerRuntime for Fake {
     async fn list_managed(&self) -> Result<Vec<ManagedContainer>, HostError> {
         self.0.clone()
     }
+    async fn pull(&self, _: &str) -> Result<(), HostError> {
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -41,6 +44,7 @@ fn one(dep: &str) -> ManagedContainer {
         state: ContainerState::Running,
         labels: Default::default(),
         port: None,
+        port_ip: None,
         image: String::new(),
     }
 }

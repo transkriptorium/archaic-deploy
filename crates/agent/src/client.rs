@@ -166,6 +166,10 @@ impl ContainerRuntime for AgentClient {
             .json(Method::GET, "v1/containers", None::<&()>, SHORT)
             .await?)
     }
+    /// Deliberately nothing: the agent host pulls its own images (`docker run` does), and its API has no pull.
+    async fn pull(&self, _image: &str) -> Result<(), HostError> {
+        Ok(())
+    }
 }
 
 #[async_trait]

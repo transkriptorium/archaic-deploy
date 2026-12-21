@@ -195,6 +195,8 @@ pub struct Manager {
     generations: std::sync::atomic::AtomicU64,
     /// False for look-only managers: reconcile never starts or restarts anything.
     launch_policy: std::sync::atomic::AtomicBool,
+    /// Adopt only a container whose spec-hash label matches its declaration (the node).
+    adopt_by_hash: std::sync::atomic::AtomicBool,
 }
 
 impl Manager {
@@ -216,6 +218,7 @@ impl Manager {
             guard: tokio::sync::Mutex::new(()),
             generations: std::sync::atomic::AtomicU64::new(0),
             launch_policy: true.into(),
+            adopt_by_hash: false.into(),
         }
     }
 
@@ -223,6 +226,14 @@ impl Manager {
         if let Ok(mut g) = self.fleet.lock() {
             *g = fleet;
         }
+    }
+
+    /// With `true`, adoption skips a running container labelled with another spec's hash, so
+    /// the declaration is started in its place. Off by default: the agent and server adopt by
+    /// name, as they always have, so upgrading them restarts nothing.
+    pub fn set_adopt_by_hash(&self, on: bool) {
+        self.adopt_by_hash
+            .store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// With `false`, `reconcile` neither launches pending nor restarts failed `always_on` entries.
@@ -350,9 +361,22 @@ impl Manager {
                 }
                 let now = self.clock.now();
                 let mut g = self.lock();
+                // By hash: a container labelled with another spec's hash is not this
+                // declaration's; one without the label (older) is taken as before.
+                let by_hash = self
+                    .adopt_by_hash
+                    .load(std::sync::atomic::Ordering::Relaxed);
                 if let Some(e) = g.entries.get_mut(&c.deployment)
                     && e.d.placement.host == *hn
                     && !e.launching
+                    && (!by_hash
+                        || c.labels.get(LABEL_SPEC_HASH).is_none_or(|h| {
+                            container_spec(&e.d, None)
+                                .ok()
+                                .as_ref()
+                                .and_then(|s| s.labels.get(LABEL_SPEC_HASH))
+                                == Some(h)
+                        }))
                     && e.go(&Event::ContainerStarted).is_ok()
                 {
                     e.container = Some(c.id);

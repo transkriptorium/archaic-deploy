@@ -60,3 +60,32 @@ fn agent_host_with_loopback_bind_is_refused() {
     let e = FleetFile::from_yaml(&y).unwrap_err();
     assert!(e.to_string().contains("loopback"), "{e}");
 }
+
+fn node(gpus: &str, extra: &str) -> String {
+    format!(
+        "fleet: f\nhosts:\n  cpu1:\n    kind: node\n    gpus: {gpus}\n    bind: 127.0.0.1\n    ports: {{from: 8300, to: 8399}}\n{extra}"
+    )
+}
+
+#[test]
+fn node_host_may_declare_no_gpus() {
+    let f = FleetFile::from_yaml(&node("[]", "")).unwrap();
+    assert!(!f.hosts.values().next().unwrap().draining);
+}
+
+#[test]
+fn agent_host_still_needs_gpus() {
+    let y = with("").replace("gpus: [{index: 0, total_mib: 49152}]", "gpus: []");
+    let e = FleetFile::from_yaml(&y).unwrap_err();
+    assert!(matches!(e, FleetError::BadHost { .. }), "{e}");
+    assert!(e.to_string().contains("declares no gpus"), "{e}");
+}
+
+#[test]
+fn validate_catches_a_duplicate_gpu_index_built_in_code() {
+    let mut f = FleetFile::from_yaml(&with("")).unwrap();
+    assert!(f.validate().is_ok());
+    let h = f.hosts.values_mut().next().unwrap();
+    h.gpus.push(h.gpus[0].clone());
+    assert!(matches!(f.validate(), Err(FleetError::BadHost { .. })));
+}

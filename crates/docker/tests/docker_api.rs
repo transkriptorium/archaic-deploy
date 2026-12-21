@@ -1,14 +1,15 @@
 use std::sync::{Arc, Mutex};
 
 use archaic_deploy_core::{
-    ContainerId, ContainerRuntime, ContainerSpec, ContainerState, LABEL_DEPLOYMENT, Mount,
+    ContainerId, ContainerRuntime, ContainerSpec, ContainerState, LABEL_DEPLOYMENT, LABEL_FLEET,
+    Mount,
 };
 use archaic_deploy_docker::DockerRuntime;
 use axum::{
     Router,
     body::Bytes,
     extract::State,
-    http::{Method, StatusCode, Uri},
+    http::{HeaderMap, Method, StatusCode, Uri},
     response::{IntoResponse, Response},
 };
 use serde_json::{Value, json};
@@ -17,18 +18,28 @@ type Calls = Arc<Mutex<Vec<(String, String, Value)>>>;
 
 /// A mock Docker Engine: routes on method and path after the `/v1.xx` prefix.
 async fn serve() -> (DockerRuntime, Calls) {
-    async fn handle(State(calls): State<Calls>, m: Method, uri: Uri, body: Bytes) -> Response {
+    async fn handle(
+        State(calls): State<Calls>,
+        m: Method,
+        uri: Uri,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> Response {
         // bollard adds a `/v1.xx` prefix on some versions; accept both.
         let full = uri.path();
         let path = match full.strip_prefix("/v") {
             Some(rest) => rest.find('/').map_or("", |n| &rest[n..]).to_string(),
             None => full.to_string(),
         };
-        let json_body = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        let mut json_body = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        // A pull has no body; record its credentials header in that slot instead.
+        if let Some(auth) = headers.get("x-registry-auth") {
+            json_body = Value::String(auth.to_str().unwrap().into());
+        }
         calls.lock().unwrap().push((
             m.to_string(),
             format!("{path}?{}", uri.query().unwrap_or("")),
-            json_body,
+            json_body.clone(),
         ));
         let q = uri.query().unwrap_or("").to_string();
         match (m.as_str(), path.as_str()) {
@@ -41,6 +52,24 @@ async fn serve() -> (DockerRuntime, Calls) {
             )
                 .into_response(),
             ("POST", "/containers/abc/start") => StatusCode::NO_CONTENT.into_response(),
+            ("POST", "/images/create") if q.contains("denied") => {
+                "{\"status\":\"Pulling\"}\n{\"error\":\"denied\",\"errorDetail\":{\"message\":\"denied\"}}\n".into_response()
+            }
+            ("POST", "/images/create") => "{\"status\":\"Pulling\"}\n{\"status\":\"Downloaded\"}\n".into_response(),
+            ("GET", "/networks/racing") if !calls.lock().unwrap().iter().any(|c| c.1.starts_with("/networks/create")) => {
+                (StatusCode::NOT_FOUND, axum::Json(json!({"message": "no such network"}))).into_response()
+            }
+            ("GET", "/networks/racing") => {
+                axum::Json(json!({"Name": "racing", "Options": {"com.docker.network.bridge.enable_icc": "false"}})).into_response()
+            }
+            ("POST", "/networks/create") if json_body["Name"] == "racing" => {
+                (StatusCode::CONFLICT, axum::Json(json!({"message": "network with name racing already exists"}))).into_response()
+            }
+            ("GET", "/containers/archaic-deploy-fleetb/json") => axum::Json(json!({"Id": "fb", "Config": {"Labels": {"archaic-deploy.deployment": "fleetb", "archaic-deploy.fleet": "fleet-b"}}, "State": {"Running": true}})).into_response(),
+            ("GET", "/networks/open") => axum::Json(json!({"Name": "open", "Options": {}})).into_response(),
+            ("POST", "/networks/create") => {
+                (StatusCode::CREATED, axum::Json(json!({"Id": "n1", "Warning": ""}))).into_response()
+            }
             ("POST", "/containers/stopped/stop") => StatusCode::NOT_MODIFIED.into_response(),
             ("DELETE", "/containers/stopped") => StatusCode::NO_CONTENT.into_response(),
             ("GET", "/containers/foreign/json") => {
@@ -99,6 +128,7 @@ fn spec() -> ContainerSpec {
         labels: [(LABEL_DEPLOYMENT.to_string(), "qwen".to_string())].into(),
         publish: Some(("127.0.0.1".parse().unwrap(), 8300, 8000)),
         gpu: 0,
+        cpu_only: false,
         mounts: vec![
             Mount {
                 host_path: "/m".into(),
@@ -137,6 +167,10 @@ async fn start_creates_with_labels_gpu_and_port_binding() {
     assert_eq!(hc["Binds"], json!(["/m:/models:ro", "/w:/work:rw"]));
     assert_eq!(hc["RestartPolicy"]["Name"], "no");
     assert!(hc.get("ShmSize").is_none());
+    assert!(
+        hc.get("NetworkMode").is_none(),
+        "no network unless configured"
+    );
     assert!(b["ExposedPorts"].get("8000/tcp").is_some());
     assert!(
         calls
@@ -284,4 +318,130 @@ async fn docker_list_managed_fills_labels() {
     assert_eq!(list[0].image, "img:1");
     assert_eq!(list[0].labels["archaic-deploy.spec-hash"], "h1");
     assert!(list[1].labels.contains_key(LABEL_DEPLOYMENT) && list[1].image.is_empty());
+}
+
+#[tokio::test]
+async fn a_cpu_only_spec_asks_for_no_device() {
+    let (rt, calls) = serve().await;
+    rt.start(&ContainerSpec {
+        cpu_only: true,
+        ..spec()
+    })
+    .await
+    .unwrap();
+    let calls = calls.lock().unwrap();
+    let create = calls
+        .iter()
+        .find(|c| c.1.starts_with("/containers/create"))
+        .unwrap();
+    assert!(create.2["HostConfig"].get("DeviceRequests").is_none());
+}
+
+#[tokio::test]
+async fn started_containers_join_the_isolated_network() {
+    let (rt, calls) = serve().await;
+    let rt = rt.with_network("archaic-deploy-node");
+    rt.start(&spec()).await.unwrap();
+    rt.start(&spec()).await.unwrap();
+    let calls = calls.lock().unwrap();
+    let made: Vec<_> = calls
+        .iter()
+        .filter(|c| c.0 == "POST" && c.1.starts_with("/networks/create"))
+        .collect();
+    assert_eq!(made.len(), 1, "created once, on first use: {calls:?}");
+    assert_eq!(made[0].2["Name"], "archaic-deploy-node");
+    assert_eq!(made[0].2["Driver"], "bridge");
+    assert_eq!(
+        made[0].2["Options"]["com.docker.network.bridge.enable_icc"],
+        "false"
+    );
+    let creates: Vec<_> = calls
+        .iter()
+        .filter(|c| c.1.starts_with("/containers/create"))
+        .collect();
+    assert_eq!(creates.len(), 2);
+    for c in creates {
+        assert_eq!(c.2["HostConfig"]["NetworkMode"], "archaic-deploy-node");
+    }
+}
+
+#[tokio::test]
+async fn a_network_that_lets_containers_talk_is_refused() {
+    let (rt, calls) = serve().await;
+    let rt = rt.with_network("open");
+    let e = rt.start(&spec()).await.unwrap_err();
+    assert!(e.to_string().contains("enable_icc"), "{e}");
+    assert!(
+        !calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.1.starts_with("/containers/create"))
+    );
+}
+
+#[tokio::test]
+async fn pull_creates_the_image_with_credentials() {
+    let (rt, calls) = serve().await;
+    let rt = rt.with_auth("u", "p");
+    let image = format!("reg.test/archaic/x@sha256:{}", "a".repeat(64));
+    rt.pull(&image).await.unwrap();
+    {
+        let calls = calls.lock().unwrap();
+        let pull = calls
+            .iter()
+            .find(|c| c.1.starts_with("/images/create"))
+            .unwrap();
+        assert_eq!(pull.0, "POST");
+        assert!(pull.1.contains("fromImage=reg.test"), "{}", pull.1);
+        assert!(
+            pull.2.as_str().is_some_and(|a| !a.is_empty()),
+            "credentials header sent"
+        );
+    }
+    // An error inside the progress stream fails the pull.
+    assert!(rt.pull("reg.test/denied:1").await.is_err());
+}
+
+#[tokio::test]
+async fn a_network_created_meanwhile_counts_as_existing() {
+    let (rt, calls) = serve().await;
+    let rt = rt.with_network("racing");
+    rt.start(&spec()).await.unwrap();
+    let calls = calls.lock().unwrap();
+    let nets: Vec<_> = calls
+        .iter()
+        .filter(|c| c.1.starts_with("/networks"))
+        .map(|c| c.0.as_str())
+        .collect();
+    assert_eq!(nets, ["GET", "POST", "GET"], "inspect, 409, inspect again");
+}
+
+#[tokio::test]
+async fn start_never_replaces_another_fleets_container() {
+    let (rt, calls) = serve().await;
+    let rt = rt.with_network("archaic-deploy-node");
+    let mut s = spec();
+    s.name = "archaic-deploy-fleetb".into();
+    s.labels.insert(LABEL_FLEET.into(), "fleet-a".into());
+    let e = rt.start(&s).await.unwrap_err();
+    assert!(e.to_string().contains("not managed"), "{e}");
+    assert!(!calls.lock().unwrap().iter().any(|c| c.0 == "DELETE"));
+}
+
+#[tokio::test]
+async fn an_agent_restart_replaces_a_container_of_another_fleet_label() {
+    // Agent and local runtimes have no network: a crash-restart works as in 0.1.0.
+    let (rt, calls) = serve().await;
+    let mut s = spec();
+    s.name = "archaic-deploy-fleetb".into();
+    s.labels.insert(LABEL_FLEET.into(), "fleet-a".into());
+    rt.start(&s).await.unwrap();
+    let calls = calls.lock().unwrap();
+    assert!(
+        calls
+            .iter()
+            .any(|c| c.0 == "DELETE" && c.1.starts_with("/containers/archaic-deploy-fleetb"))
+    );
+    assert!(calls.iter().any(|c| c.1.starts_with("/containers/create")));
 }

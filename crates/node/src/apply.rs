@@ -1,0 +1,494 @@
+//! The node's own `Manager` over its `PolicyHost`, the desired set it keeps in
+//! `desired.json`, and the control's two apply phases run from local state.
+//!
+//! The Manager runs whether or not the control is reachable: it restarts a
+//! crashed service per its policy, and an idle-stop waits for the leases the
+//! control last sent. Plans arrive only through `desired`, which the node
+//! router serves inside the paired tunnel; the fleet, live and foreign sets
+//! come from `control.json` and the local runtime, never from the wire.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use archaic_deploy_core::{
+    Action, ApplyOpts, ApplyStep, BoxFuture, Clock, ContainerSpec, Deployment, DeploymentName,
+    DeploymentsFile, Fail, Host, HostName, HostSpec, Lease, Live, Manager, Plan, Probe,
+    StepOutcome, Timing, apply_items, container_spec,
+};
+use archaic_deploy_fleet::wire::{ApplyEvent, Leases, NodeApply, NodeEvent, Phase};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{OwnedMutexGuard, broadcast};
+
+use crate::owned::is_owned;
+use crate::policy::PolicyHost;
+use crate::state::write_private;
+
+pub const DESIRED_FILE: &str = "desired.json";
+/// Leases held per deployment at most; only zero or not matters to idle-stop.
+const MAX_LEASES: u32 = 1024;
+
+/// The last accepted desired set: the plan whose phase set it, and the
+/// deployments this node runs.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Desired {
+    pub plan_id: Option<String>,
+    pub deployments: Vec<Deployment>,
+}
+
+/// Why `PUT /node/v1/desired` was not taken.
+#[derive(Debug)]
+pub enum Refusal {
+    /// Another phase is still running.
+    Busy,
+    /// Nothing was changed.
+    Refused(String),
+}
+
+type CheckAll = dyn Fn(&[ContainerSpec]) -> Result<(), String> + Send + Sync;
+
+pub struct Node {
+    host: Arc<dyn Host>,
+    check_all: Box<CheckAll>,
+    m: Arc<Manager>,
+    me: HostName,
+    fleet: String,
+    dir: PathBuf,
+    probe: Arc<dyn Probe>,
+    clock: Arc<dyn Clock>,
+    /// Held while a phase runs: a second phase, start and stop get 409.
+    phase: Arc<tokio::sync::Mutex<()>>,
+    /// Held by each reconcile pass, a phase's changes, start and stop: they wait for each other.
+    busy: Arc<tokio::sync::Mutex<()>>,
+    desired: Mutex<Desired>,
+    leases: Mutex<Vec<Lease>>,
+    events: broadcast::Sender<NodeEvent>,
+    wait: Duration,
+    poll: Duration,
+    pull_timeout: Duration,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Node {
+    /// Reads `desired.json` from `dir` and adopts what of it already runs,
+    /// restarting nothing. `fleet` comes from `control.json`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn load<H: Host + 'static>(
+        host: Arc<PolicyHost<H>>,
+        me: HostName,
+        fleet: String,
+        dir: PathBuf,
+        probe: Arc<dyn Probe>,
+        clock: Arc<dyn Clock>,
+        timing: Timing,
+        poll: Duration,
+        pull_timeout: Duration,
+    ) -> Node {
+        let desired = match std::fs::read(dir.join(DESIRED_FILE)) {
+            Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|e| {
+                eprintln!("{DESIRED_FILE}: {e}; starting with nothing desired");
+                Desired::default()
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Desired::default(),
+            Err(e) => {
+                eprintln!("{DESIRED_FILE}: {e}; starting with nothing desired");
+                Desired::default()
+            }
+        };
+        let check = host.clone();
+        let host: Arc<dyn Host> = host;
+        let wait = Duration::from_secs(timing.start_timeout_secs);
+        let m = Arc::new(Manager::new(
+            [(me.clone(), host.clone())].into(),
+            [(me.clone(), HostSpec::Local)].into(),
+            probe.clone(),
+            clock.clone(),
+            timing,
+        ));
+        m.set_fleet(Some(fleet.clone()));
+        m.set_adopt_by_hash(true);
+        let node = Node {
+            host,
+            check_all: Box::new(move |s| check.check_all(s)),
+            m,
+            me,
+            fleet,
+            dir,
+            probe,
+            clock,
+            phase: Arc::default(),
+            busy: Arc::default(),
+            desired: Mutex::new(desired.clone()),
+            leases: Mutex::default(),
+            events: broadcast::channel(1024).0,
+            wait,
+            poll,
+            pull_timeout,
+        };
+        if let Err(e) = node.m.adopt(&node.file(desired.deployments)).await {
+            eprintln!("adopt {DESIRED_FILE}: {e}");
+        }
+        node
+    }
+
+    fn file(&self, deployments: Vec<Deployment>) -> DeploymentsFile {
+        DeploymentsFile {
+            fleet: Some(self.fleet.clone()),
+            hosts: [(self.me.clone(), HostSpec::Local)].into(),
+            deployments,
+        }
+    }
+
+    pub fn manager(&self) -> &Arc<Manager> {
+        &self.m
+    }
+
+    pub fn host(&self) -> &Arc<dyn Host> {
+        &self.host
+    }
+
+    pub fn fleet(&self) -> &str {
+        &self.fleet
+    }
+
+    pub fn now(&self) -> u64 {
+        self.clock.now()
+    }
+
+    pub fn desired_plan(&self) -> Option<String> {
+        lock(&self.desired).plan_id.clone()
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<NodeEvent> {
+        self.events.subscribe()
+    }
+
+    /// One reconcile pass, never during a phase.
+    pub async fn tick(&self) {
+        let _g = self.busy.lock().await;
+        self.m.reconcile().await;
+    }
+
+    /// The start and stop routes: `None` while a phase runs; otherwise both
+    /// locks, after waiting out a reconcile pass in progress.
+    pub async fn hold(
+        &self,
+    ) -> Option<(
+        tokio::sync::MutexGuard<'_, ()>,
+        tokio::sync::MutexGuard<'_, ()>,
+    )> {
+        let phase = self.phase.try_lock().ok()?;
+        Some((phase, self.busy.lock().await))
+    }
+
+    /// Holds exactly the control's counts as Manager leases; the new ones are
+    /// taken before the old ones go, so idle-stop never sees a gap.
+    pub fn set_leases(&self, l: &Leases) {
+        let mut fresh = vec![];
+        for (name, n) in &l.0 {
+            if self.m.status(name).is_some() {
+                fresh.extend((0..(*n).min(MAX_LEASES)).map(|_| self.m.lease(name)));
+            }
+        }
+        *lock(&self.leases) = fresh;
+    }
+
+    /// The control is gone: its leases go with it.
+    pub fn drop_leases(&self) {
+        lock(&self.leases).clear();
+    }
+
+    /// Takes one phase of a plan: checks it whole against local state and the
+    /// policy, then runs it in the background, its steps going out as `apply`
+    /// events. A refusal changes nothing and calls no runtime method that acts.
+    pub async fn desired(self: &Arc<Self>, a: NodeApply) -> Result<(), Refusal> {
+        let guard = self
+            .phase
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| Refusal::Busy)?;
+        let refuse = |m: String| Refusal::Refused(m);
+        let mut names = BTreeSet::new();
+        for d in &a.deployments {
+            if d.placement.host != self.me {
+                return Err(refuse(format!(
+                    "{} is placed on {}",
+                    d.name, d.placement.host
+                )));
+            }
+            if !names.insert(&d.name) {
+                return Err(refuse(format!("{} is listed twice", d.name)));
+            }
+        }
+        let listed = self
+            .host
+            .list_managed()
+            .await
+            .map_err(|e| refuse(e.to_string()))?;
+        let (mine, other): (Vec<_>, Vec<_>) = listed.iter().partition(|c| is_owned(c, &self.fleet));
+        let live: Vec<Live> = mine
+            .iter()
+            .map(|c| Live::from_managed(self.me.clone(), c))
+            .collect();
+        let foreign = other
+            .iter()
+            .map(|c| Live::from_managed(self.me.clone(), c))
+            .collect();
+        let mut items = Vec::with_capacity(a.items.len());
+        for it in &a.items {
+            items.push(
+                self.local_item(a.phase, it, &names, &live)
+                    .map_err(refuse)?,
+            );
+        }
+        // Last of the checks: it may make writable dirs, and removes them on refusal.
+        let specs = a
+            .deployments
+            .iter()
+            .map(|d| container_spec(d, Some(&self.fleet)).map_err(|e| refuse(e.to_string())))
+            .collect::<Result<Vec<_>, _>>()?;
+        (self.check_all)(&specs).map_err(refuse)?;
+        let plan = Plan {
+            fleet: self.fleet.clone(),
+            items,
+            budgets: vec![],
+            foreign,
+            warnings: vec![],
+            derived_hash: String::new(),
+            live_hash: String::new(),
+        };
+        let node = self.clone();
+        tokio::spawn(async move { node.run_phase(a, plan, live, guard).await });
+        Ok(())
+    }
+
+    /// The item as this node runs it, or why it is refused. A stop may only
+    /// name a container of this fleet listed here; a move's source on another
+    /// node is not this node's to stop.
+    fn local_item(
+        &self,
+        phase: Phase,
+        it: &archaic_deploy_core::PlanItem,
+        names: &BTreeSet<&DeploymentName>,
+        live: &[Live],
+    ) -> Result<archaic_deploy_core::PlanItem, String> {
+        let mut it = it.clone();
+        let from_here = it.from.as_ref().is_none_or(|f| f.host == self.me);
+        let ok = match (phase, it.action) {
+            (_, Action::Keep) => return Ok(it),
+            (Phase::Start, Action::Create | Action::Update | Action::Adopt | Action::Move) => {
+                if !from_here {
+                    it.container = None;
+                }
+                it.host == self.me
+                    && it.to.as_ref().is_some_and(|t| t.host == self.me)
+                    && names.contains(&it.name)
+            }
+            (Phase::Stop, Action::Delete) => it.host == self.me && !names.contains(&it.name),
+            // A move's source: stopped here once its target elsewhere is ready.
+            (Phase::Stop, Action::Move) if from_here && it.host != self.me => {
+                it.host = self.me.clone();
+                it.from = None;
+                it.to = None;
+                it.action = Action::Delete;
+                !names.contains(&it.name)
+            }
+            _ => false,
+        };
+        if !ok {
+            return Err(format!(
+                "{} {:?} on {} does not belong in phase {phase:?} on this node",
+                it.name, it.action, it.host
+            ));
+        }
+        if let Some(id) = &it.container
+            && !live.iter().any(|l| l.id == *id)
+        {
+            return Err(format!(
+                "{}: container {} is not one of this node's",
+                it.name, id.0
+            ));
+        }
+        if it.action == Action::Delete && it.container.is_none() {
+            return Err(format!("{}: a stop names no container", it.name));
+        }
+        Ok(it)
+    }
+
+    async fn run_phase(
+        self: Arc<Self>,
+        a: NodeApply,
+        plan: Plan,
+        live: Vec<Live>,
+        _phase: OwnedMutexGuard<()>,
+    ) {
+        let tell = {
+            let (events, clock, plan_id, phase) = (
+                self.events.clone(),
+                self.clock.clone(),
+                a.plan_id.clone(),
+                a.phase,
+            );
+            move |step: ApplyStep| {
+                let _ = events.send(NodeEvent::Apply(ApplyEvent {
+                    plan_id: plan_id.clone(),
+                    phase,
+                    step,
+                    at: clock.now(),
+                }));
+            }
+        };
+        let changing: Vec<_> = plan
+            .items
+            .iter()
+            .filter(|i| i.action != Action::Keep)
+            .collect();
+        let not_started = |why: &str, skip: &BTreeSet<DeploymentName>| {
+            for it in changing.iter().filter(|i| !skip.contains(&i.name)) {
+                let outcome = StepOutcome::Failed(Fail::NotStarted(why.to_string()));
+                tell(ApplyStep {
+                    name: it.name.clone(),
+                    host: it.host.clone(),
+                    action: original(&a, it),
+                    outcome,
+                });
+            }
+        };
+        // Every image is here before anything stops.
+        let images: BTreeSet<&str> = a
+            .deployments
+            .iter()
+            .filter(|d| changing.iter().any(|i| i.name == d.name))
+            .map(|d| d.image.as_ref() as &str)
+            .collect();
+        for img in images {
+            // Reconcile goes on meanwhile: a stalled registry never pauses crash-restart.
+            let why = match tokio::time::timeout(self.pull_timeout, self.host.pull(img)).await {
+                Ok(Ok(())) => continue,
+                Ok(Err(e)) => format!("pull {img}: {e}"),
+                Err(_) => format!("pull {img}: no answer in {:?}", self.pull_timeout),
+            };
+            not_started(&why, &BTreeSet::new());
+            return;
+        }
+        // From here the phase changes containers: no reconcile pass runs beside it.
+        let _busy = self.busy.clone().lock_owned().await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ApplyStep>();
+        let forward = {
+            let (tell, a) = (tell.clone(), a.clone());
+            tokio::spawn(async move {
+                let (mut touched, mut started, mut stopped) =
+                    (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+                while let Some(mut s) = rx.recv().await {
+                    match &s.outcome {
+                        StepOutcome::Skipped(_) | StepOutcome::Failed(Fail::NotStarted(_)) => {}
+                        o => {
+                            touched.insert(s.name.clone());
+                            if *o == StepOutcome::Started {
+                                started.insert(s.name.clone());
+                            }
+                            if *o == StepOutcome::Stopped {
+                                stopped.insert(s.name.clone());
+                            }
+                        }
+                    }
+                    if let Some(i) = a.items.iter().find(|i| i.name == s.name) {
+                        s.action = i.action;
+                    }
+                    tell(s);
+                }
+                (touched, started, stopped)
+            })
+        };
+        let hosts = [(self.me.clone(), self.host.clone())].into();
+        let opts = ApplyOpts {
+            allow_moves: a.allow_moves,
+            force_leases: a.force_leases,
+            wait: self.wait,
+            poll: self.poll,
+        };
+        let m = self.m.clone();
+        let late = move || -> BoxFuture<'static, Result<BTreeMap<DeploymentName, u32>, String>> {
+            let held = m
+                .statuses()
+                .into_iter()
+                .map(|s| (s.name, s.leases))
+                .collect();
+            Box::pin(async move { Ok(held) })
+        };
+        let given = self.file(a.deployments.clone());
+        let res = apply_items(
+            &plan,
+            &given,
+            &live,
+            &hosts,
+            self.probe.clone(),
+            &opts,
+            &late,
+            &tx,
+        )
+        .await;
+        drop(tx);
+        let (touched, started, stopped) = forward.await.unwrap_or_default();
+        if let Err(e) = &res {
+            eprintln!("plan {} phase {:?}: {e}", a.plan_id, a.phase);
+            not_started(e, &touched);
+        }
+        // An item left alone keeps what it had; one that changed takes the new
+        // declaration; a stopped one without a new declaration is forgotten.
+        let untouched: BTreeSet<_> = changing
+            .iter()
+            .map(|i| &i.name)
+            .filter(|n| !touched.contains(*n))
+            .collect();
+        let mut next: BTreeMap<DeploymentName, Deployment> = lock(&self.desired)
+            .deployments
+            .iter()
+            .filter(|d| !stopped.contains(&d.name))
+            .map(|d| (d.name.clone(), d.clone()))
+            .collect();
+        for d in a
+            .deployments
+            .iter()
+            .filter(|d| !untouched.contains(&d.name))
+        {
+            next.insert(d.name.clone(), d.clone());
+        }
+        let next: Vec<Deployment> = next.into_values().collect();
+        // A started deployment's old entry still names the container the phase
+        // replaced; forget it first, so the new container is adopted, not restarted.
+        if !started.is_empty() {
+            let rest = next.iter().filter(|d| !started.contains(&d.name)).cloned();
+            if let Err(e) = self.m.adopt(&self.file(rest.collect())).await {
+                eprintln!("adopt: {e}");
+            }
+        }
+        if let Err(e) = self.m.adopt(&self.file(next.clone())).await {
+            eprintln!("adopt: {e}");
+        }
+        // Statuses now, not at the next tick, so the control sees the phase's result at once.
+        self.m.reconcile().await;
+        let d = Desired {
+            plan_id: Some(a.plan_id.clone()),
+            deployments: next,
+        };
+        let bytes = serde_json::to_vec_pretty(&d).expect("desired serialises");
+        if let Err(e) = write_private(&self.dir, DESIRED_FILE, &bytes) {
+            eprintln!("{e}");
+        }
+        *lock(&self.desired) = d;
+    }
+}
+
+/// The action the control sent for `it` (a stop phase runs a move's source as a delete).
+fn original(a: &NodeApply, it: &archaic_deploy_core::PlanItem) -> Action {
+    a.items
+        .iter()
+        .find(|i| i.name == it.name)
+        .map_or(it.action, |i| i.action)
+}

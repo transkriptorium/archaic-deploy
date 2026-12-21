@@ -1,29 +1,38 @@
 //! Docker access for archaic-deploy.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use archaic_deploy_core::{
     ContainerId, ContainerRuntime, ContainerSpec, ContainerState, DeploymentName, HostError,
-    LABEL_DEPLOYMENT, ManagedContainer,
+    LABEL_DEPLOYMENT, LABEL_FLEET, ManagedContainer,
 };
 use async_trait::async_trait;
 use bollard::{
     Docker,
+    auth::DockerCredentials,
     errors::Error,
     models::{
-        ContainerCreateBody, ContainerStateStatusEnum, DeviceRequest, HostConfig, PortBinding,
-        RestartPolicy, RestartPolicyNameEnum,
+        ContainerCreateBody, ContainerStateStatusEnum, DeviceRequest, HostConfig,
+        NetworkCreateRequest, PortBinding, RestartPolicy, RestartPolicyNameEnum,
     },
     query_parameters::{
-        CreateContainerOptionsBuilder, ListContainersOptionsBuilder, LogsOptionsBuilder,
-        RemoveContainerOptionsBuilder, StopContainerOptionsBuilder,
+        CreateContainerOptionsBuilder, CreateImageOptionsBuilder, ListContainersOptionsBuilder,
+        LogsOptionsBuilder, RemoveContainerOptionsBuilder, StopContainerOptionsBuilder,
     },
 };
 use futures_util::StreamExt;
 
 pub struct DockerRuntime {
     docker: Docker,
+    /// A bridge network every started container joins, created on first use
+    /// with inter-container traffic off.
+    network: Option<String>,
+    network_ready: AtomicBool,
+    auth: Option<DockerCredentials>,
 }
+
+const ICC: &str = "com.docker.network.bridge.enable_icc";
 
 fn host_err(e: Error) -> HostError {
     match e {
@@ -52,13 +61,89 @@ fn is_404(e: &Error) -> bool {
 impl DockerRuntime {
     pub fn connect_local() -> Result<Self, HostError> {
         let docker = Docker::connect_with_local_defaults().map_err(host_err)?;
-        Ok(Self { docker })
+        Ok(Self::over(docker))
     }
 
     pub fn connect_http(addr: &str) -> Result<Self, HostError> {
         let docker =
             Docker::connect_with_http(addr, 120, bollard::API_DEFAULT_VERSION).map_err(host_err)?;
-        Ok(Self { docker })
+        Ok(Self::over(docker))
+    }
+
+    fn over(docker: Docker) -> Self {
+        Self {
+            docker,
+            network: None,
+            network_ready: AtomicBool::new(false),
+            auth: None,
+        }
+    }
+
+    /// Where the daemon keeps images and every container's writable layer.
+    pub async fn data_root(&self) -> Result<std::path::PathBuf, HostError> {
+        let info = self.docker.info().await.map_err(host_err)?;
+        info.docker_root_dir
+            .map(Into::into)
+            .ok_or_else(|| HostError::Other("docker info names no DockerRootDir".into()))
+    }
+
+    pub fn with_network(mut self, name: impl Into<String>) -> Self {
+        self.network = Some(name.into());
+        self
+    }
+
+    /// Credentials sent with every pull.
+    pub fn with_auth(mut self, username: &str, password: &str) -> Self {
+        self.auth = Some(DockerCredentials {
+            username: Some(username.into()),
+            password: Some(password.into()),
+            ..Default::default()
+        });
+        self
+    }
+
+    /// Creates the network if missing; refuses one that exists with
+    /// inter-container traffic on, since it would not isolate anything.
+    async fn ensure_network(&self, name: &str) -> Result<(), HostError> {
+        if self.network_ready.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let found = match self.docker.inspect_network(name, None).await {
+            Err(e) if is_404(&e) => {
+                let req = NetworkCreateRequest {
+                    name: name.into(),
+                    driver: Some("bridge".into()),
+                    options: Some(HashMap::from([(ICC.to_string(), "false".to_string())])),
+                    ..Default::default()
+                };
+                match self.docker.create_network(req).await {
+                    Ok(_) => None,
+                    // Someone created it meanwhile: check theirs like any existing one.
+                    Err(Error::DockerResponseServerError {
+                        status_code: 409, ..
+                    }) => Some(
+                        self.docker
+                            .inspect_network(name, None)
+                            .await
+                            .map_err(host_err)?,
+                    ),
+                    Err(e) => return Err(host_err(e)),
+                }
+            }
+            r => Some(r.map_err(host_err)?),
+        };
+        if let Some(n) = found {
+            let icc_off = n
+                .options
+                .is_some_and(|o| o.get(ICC).is_some_and(|v| v == "false"));
+            if !icc_off {
+                return Err(HostError::Refused(format!(
+                    "network {name} exists without {ICC}=false"
+                )));
+            }
+        }
+        self.network_ready.store(true, Ordering::Relaxed);
+        Ok(())
     }
 
     async fn remove(&self, id: &str) -> Result<(), HostError> {
@@ -73,17 +158,23 @@ impl DockerRuntime {
 #[async_trait]
 impl ContainerRuntime for DockerRuntime {
     async fn start(&self, spec: &ContainerSpec) -> Result<ContainerId, HostError> {
+        if let Some(n) = &self.network {
+            self.ensure_network(n).await?;
+        }
         match self.docker.inspect_container(&spec.name, None).await {
             Err(e) if is_404(&e) => {}
             Err(e) => return Err(host_err(e)),
             Ok(r) => {
-                let ours = r
-                    .config
-                    .and_then(|c| c.labels)
-                    .is_some_and(|l| l.contains_key(LABEL_DEPLOYMENT));
+                // Ours: managed; on a node (the only runtime with a network) also of the
+                // spec's fleet. Agent and local hosts replace any managed container, as in 0.1.0.
+                let ours = r.config.and_then(|c| c.labels).is_some_and(|l| {
+                    l.contains_key(LABEL_DEPLOYMENT)
+                        && (self.network.is_none()
+                            || l.get(LABEL_FLEET) == spec.labels.get(LABEL_FLEET))
+                });
                 if !ours {
                     return Err(HostError::Refused(format!(
-                        "container {} exists and is not managed by archaic-deploy",
+                        "container {} exists and is not managed by archaic-deploy for this fleet",
                         spec.name
                     )));
                 }
@@ -116,16 +207,19 @@ impl ContainerRuntime for DockerRuntime {
             host_config: Some(HostConfig {
                 binds: Some(binds),
                 port_bindings,
-                device_requests: Some(vec![DeviceRequest {
-                    device_ids: Some(vec![spec.gpu.to_string()]),
-                    capabilities: Some(vec![vec!["gpu".to_string()]]),
-                    ..Default::default()
-                }]),
+                device_requests: (!spec.cpu_only).then(|| {
+                    vec![DeviceRequest {
+                        device_ids: Some(vec![spec.gpu.to_string()]),
+                        capabilities: Some(vec![vec!["gpu".to_string()]]),
+                        ..Default::default()
+                    }]
+                }),
                 // archaic-deploy restarts containers, not Docker.
                 restart_policy: Some(RestartPolicy {
                     name: Some(RestartPolicyNameEnum::NO),
                     maximum_retry_count: None,
                 }),
+                network_mode: self.network.clone(),
                 ..Default::default()
             }),
             ..Default::default()
@@ -219,6 +313,11 @@ impl ContainerRuntime for DockerRuntime {
                 .unwrap_or_default();
             let id = ContainerId(id);
             let state = self.state(&id).await?;
+            let published = c.ports.as_ref().and_then(|p| {
+                p.iter().find_map(|p| {
+                    Some((p.public_port?, p.ip.as_deref().and_then(|s| s.parse().ok())))
+                })
+            });
             out.push(ManagedContainer {
                 name,
                 id,
@@ -226,13 +325,22 @@ impl ContainerRuntime for DockerRuntime {
                 state,
                 labels,
                 image: c.image.unwrap_or_default(),
-                port: c
-                    .ports
-                    .as_ref()
-                    .and_then(|p| p.iter().find_map(|p| p.public_port)),
+                port: published.map(|p| p.0),
+                port_ip: published.and_then(|p| p.1),
             });
         }
         Ok(out)
+    }
+
+    async fn pull(&self, image: &str) -> Result<(), HostError> {
+        let opts = CreateImageOptionsBuilder::new().from_image(image).build();
+        let mut progress = self
+            .docker
+            .create_image(Some(opts), None, self.auth.clone());
+        while let Some(step) = progress.next().await {
+            step.map_err(host_err)?;
+        }
+        Ok(())
     }
 }
 

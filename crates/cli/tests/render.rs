@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 const ENGINE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/fake-recipes.sh");
+const REG: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/reg-test.yaml");
 const EXAMPLES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples");
 
 async fn render(recipes: &[&str], hosts: &str, engine: &str) -> (i32, String, String) {
@@ -11,6 +12,8 @@ async fn render(recipes: &[&str], hosts: &str, engine: &str) -> (i32, String, St
         engine,
         "--hosts",
         hosts,
+        "--catalogue",
+        REG,
     ]
     .map(String::from)
     .into();
@@ -34,6 +37,8 @@ async fn render_matches_checked_in_golden() {
     let (code, out, err) = render(&["transcribe-pages"], &hosts("fleet-hosts.yaml"), ENGINE).await;
     assert_eq!((code, err.as_str()), (0, ""));
     let golden = PathBuf::from(EXAMPLES).join("deployments.derived.yaml");
+    // The golden carries the public placeholder; the test overlay supplies the stand-in host.
+    let out = out.replace("reg.test/", "registry.example/");
     if std::env::var_os("UPDATE_GOLDEN").is_some() {
         std::fs::write(&golden, &out).unwrap();
     }
@@ -94,13 +99,14 @@ async fn single_local_host_one_recipe() {
 #[tokio::test]
 async fn catalogue_overlay_replaces_a_shipped_entry() {
     let o = std::env::temp_dir().join(format!("adeploy-overlay-{}.yaml", std::process::id()));
-    std::fs::write(&o, "services:\n  pero:\n    image: \"registry.transkriptorium.ai/archaic/deploy-pero@sha256:d3ad1cc23f87f03ee487b99e9585059f910609a258f8ab22388534af929bb884\"\n    gpu_memory_mib: 2500\n    replicas: 1\n").unwrap();
+    std::fs::write(&o, "services:\n  pero:\n    image: \"reg.test/archaic/deploy-pero@sha256:d3ad1cc23f87f03ee487b99e9585059f910609a258f8ab22388534af929bb884\"\n    gpu_memory_mib: 2500\n    replicas: 1\n").unwrap();
     let args = |extra: &[&str]| -> Vec<String> {
         let mut a: Vec<String> = ["archaic-deploy", "render", "--engine", ENGINE, "--hosts"]
             .map(String::from)
             .into();
         a.push(hosts("fleet-hosts.yaml"));
         a.extend(["--recipes", "transcribe-pages"].map(String::from));
+        a.extend(["--catalogue".into(), REG.into()]);
         a.extend(extra.iter().map(|s| s.to_string()));
         a
     };
@@ -125,7 +131,7 @@ async fn catalogue_files_layer_in_order_and_merge_by_name() {
     std::fs::create_dir_all(&dir).unwrap();
     let pero = |n: u32| {
         format!(
-            "services:\n  pero:\n    image: \"registry.transkriptorium.ai/archaic/deploy-pero@sha256:d3ad1cc23f87f03ee487b99e9585059f910609a258f8ab22388534af929bb884\"\n    gpu_memory_mib: 2500\n    replicas: {n}\n"
+            "services:\n  pero:\n    image: \"reg.test/archaic/deploy-pero@sha256:d3ad1cc23f87f03ee487b99e9585059f910609a258f8ab22388534af929bb884\"\n    gpu_memory_mib: 2500\n    replicas: {n}\n"
         )
     };
     let (a, b) = (dir.join("a.yaml"), dir.join("b.yaml"));
@@ -137,6 +143,7 @@ async fn catalogue_files_layer_in_order_and_merge_by_name() {
             .into();
         args.push(hosts("fleet-hosts.yaml"));
         args.extend(["--recipes", "transcribe-pages"].map(String::from));
+        args.extend(["--catalogue".into(), REG.into()]);
         for f in files {
             args.extend(["--catalogue".into(), f.to_str().unwrap().into()]);
         }
@@ -182,6 +189,8 @@ async fn a_filled_model_path_overlay_renders_one_path_and_an_unfilled_one_is_ref
             &hosts("fleet-hosts.yaml"),
             "--recipes",
             "tuned",
+            "--catalogue",
+            REG,
             "--catalogue",
             f.to_str().unwrap(),
         ]
