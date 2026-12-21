@@ -471,6 +471,8 @@ impl Node {
         if let Err(e) = self.m.adopt(&self.file(next.clone())).await {
             eprintln!("adopt: {e}");
         }
+        // Statuses now, not at the next tick, so the control sees the phase's result at once.
+        self.m.reconcile().await;
         let d = Desired {
             plan_id: Some(a.plan_id.clone()),
             deployments: next,
