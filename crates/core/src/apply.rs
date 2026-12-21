@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 use crate::{
     Action, Catalogue, Deployment, DeploymentName, DeploymentsFile, FleetFile, GpuInfo, Host,
     HostName, Live, Manager, Placed, Plan, PlanItem, PolicyKind, Probe, RecipeReqs, State, Status,
-    SystemClock, Timing, Wanted, check_fit, container_spec, derive, place, requested_mib,
+    SystemClock, Timing, Wanted, check_fit, container_spec, current_from_live, derive, place,
+    requested_mib,
 };
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -192,13 +193,15 @@ pub fn check_fresh(saved: &Plan, now: &Plan) -> R<()> {
 }
 
 /// Requirements, catalogue and fleet to a placed, validated deployments file; no I/O.
+/// A deployment `live` already runs keeps its card while it still fits.
 pub fn derive_placed(
     reqs: &[RecipeReqs],
     cat: &Catalogue,
     fleet: &FleetFile,
+    live: &[Live],
 ) -> R<(DeploymentsFile, Placed)> {
     let wanted = derive(reqs, cat, fleet).map_err(|e| e.to_string())?;
-    place_checked(&wanted, fleet, &[])
+    place_checked(&wanted, fleet, &current_from_live(&wanted, fleet, live))
 }
 
 /// `place` (keeping `current` where it still fits), then the per-card fit and file checks

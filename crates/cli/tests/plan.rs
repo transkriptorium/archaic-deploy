@@ -61,6 +61,7 @@ fn applied() -> Vec<ManagedContainer> {
         HOSTS.as_ref(),
         &[REG.into()],
         ENGINE,
+        &[],
     )
     .unwrap();
     d.placed
@@ -278,4 +279,71 @@ async fn json_and_out_together() {
     std::fs::remove_file(&f).unwrap();
     assert_eq!(code, 3);
     assert_eq!(out.trim(), written.trim());
+}
+
+#[tokio::test]
+async fn recipe_mode_keeps_a_running_deployment_on_its_card() {
+    // Two equal cards: a fresh best fit puts everything on card 0, but qwen runs on card 1.
+    let yaml = std::fs::read_to_string(HOSTS).unwrap().replace(
+        "- {index: 0, total_mib: 49152}",
+        "- {index: 0, total_mib: 49152}\n      - {index: 1, total_mib: 49152}",
+    );
+    let hf = std::env::temp_dir().join(format!("adeploy-plan-2gpu-{}.yaml", std::process::id()));
+    std::fs::write(&hf, yaml).unwrap();
+    let d = derive_all(
+        &["transcribe-pages".into()],
+        &hf,
+        &[REG.into()],
+        ENGINE,
+        &[],
+    )
+    .unwrap();
+    let live: Vec<ManagedContainer> = d
+        .placed
+        .deployments
+        .iter()
+        .map(|dep| {
+            let mut dep = dep.clone();
+            if dep.service == ServiceKind::Vllm {
+                dep.placement.gpu = 1;
+            }
+            let spec = container_spec(&dep, Some("example")).unwrap();
+            ManagedContainer {
+                name: String::new(),
+                id: ContainerId(format!("c-{}", dep.name)),
+                deployment: dep.name.clone(),
+                state: ContainerState::Running,
+                labels: spec.labels,
+                image: spec.image,
+                port: Some(dep.placement.port.into_inner()),
+                port_ip: None,
+            }
+        })
+        .collect();
+    let args: Vec<String> = [
+        "archaic-deploy",
+        "plan",
+        "--engine",
+        ENGINE,
+        "--hosts",
+        hf.to_str().unwrap(),
+        "--catalogue",
+        REG,
+        "--recipes",
+        "transcribe-pages",
+    ]
+    .map(String::from)
+    .into();
+    let (mut out, mut err) = (vec![], vec![]);
+    let code = run_with(
+        args,
+        Some(hosts(Fake(Ok(live), vec![]))),
+        &mut out,
+        &mut err,
+    )
+    .await;
+    let _ = std::fs::remove_file(&hf);
+    let out = String::from_utf8(out).unwrap();
+    assert_eq!(code, 0, "{out}{}", String::from_utf8_lossy(&err));
+    assert!(out.contains("no changes"), "{out}");
 }

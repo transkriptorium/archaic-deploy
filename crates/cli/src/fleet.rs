@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use archaic_deploy_core::{
-    Action, Catalogue, DeploymentsFile, FleetFile, Placed, Plan, RecipeReqs, derive_placed,
+    Action, Catalogue, DeploymentsFile, FleetFile, Live, Placed, Plan, RecipeReqs, derive_placed,
 };
 
 type R<T> = Result<T, String>;
@@ -37,15 +37,20 @@ fn read(p: &Path) -> R<String> {
     std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))
 }
 
-/// Recipes, hosts and catalogue to a placed, validated deployments file.
+pub fn load_fleet(hosts: &Path) -> R<FleetFile> {
+    FleetFile::from_yaml(&read(hosts)?).map_err(|e| format!("{}: {e}", hosts.display()))
+}
+
+/// Recipes, hosts and catalogue to a placed, validated deployments file; what `live`
+/// already runs keeps its card while it still fits.
 pub fn derive_all(
     recipes: &[PathBuf],
     hosts: &Path,
     overlays: &[PathBuf],
     engine: &str,
+    live: &[Live],
 ) -> R<Derived> {
-    let fleet =
-        FleetFile::from_yaml(&read(hosts)?).map_err(|e| format!("{}: {e}", hosts.display()))?;
+    let fleet = load_fleet(hosts)?;
     // Later files merge over earlier ones; the result is validated once, so an entry may be filled by a later file.
     let cat = Catalogue::from_layers(&overlays.iter().map(|p| read(p)).collect::<R<Vec<_>>>()?)
         .map_err(|e| format!("catalogue: {e}"))?;
@@ -53,7 +58,7 @@ pub fn derive_all(
         .iter()
         .map(|r| requirements_of(engine, r))
         .collect::<R<Vec<_>>>()?;
-    let (file, placed) = derive_placed(&reqs, &cat, &fleet)?;
+    let (file, placed) = derive_placed(&reqs, &cat, &fleet, live)?;
     Ok(Derived {
         fleet,
         file,

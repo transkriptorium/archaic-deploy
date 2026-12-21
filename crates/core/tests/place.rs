@@ -702,3 +702,56 @@ fn an_on_demand_service_asking_no_card_memory_goes_to_the_cpu_node() {
     let p = place(&w, &f, &[]).unwrap();
     assert_eq!(p.deployments[0].placement.host.as_ref(), "cpu1");
 }
+
+#[test]
+fn deployment_placeholder_gives_each_replica_its_own_directory() {
+    let f = fleet("{index: 0, total_mib: 1000}", "");
+    let mounts = "    mounts:\n      - {host_path: \"/models/work/{deployment}\", container_path: /w, read_only: false}\n      - {host_path: /models/m, container_path: /m}\n";
+    let c = cat(&vllm(
+        "org/a",
+        "[{min_card_mib: 1, fraction: 0.2}]",
+        3,
+        "always_on",
+        mounts,
+    ));
+    let p = place(&want(&c, &f, &[("org/a", None)]), &f, &[]).unwrap();
+    let paths: Vec<(String, String)> = p
+        .deployments
+        .iter()
+        .map(|d| {
+            let Settings::Vllm(v) = &d.settings else {
+                unreachable!()
+            };
+            (d.name.to_string(), v.mounts[0].host_path.clone())
+        })
+        .collect();
+    assert_eq!(paths.len(), 3);
+    for (name, path) in &paths {
+        assert_eq!(path, &format!("/models/work/{name}"));
+    }
+    // A path without the placeholder is left as it is.
+    let Settings::Vllm(v) = &p.deployments[0].settings else {
+        unreachable!()
+    };
+    assert_eq!(v.mounts[1].host_path, "/models/m");
+}
+
+#[test]
+fn an_unknown_mount_placeholder_is_refused() {
+    let mounts = "    mounts:\n      - {host_path: \"/models/{replica}\", container_path: /w}\n";
+    let e = Catalogue::from_yaml(&format!(
+        "vllm:\n{}",
+        vllm(
+            "org/a",
+            "[{min_card_mib: 1, fraction: 0.2}]",
+            1,
+            "always_on",
+            mounts
+        )
+    ))
+    .unwrap_err();
+    assert!(
+        e.to_string().contains("only placeholder is {deployment}"),
+        "{e}"
+    );
+}

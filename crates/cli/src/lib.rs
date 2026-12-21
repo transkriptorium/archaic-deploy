@@ -383,13 +383,18 @@ async fn compute(
     catalogue: &[PathBuf],
     engine: &str,
 ) -> R<Computed> {
-    let d = fleet::derive_all(recipes, hosts_file, catalogue, engine)?;
     let hosts = match hosts {
         Some(h) => h.clone(),
-        None => archaic_deploy_server::build_hosts(&d.file.hosts, &|k| std::env::var(k).ok())
-            .map_err(|e| e.to_string())?,
+        None => {
+            archaic_deploy_server::build_hosts(&fleet::load_fleet(hosts_file)?.hosts_map(), &|k| {
+                std::env::var(k).ok()
+            })
+            .map_err(|e| e.to_string())?
+        }
     };
+    // Live first: a running deployment keeps its card, so best fit moves nothing that fits.
     let live = live::read_live(&hosts).await?;
+    let d = fleet::derive_all(recipes, hosts_file, catalogue, engine, &live)?;
     let (server, leases) = if cli.server.is_some() {
         match backend(cli, None, false).await? {
             Backend::Remote(r) => {
@@ -434,7 +439,7 @@ async fn exec(cli: &Cli, hosts: Hosts, probe: Probe, out: &mut dyn Write) -> R<i
             catalogue,
             engine,
         } => {
-            let d = fleet::derive_all(recipes, hosts, catalogue, engine)?;
+            let d = fleet::derive_all(recipes, hosts, catalogue, engine, &[])?;
             let yaml = serde_yaml::to_string(&d.file).map_err(|e| e.to_string())?;
             write!(out, "{yaml}").map_err(w)?;
         }

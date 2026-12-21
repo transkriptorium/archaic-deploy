@@ -48,7 +48,18 @@ The state directory is a host directory mounted at the same path. Run `pair`, `u
 
 The node's containers share the bridge `archaic-deploy-node` with container-to-container traffic off. That bridge still reaches the host, the LAN and metadata addresses, so block it with host firewall rules for the network's subnet (`docker network inspect archaic-deploy-node`), in `DOCKER-USER` for forwarded traffic and in `INPUT` for traffic to the host. Open the control's node port only to the node IPs.
 
-A writable mount is allowed only at `<rw root>/<deployment>` (`--allow-rw-root`); a catalogue entry with any other writable host path is refused when the plan is applied. Give each such service a read-only mount for shared data and one writable path named after the deployment. The node creates that directory as root: create it first with the owner the service's user needs.
+A writable mount is allowed only at `<rw root>/<deployment>` (`--allow-rw-root`); a catalogue entry with any other writable host path is refused when the plan is applied. Give each such service a read-only mount for shared data and one writable path named after the deployment. A catalogue mount `host_path` may contain `{deployment}`, which placement replaces with each replica's name, so one entry serves every replica:
+
+```yaml
+services:
+  myservice:
+    replicas: 3
+    mounts:
+      - {host_path: /srv/models/myservice, container_path: /data, read_only: true}
+      - {host_path: "/srv/work/{deployment}", container_path: /work, read_only: false}
+```
+
+Here the replicas get `/srv/work/myservice-0`, `-1` and `-2`. `{deployment}` is the only placeholder; a catalogue with any other `{...}` in a mount path is refused when loaded. The node creates each directory as root: create them first with the owner the service's user needs.
 
 ### systemd
 

@@ -233,6 +233,7 @@ fn derived() -> Vec<Deployment> {
         HOSTS.as_ref(),
         &[REG.into()],
         ENGINE,
+        &[],
     )
     .unwrap()
     .placed
@@ -457,10 +458,16 @@ async fn on_demand_creates_are_left_and_on_demand_replacements_restart() {
     assert!(out.contains("left to start on demand"), "{out}");
     assert!(f.calls().is_empty());
     // Running but stale: replaced, then started again.
-    let w = derive_all(&["only-qwen".into()], HOSTS.as_ref(), &[REG.into()], ENGINE)
-        .unwrap()
-        .placed
-        .deployments;
+    let w = derive_all(
+        &["only-qwen".into()],
+        HOSTS.as_ref(),
+        &[REG.into()],
+        ENGINE,
+        &[],
+    )
+    .unwrap()
+    .placed
+    .deployments;
     let mut c = mc(&w[0], Some("example"), true);
     c.labels.insert(LABEL_SPEC_HASH.into(), "stale".into());
     let f = Fake::with(vec![c]);

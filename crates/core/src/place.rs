@@ -5,9 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
 
 use crate::{
-    ConfigError, Deployment, DeploymentName, FleetFile, GpuFraction, HostName, MaxModelLen,
+    ConfigError, Deployment, DeploymentName, FleetFile, GpuFraction, HostName, Live, MaxModelLen,
     ModelId, Mount, Placement, PolicyKind, Port, ServiceKind, ServiceSettings, Settings, VllmEntry,
-    VllmSettings, Wanted, WantedEntry, validate_deployment,
+    VllmSettings, Wanted, WantedEntry, container_spec, spec_hash, validate_deployment,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -197,6 +197,18 @@ fn inside(m: &Mount, roots: &[String]) -> bool {
     !p.components().any(|c| c == Component::ParentDir) && roots.iter().any(|r| p.starts_with(r))
 }
 
+/// Catalogue mounts with `{deployment}` expanded to this replica's name, so each replica
+/// gets its own directory (`<rw root>/<deployment>`). A path without it hashes as before.
+fn expand(w: &Wanted, mounts: &[Mount]) -> Vec<Mount> {
+    mounts
+        .iter()
+        .map(|m| Mount {
+            host_path: m.host_path.replace(DEPLOYMENT_PLACEHOLDER, w.name.as_ref()),
+            ..m.clone()
+        })
+        .collect()
+}
+
 fn settings(w: &Wanted, total: u64) -> Result<Settings, PlaceError> {
     Ok(match &w.entry {
         WantedEntry::Vllm(e) => {
@@ -223,17 +235,69 @@ fn settings(w: &Wanted, total: u64) -> Result<Settings, PlaceError> {
                 limit_mm_per_prompt: e.limit_mm_per_prompt.clone(),
                 extra_args: e.extra_args.clone(),
                 env: e.env.clone(),
-                mounts: e.mounts.clone(),
+                mounts: expand(w, &e.mounts),
             })
         }
         WantedEntry::Service(s) => Settings::Service(ServiceSettings {
             gpu_memory_mib: s.gpu_memory_mib,
             args: s.args.clone(),
             env: s.env.clone(),
-            mounts: s.mounts.clone(),
+            mounts: expand(w, &s.mounts),
             model: None,
         }),
     })
+}
+
+/// The placeholder a catalogue mount `host_path` may hold.
+pub const DEPLOYMENT_PLACEHOLDER: &str = "{deployment}";
+
+/// The deployments live containers already run, for `place`'s `current`: for each wanted
+/// name with a live container, the card on its host whose spec hash equals the live one.
+/// A drifted container matches no card and is placed afresh.
+pub fn current_from_live(wanted: &[Wanted], fleet: &FleetFile, live: &[Live]) -> Vec<Deployment> {
+    let mut out = Vec::new();
+    for w in wanted {
+        for l in live.iter().filter(|l| l.deployment == w.name) {
+            let (Some(fh), Some(hash), Some(port)) = (
+                fleet.hosts.get(&l.host),
+                l.spec_hash.as_deref(),
+                l.port.and_then(|p| Port::try_new(p).ok()),
+            ) else {
+                continue;
+            };
+            let mut slots: Vec<_> = fh
+                .gpus
+                .iter()
+                .map(|g| (g.index, g.total_mib, false))
+                .collect();
+            if slots.is_empty() {
+                slots.push((0, 0, true));
+            }
+            let found = slots.into_iter().find_map(|(gpu, total, cpu_only)| {
+                let d = Deployment {
+                    name: w.name.clone(),
+                    service: w.service,
+                    image: w.image.clone(),
+                    settings: settings(w, total).ok()?,
+                    placement: Placement {
+                        host: l.host.clone(),
+                        gpu,
+                        port,
+                        bind: fh.bind,
+                        cpu_only,
+                    },
+                    policy: w.policy.clone(),
+                };
+                let h = spec_hash(&container_spec(&d, None).ok()?).ok()?;
+                (h == hash).then_some(d)
+            });
+            if let Some(d) = found {
+                out.push(d);
+                break;
+            }
+        }
+    }
+    out
 }
 
 pub fn place(
