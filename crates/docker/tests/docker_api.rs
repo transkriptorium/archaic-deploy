@@ -420,10 +420,28 @@ async fn a_network_created_meanwhile_counts_as_existing() {
 #[tokio::test]
 async fn start_never_replaces_another_fleets_container() {
     let (rt, calls) = serve().await;
+    let rt = rt.with_network("archaic-deploy-node");
     let mut s = spec();
     s.name = "archaic-deploy-fleetb".into();
     s.labels.insert(LABEL_FLEET.into(), "fleet-a".into());
     let e = rt.start(&s).await.unwrap_err();
     assert!(e.to_string().contains("not managed"), "{e}");
     assert!(!calls.lock().unwrap().iter().any(|c| c.0 == "DELETE"));
+}
+
+#[tokio::test]
+async fn an_agent_restart_replaces_a_container_of_another_fleet_label() {
+    // Agent and local runtimes have no network: a crash-restart works as in 0.1.0.
+    let (rt, calls) = serve().await;
+    let mut s = spec();
+    s.name = "archaic-deploy-fleetb".into();
+    s.labels.insert(LABEL_FLEET.into(), "fleet-a".into());
+    rt.start(&s).await.unwrap();
+    let calls = calls.lock().unwrap();
+    assert!(
+        calls
+            .iter()
+            .any(|c| c.0 == "DELETE" && c.1.starts_with("/containers/archaic-deploy-fleetb"))
+    );
+    assert!(calls.iter().any(|c| c.1.starts_with("/containers/create")));
 }

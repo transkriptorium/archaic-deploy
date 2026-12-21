@@ -165,10 +165,12 @@ impl ContainerRuntime for DockerRuntime {
             Err(e) if is_404(&e) => {}
             Err(e) => return Err(host_err(e)),
             Ok(r) => {
-                // Ours: managed, and of the spec's fleet (both without one on the agent).
+                // Ours: managed; on a node (the only runtime with a network) also of the
+                // spec's fleet. Agent and local hosts replace any managed container, as in 0.1.0.
                 let ours = r.config.and_then(|c| c.labels).is_some_and(|l| {
                     l.contains_key(LABEL_DEPLOYMENT)
-                        && l.get(LABEL_FLEET) == spec.labels.get(LABEL_FLEET)
+                        && (self.network.is_none()
+                            || l.get(LABEL_FLEET) == spec.labels.get(LABEL_FLEET))
                 });
                 if !ours {
                     return Err(HostError::Refused(format!(
