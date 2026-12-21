@@ -44,6 +44,12 @@ The image runs as root because it drives the Docker socket, which is root-equiva
 
 The state directory is a host directory mounted at the same path. Run `pair`, `unpair` and `rotate` with the same mounts (`rotate` can also run through `docker exec` in the running node container).
 
+### Host firewall and writable mounts
+
+The node's containers share the bridge `archaic-deploy-node` with container-to-container traffic off. That bridge still reaches the host, the LAN and metadata addresses, so block it with host firewall rules for the network's subnet (`docker network inspect archaic-deploy-node`), in `DOCKER-USER` for forwarded traffic and in `INPUT` for traffic to the host. Open the control's node port only to the node IPs.
+
+A writable mount is allowed only at `<rw root>/<deployment>` (`--allow-rw-root`); a catalogue entry with any other writable host path is refused when the plan is applied. Give each such service a read-only mount for shared data and one writable path named after the deployment. The node creates that directory as root: create it first with the owner the service's user needs.
+
 ### systemd
 
 ```
