@@ -19,13 +19,13 @@ use axum::{
 use serde::Deserialize;
 use subtle::ConstantTimeEq;
 
+use crate::Sampler;
 use crate::wire::{ErrorBody, ErrorCode, LogsResponse, StartResponse, StateResponse};
 
 #[derive(Clone)]
 struct App {
     host: Arc<dyn Host>,
     policy: Arc<AgentPolicy>,
-    key: Arc<str>,
 }
 
 type Reply<T> = Result<Json<T>, (StatusCode, Json<ErrorBody>)>;
@@ -65,10 +65,10 @@ pub fn bearer(headers: &axum::http::HeaderMap) -> &str {
         .map_or("", |(_, key)| key)
 }
 
-async fn auth(State(app): State<App>, req: Request, next: Next) -> Response {
+async fn auth(State(key): State<Arc<str>>, req: Request, next: Next) -> Response {
     let given = bearer(req.headers());
     // Unequal lengths compare false without looking at the bytes; only the length leaks.
-    if bool::from(given.as_bytes().ct_eq(app.key.as_bytes())) {
+    if bool::from(given.as_bytes().ct_eq(key.as_bytes())) {
         next.run(req).await
     } else {
         fail(StatusCode::UNAUTHORIZED, "missing or wrong bearer key").into_response()
@@ -407,8 +407,8 @@ pub fn router(host: Arc<dyn Host>, key: String, policy: AgentPolicy) -> Router {
     let app = App {
         host,
         policy: Arc::new(policy),
-        key: key.into(),
     };
+    let key: Arc<str> = key.into();
     let guarded =
         Router::new()
             .route(
@@ -421,7 +421,7 @@ pub fn router(host: Arc<dyn Host>, key: String, policy: AgentPolicy) -> Router {
             .route("/v1/containers/{id}", get(state))
             .route("/v1/containers/{id}/stop", post(stop))
             .route("/v1/containers/{id}/logs", get(logs))
-            .layer(middleware::from_fn_with_state(app.clone(), auth))
+            .layer(middleware::from_fn_with_state(key, auth))
             .layer(DefaultBodyLimit::max(1 << 20));
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
@@ -481,6 +481,25 @@ async fn logs(
         .map_err(host_fail)
 }
 
+/// `/v1/figures` alone: what the machine and its containers use, as last read. 503 before the first reading.
+pub fn figures_router(figures: Arc<Sampler>, key: String) -> Router {
+    let latest = |State(s): State<Arc<Sampler>>| async move {
+        let none = || fail(StatusCode::SERVICE_UNAVAILABLE, "nothing read yet");
+        s.latest().map(Json).ok_or_else(none)
+    };
+    Router::new()
+        .route("/v1/figures", get(latest))
+        .layer(middleware::from_fn_with_state(Arc::<str>::from(key), auth))
+        .with_state(figures)
+}
+
+/// An agent that only tells: it has no route that starts, stops, lists or reads anything else, whoever holds the key.
+pub fn read_only_router(figures: Arc<Sampler>, key: String) -> Router {
+    Router::new()
+        .route("/healthz", get(|| async { "ok" }))
+        .merge(figures_router(figures, key))
+}
+
 pub async fn serve(
     host: Arc<dyn Host>,
     key: String,
@@ -488,6 +507,11 @@ pub async fn serve(
     bind: BindAddr,
     port: Port,
 ) -> std::io::Result<()> {
+    listen(router(host, key.clone(), policy), &key, bind, port).await
+}
+
+/// Serves on a private address; `key` is only looked at to refuse an empty one.
+pub async fn listen(router: Router, key: &str, bind: BindAddr, port: Port) -> std::io::Result<()> {
     if key.is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -496,7 +520,7 @@ pub async fn serve(
     }
     let listener =
         tokio::net::TcpListener::bind(SocketAddr::new(bind.ip(), port.into_inner())).await?;
-    axum::serve(listener, router(host, key, policy)).await
+    axum::serve(listener, router).await
 }
 
 /// The key, trimmed; refuses a file that group or others can read.

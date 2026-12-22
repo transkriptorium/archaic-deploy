@@ -77,6 +77,19 @@ async fn serve() -> (DockerRuntime, Calls) {
             }
             ("GET", "/containers/archaic-deploy-ours/json") => axum::Json(json!({"Id": "x", "Config": {"Labels": {"archaic-deploy.deployment": "ours"}}, "State": {"Running": true}})).into_response(),
             ("GET", "/containers/fresh/json") => axum::Json(json!({"Id": "fresh", "State": {"Running": false, "ExitCode": 0, "Status": "created"}})).into_response(),
+            ("GET", "/containers/run1/stats") => axum::Json(json!({
+                "cpu_stats": {"cpu_usage": {"total_usage": 250}, "system_cpu_usage": 1000},
+                "memory_stats": {"usage": 300 * 1024 * 1024, "stats": {"inactive_file": 100 * 1024 * 1024}}
+            })).into_response(),
+            ("GET", "/containers/run1/top") => axum::Json(json!({"Titles": ["UID", "PID", "CMD"], "Processes": [["root", "4711", "serve"], ["root", "4712", "serve"]]})).into_response(),
+            ("GET", "/containers/run1/json") => axum::Json(json!({"Id": "run1", "State": {"Running": true, "StartedAt": "2024-02-29T12:30:01.5Z"}})).into_response(),
+            ("GET", "/containers/json") if !q.contains("filters=%7B%22label") => axum::Json(json!([
+                {"Id": "run1", "Names": ["/pool-1"], "Labels": {}, "Ports": [
+                    {"IP": "127.0.0.1", "PrivatePort": 8000, "PublicPort": 8001, "Type": "tcp"},
+                    {"IP": "::1", "PrivatePort": 8000, "PublicPort": 8001, "Type": "tcp"},
+                    {"PrivatePort": 9000, "Type": "tcp"}]},
+                {"Id": "gone", "Names": ["/just-stopped"]}
+            ])).into_response(),
             ("POST", "/containers/abc/stop") => StatusCode::NO_CONTENT.into_response(),
             ("DELETE", "/containers/abc") => StatusCode::NO_CONTENT.into_response(),
             ("GET", "/containers/run/json") => {
@@ -444,4 +457,34 @@ async fn an_agent_restart_replaces_a_container_of_another_fleet_label() {
             .any(|c| c.0 == "DELETE" && c.1.starts_with("/containers/archaic-deploy-fleetb"))
     );
     assert!(calls.iter().any(|c| c.1.starts_with("/containers/create")));
+}
+
+#[tokio::test]
+async fn readings_tell_every_running_container_and_change_none() {
+    use archaic_deploy_core::ReadContainers;
+    let (d, calls) = serve().await;
+    let all = d.readings(true).await.unwrap();
+    let r = &all[0];
+    assert_eq!((r.figures.name.as_str(), r.id.as_str()), ("pool-1", "run1"));
+    assert_eq!(
+        r.figures.ports,
+        [8001],
+        "each port once, published ones only"
+    );
+    assert_eq!(
+        r.figures.ram_mib,
+        Some(200),
+        "without files the kernel can drop"
+    );
+    assert_eq!(r.figures.started_at, Some(1_709_209_801));
+    assert_eq!(r.cpu, Some((250, 1_000)));
+    assert_eq!(r.pids.as_deref(), Some(&[4711, 4712][..]));
+    // it went away between the list and the questions
+    let gone = &all[1];
+    assert_eq!(
+        (gone.figures.ram_mib, gone.cpu, &gone.pids),
+        (None, None, &None)
+    );
+    assert_eq!(d.readings(false).await.unwrap()[0].pids, None);
+    assert!(calls.lock().unwrap().iter().all(|c| c.0 == "GET"));
 }

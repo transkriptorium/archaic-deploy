@@ -1,6 +1,6 @@
 //! GPU memory and holders from NVML, loaded at runtime so the agent builds and runs without it.
 
-use archaic_deploy_core::{GpuHolder, GpuInfo, GpuSource, HostError};
+use archaic_deploy_core::{CardFigures, GpuHolder, GpuInfo, GpuSource, HostError};
 use async_trait::async_trait;
 use nvml_wrapper::enums::device::UsedGpuMemory;
 
@@ -63,6 +63,52 @@ impl NvmlApi for Nvml {
                 })
             })
             .collect()
+    }
+}
+
+/// A card and the memory each process holds of it; `None` where the driver does not say.
+pub type CardReading = (CardFigures, Vec<(u32, Option<u64>)>);
+
+/// Reads the cards for people to look at. One figure the driver refuses leaves the others.
+pub trait ReadCards: Send + Sync {
+    fn cards(&self) -> Result<Vec<CardReading>, HostError>;
+}
+
+impl ReadCards for Nvml {
+    fn cards(&self) -> Result<Vec<CardReading>, HostError> {
+        let count = self
+            .0
+            .device_count()
+            .map_err(|e| nvml_err("device count", e))?;
+        let read = |index| {
+            let Ok(dev) = self.0.device_by_index(index) else {
+                return (
+                    CardFigures {
+                        index,
+                        ..Default::default()
+                    },
+                    vec![],
+                );
+            };
+            let mem = dev.memory_info().ok();
+            let card = CardFigures {
+                index,
+                name: dev.name().ok(),
+                total_mib: mem.as_ref().map(|m| m.total / MIB),
+                free_mib: mem.as_ref().map(|m| m.free / MIB),
+                use_percent: dev.utilization_rates().ok().map(|u| u.gpu),
+                celsius: dev
+                    .temperature(nvml_wrapper::enum_wrappers::device::TemperatureSensor::Gpu)
+                    .ok(),
+            };
+            let held = dev.running_compute_processes().unwrap_or_default();
+            let held = held.into_iter().map(|p| match p.used_gpu_memory {
+                UsedGpuMemory::Used(b) => (p.pid, Some(b / MIB)),
+                UsedGpuMemory::Unavailable => (p.pid, None),
+            });
+            (card, held.collect())
+        };
+        Ok((0..count).map(read).collect())
     }
 }
 

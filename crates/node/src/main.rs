@@ -122,6 +122,9 @@ async fn go(a: Args) -> Result<(), String> {
             let mut cfg = RunCfg::new(state);
             cfg.heartbeat = std::time::Duration::from_secs(heartbeat_secs.max(1));
             cfg.pull_timeout = std::time::Duration::from_secs(pull_timeout_secs.max(1));
+            cfg.containers = Some(Arc::new(
+                DockerRuntime::connect_local().map_err(|e| e.to_string())?,
+            ));
             cfg.allow_registries = vec![registry];
             cfg.mount_roots = mount_roots.into_iter().chain(rw_roots).collect();
             run(cfg, host, Arc::new(HttpProbe::new()), Arc::new(SystemClock)).await;

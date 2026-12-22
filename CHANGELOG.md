@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- New: `GET /v1/figures` on the agent and `GET /node/v1/figures` on a node: what the machine and its running containers use, read every 10 s. The heartbeat is as before.
+- New: `archaic-deploy-agent --read-only` serves only that, and `--disk` names the folders whose disks it tells.
+- New: `archaic_deploy_agent::Sampler`, for a program that wants to know its own machine, and `AgentClient::figures`.
+
 ## 0.3.1
 
 - **A running manager no longer undoes what someone else did to its containers.** A container that was gone was started again from the declaration read at start, so `archaic-deploy stop` was undone, and a container replaced with a new spec was replaced by the old one. Now a container that runs is adopted, one that was removed was stopped by someone, and the file is read again before a start (`Manager::set_source`; the server sets it). Nodes are unchanged: their control says what runs.

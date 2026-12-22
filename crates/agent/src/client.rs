@@ -3,8 +3,8 @@
 use std::time::Duration;
 
 use archaic_deploy_core::{
-    ContainerId, ContainerRuntime, ContainerSpec, ContainerState, GpuInfo, GpuSource, HealthReport,
-    HostError, ManagedContainer, ModelEntry, Observed, Probe, ServiceKind,
+    ContainerId, ContainerRuntime, ContainerSpec, ContainerState, Figures, GpuInfo, GpuSource,
+    HealthReport, HostError, ManagedContainer, ModelEntry, Observed, Probe, ServiceKind,
 };
 use async_trait::async_trait;
 use reqwest::{Client, Method, StatusCode};
@@ -57,6 +57,13 @@ impl AgentClient {
             key: Key(key),
             http,
         }
+    }
+
+    /// What the machine and its containers use, as the agent last read it. An older agent refuses it.
+    pub async fn figures(&self) -> Result<Figures, HostError> {
+        Ok(self
+            .json(Method::GET, "v1/figures", None::<&()>, SHORT)
+            .await?)
     }
 
     async fn send(

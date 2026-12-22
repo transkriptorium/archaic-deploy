@@ -6,8 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use archaic_deploy_agent::Sampler;
 use archaic_deploy_core::types::HostName;
-use archaic_deploy_core::{Clock, Host, Probe, Timing};
+use archaic_deploy_core::{Clock, Host, Probe, ReadContainers, Timing};
 use archaic_deploy_fleet::wire::{Heartbeat, NodeEvent, RotateRequest};
 use archaic_deploy_fleet::{ALPN_NODE, Fingerprint, Identity, Limits, Pins, client_config, dial};
 use axum::http::StatusCode;
@@ -55,6 +56,8 @@ pub struct RunCfg {
     pub mount_roots: Vec<PathBuf>,
     /// The Manager's timing; `start_timeout_secs` also bounds an apply's wait for ready.
     pub timing: Timing,
+    /// Reads the containers for `GET /node/v1/figures`; without it their figures are not known.
+    pub containers: Option<Arc<dyn ReadContainers>>,
     /// How often the Manager reconciles, control or not.
     pub tick: Duration,
     /// How often an apply polls for ready.
@@ -77,6 +80,7 @@ impl RunCfg {
             backoff_max: Duration::from_secs(60),
             allow_registries: vec![],
             mount_roots: vec![],
+            containers: None,
             tick: Duration::from_secs(timing.tick_secs),
             timing,
             poll: Duration::from_secs(2),
@@ -90,6 +94,7 @@ impl RunCfg {
 pub(crate) struct Ctx {
     pub(crate) node: Arc<Node>,
     roots: Vec<PathBuf>,
+    pub(crate) figures: Arc<Sampler>,
     pub(crate) every: Duration,
     seq: AtomicU64,
     key_created: AtomicU64,
@@ -312,8 +317,14 @@ pub async fn run<H: Host + 'static>(
     let pins = Pins::new();
     pins.set(std::iter::once(control.control_fp.clone()).chain(control.control_next_fp.clone()));
     let mut me = Arc::new(me);
+    let mut figures = Sampler::new(cfg.mount_roots.clone());
+    if let Some(c) = cfg.containers {
+        figures = figures.with_containers(c);
+    }
+    let figures = Arc::new(figures);
     let ctx = Arc::new(Ctx {
         node: node.clone(),
+        figures: figures.clone(),
         roots: cfg.mount_roots.clone(),
         every: cfg.heartbeat,
         seq: AtomicU64::new(0),
@@ -376,7 +387,7 @@ pub async fn run<H: Host + 'static>(
             wait = (wait * 2).min(cfg.backoff_max);
         }
     };
-    let mut main = std::pin::pin!(async { tokio::join!(reconcile, connect) });
+    let mut main = std::pin::pin!(async { tokio::join!(reconcile, connect, figures.run()) });
     tokio::select! {
         _ = &mut main => {}
         // The control unpaired this node: its pin is gone. Keep the tunnel up a moment

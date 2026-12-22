@@ -4,7 +4,7 @@
 use std::convert::Infallible;
 use std::sync::Arc;
 
-use archaic_deploy_core::{DeploymentName, HostError, ManagerError, Status};
+use archaic_deploy_core::{DeploymentName, Figures, HostError, ManagerError, Status};
 use archaic_deploy_fleet::wire::{Leases, NodeApply, RotateRequest};
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{Path, Query, State};
@@ -76,6 +76,7 @@ fn name(raw: String) -> Result<DeploymentName, Fail> {
 pub(crate) fn router(ctx: Arc<Ctx>) -> Router {
     Router::new()
         .route("/node/v1/events", get(events))
+        .route("/node/v1/figures", get(figures))
         .route("/node/v1/desired", put(desired))
         .route("/node/v1/leases", put(leases))
         .route("/node/v1/deployments/{name}/start", post(start))
@@ -131,6 +132,19 @@ async fn events(State(ctx): State<Arc<Ctx>>) -> impl IntoResponse {
     });
     let s = futures_util::stream::select(beats, applies).map(|e| Ok::<_, Infallible>(e.sse()));
     Sse::new(s).keep_alive(KeepAlive::default())
+}
+
+/// What the machine and its containers use, as last read. Apart from the heartbeat: a control that does not know a
+/// field of that refuses it whole.
+async fn figures(State(ctx): State<Arc<Ctx>>) -> Result<Json<Figures>, Fail> {
+    let none = || {
+        Fail(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "not_read",
+            "nothing read yet".into(),
+        )
+    };
+    ctx.figures.latest().map(Json).ok_or_else(none)
 }
 
 async fn desired(State(ctx): State<Arc<Ctx>>, Json(a): Json<NodeApply>) -> Response {

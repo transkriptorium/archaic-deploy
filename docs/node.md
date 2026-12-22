@@ -94,6 +94,10 @@ WantedBy=multi-user.target
 
 `docker run` without `-d` exits with the node's exit code, so `RestartPreventExitStatus=3` sees it. A node run from the binary takes the same unit with `ExecStart=/usr/local/bin/archaic-deploy-node run ...` and no `ExecStop`.
 
+## What a node tells
+
+The heartbeat names this fleet's containers only. `GET /node/v1/figures`, which only the paired control can ask, tells more: the machine's operating system, processor, RAM, disks and cards, and for every running container of the machine its name, published ports, RAM, processor and card memory, so that people can see what the machine is busy with. See "Figures" in the README.
+
 ## Unpair
 
 ```

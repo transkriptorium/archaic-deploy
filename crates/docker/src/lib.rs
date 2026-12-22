@@ -4,8 +4,9 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use archaic_deploy_core::{
-    ContainerId, ContainerRuntime, ContainerSpec, ContainerState, DeploymentName, HostError,
-    LABEL_DEPLOYMENT, LABEL_FLEET, ManagedContainer,
+    ContainerFigures, ContainerId, ContainerReading, ContainerRuntime, ContainerSpec,
+    ContainerState, DeploymentName, HostError, LABEL_DEPLOYMENT, LABEL_FLEET, ManagedContainer,
+    ReadContainers,
 };
 use async_trait::async_trait;
 use bollard::{
@@ -18,7 +19,8 @@ use bollard::{
     },
     query_parameters::{
         CreateContainerOptionsBuilder, CreateImageOptionsBuilder, ListContainersOptionsBuilder,
-        LogsOptionsBuilder, RemoveContainerOptionsBuilder, StopContainerOptionsBuilder,
+        LogsOptionsBuilder, RemoveContainerOptionsBuilder, StatsOptionsBuilder,
+        StopContainerOptionsBuilder,
     },
 };
 use futures_util::StreamExt;
@@ -46,6 +48,17 @@ fn host_err(e: Error) -> HostError {
         | Error::HttpClientError { .. } => HostError::Unreachable(e.to_string()),
         e => HostError::Other(e.to_string()),
     }
+}
+
+/// Unix seconds of Docker's UTC time, `2026-01-31T12:00:00.123Z`; its "never" is before 1970.
+fn unix(at: &str) -> Option<u64> {
+    let n = |from: usize, to: usize| at.get(from..to)?.parse::<i64>().ok();
+    let (y, m, d) = (n(0, 4)?, n(5, 7)?, n(8, 10)?);
+    // the year from March on, so that the leap day is its last
+    let (y, m) = if m > 2 { (y, m - 3) } else { (y - 1, m + 9) };
+    let days = 365 * y + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + d - 1 - 719_468;
+    let secs = n(11, 13)? * 3_600 + n(14, 16)? * 60 + n(17, 19)?;
+    u64::try_from(days * 86_400 + secs).ok()
 }
 
 fn is_404(e: &Error) -> bool {
@@ -152,6 +165,94 @@ impl DockerRuntime {
             Err(e) if !is_404(&e) => Err(host_err(e)),
             _ => Ok(()),
         }
+    }
+}
+
+impl DockerRuntime {
+    async fn reading(
+        &self,
+        c: bollard::models::ContainerSummary,
+        pids: bool,
+    ) -> Option<ContainerReading> {
+        let id = c.id?;
+        let mut figures = ContainerFigures {
+            name: c
+                .names
+                .iter()
+                .flatten()
+                .next()
+                .map(|n| n.trim_start_matches('/').to_string())
+                .unwrap_or_default(),
+            deployment: c.labels.and_then(|mut l| l.remove(LABEL_DEPLOYMENT)),
+            ports: c
+                .ports
+                .iter()
+                .flatten()
+                .filter_map(|p| p.public_port)
+                .collect(),
+            ..Default::default()
+        };
+        // one port on IPv4 and IPv6 is listed twice
+        figures.ports.sort_unstable();
+        figures.ports.dedup();
+        let once = StatsOptionsBuilder::new()
+            .stream(false)
+            .one_shot(true)
+            .build();
+        let stats = async {
+            let mut s = std::pin::pin!(self.docker.stats(&id, Some(once)));
+            s.next().await?.ok()
+        };
+        let top = async {
+            if !pids {
+                return None;
+            }
+            let t = self.docker.top_processes(&id, None).await.ok()?;
+            let col = t.titles?.iter().position(|t| t == "PID")?;
+            let of = |row: &Vec<String>| row.get(col)?.parse().ok();
+            Some(t.processes?.iter().filter_map(of).collect())
+        };
+        let started = async {
+            let c = self.docker.inspect_container(&id, None).await.ok()?;
+            unix(&c.state?.started_at?)
+        };
+        let (stats, pids, started_at) = tokio::join!(stats, top, started);
+        figures.started_at = started_at;
+        let mut cpu = None;
+        if let Some(s) = stats {
+            figures.ram_mib = s.memory_stats.and_then(|m| {
+                // files the kernel keeps and can drop are not the program's; as `docker stats` counts
+                let kept = m.stats.as_ref().and_then(|s| {
+                    s.get("inactive_file")
+                        .or_else(|| s.get("total_inactive_file"))
+                });
+                Some(m.usage?.saturating_sub(kept.copied().unwrap_or(0)) / (1024 * 1024))
+            });
+            cpu = s
+                .cpu_stats
+                .and_then(|c| Some((c.cpu_usage?.total_usage?, c.system_cpu_usage?)));
+        }
+        Some(ContainerReading {
+            id,
+            figures,
+            cpu,
+            pids,
+        })
+    }
+}
+
+#[async_trait]
+impl ReadContainers for DockerRuntime {
+    async fn readings(&self, pids: bool) -> Result<Vec<ContainerReading>, HostError> {
+        // running ones only
+        let listed = self
+            .docker
+            .list_containers(None::<bollard::query_parameters::ListContainersOptions>)
+            .await
+            .map_err(host_err)?;
+        let all = listed.into_iter().map(|c| self.reading(c, pids));
+        let read = futures_util::future::join_all(all).await;
+        Ok(read.into_iter().flatten().collect())
     }
 }
 
@@ -353,4 +454,23 @@ fn is_not_modified(e: &Error) -> bool {
             ..
         }
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unix;
+
+    #[test]
+    fn dockers_time_is_read_as_unix_seconds() {
+        for (at, want) in [
+            ("1970-01-01T00:00:00Z", Some(0)),
+            ("2024-02-29T12:30:01.5Z", Some(1_709_209_801)),
+            ("2026-12-31T23:59:59.999999999Z", Some(1_798_761_599)),
+            // never started
+            ("0001-01-01T00:00:00Z", None),
+            ("soon", None),
+        ] {
+            assert_eq!(unix(at), want, "{at}");
+        }
+    }
 }
