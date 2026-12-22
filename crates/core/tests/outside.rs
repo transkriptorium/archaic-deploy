@@ -423,7 +423,9 @@ async fn the_idle_timer_leaves_what_someone_else_started() {
             .run_outside("bench", &one("org/a", seqs, IDLE).deployments[0]);
         r.hour().await;
         assert_eq!(r.host.running("qwen"), ["bench"], "{seqs}");
-        assert_eq!((r.st().state, r.started()), (State::Ready, 1));
+        assert!(!r.st().ours);
+        assert!(r.mgr.stop(&n("qwen")).await.unwrap().ours, "none is left");
+        assert_eq!(r.started(), 1);
     }
 }
 
@@ -473,6 +475,7 @@ async fn our_own_container_stays_ours_over_an_edit_and_a_restart() {
         r.mgr.reconcile().await;
     }
     assert_eq!((r.st().state, r.started()), (State::Ready, 1));
+    assert!(r.st().ours);
     r.silent();
     for _ in 0..45 {
         r.clock.advance(15);
@@ -688,4 +691,57 @@ async fn one_the_file_no_longer_has_is_not_startable() {
     r.write(&f);
     r.mgr.reconcile().await;
     assert!(matches!(r.mgr.resolve(&vllm()), Resolution::Startable(_)));
+}
+
+/// Someone runs a stopped one, and it is stopped again before a pass saw it.
+#[tokio::test]
+async fn a_stop_looks_for_what_runs_first() {
+    let f = one("org/a", 8, "always_on");
+    let r = rig(&f, "org/a").await;
+    r.mgr.stop(&n("qwen")).await.unwrap();
+    r.host.run_outside("theirs", &f.deployments[0]);
+    r.mgr.stop(&n("qwen")).await.unwrap();
+    assert!(r.host.running("qwen").is_empty());
+    r.hour().await;
+    assert_eq!((r.st().state, r.st().held), (State::Stopped, true));
+    // what runs there is not known: no stop is promised
+    r.host.set_down(true);
+    r.mgr.stop(&n("qwen")).await.unwrap_err();
+    assert!(r.st().held, "as it was");
+}
+
+/// The host takes longer than the restart delay to remove the container.
+#[tokio::test]
+async fn a_slow_stop_is_not_taken_for_a_crash() {
+    for fails in [false, true] {
+        let r = rig(&one("org/a", 8, "always_on"), "org/a").await;
+        let gate = Arc::new(tokio::sync::Notify::new());
+        r.host.set_stop_gate(gate.clone());
+        r.host.set_stop_fails(fails);
+        let m = r.mgr.clone();
+        let stop = tokio::spawn(async move { m.stop(&n("qwen")).await });
+        while !r.host.calls().iter().any(|c| c.starts_with("stop")) {
+            tokio::task::yield_now().await;
+        }
+        for _ in 0..3 {
+            r.clock.advance(15);
+            // a restart would wait at the gate as well
+            tokio::select! {
+                () = r.mgr.reconcile() => {}
+                () = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+            }
+        }
+        assert_eq!(r.started(), 1);
+        gate.notify_one();
+        assert_eq!(stop.await.unwrap().is_err(), fails);
+        assert_eq!(r.st().held, !fails);
+        assert_eq!(
+            r.host
+                .calls()
+                .iter()
+                .filter(|c| c.starts_with("stop"))
+                .count(),
+            1
+        );
+    }
 }

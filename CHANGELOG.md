@@ -6,6 +6,7 @@
 - **Only its own containers are stopped or replaced without being asked**: those with the label `archaic-deploy.started-by` and its name (`Manager::set_owner`; the server sets it). Any other is served when it answers, and else left running with the reason in `last_failure`. This is new for the idle timer, a hang and a mismatch. Containers from before this version count as someone else's until they are started anew.
 - `start` fails when the declaration in the file can't be used. A restart after a crash uses the last good one and says so in `last_failure`.
 - `Status.held`: stopped by someone, not by the idle timer. No call starts it, also when it is `on_demand` (before, the next call did). `stop` works from every state. `Manager::{set_held, held}` carry it over a restart; when it is not known what was stopped, nothing is started.
+- `Status.ours`: false for a container this program did not start.
 - `Manager::wake` starts a deployment for a call. `build_manager_with` builds a manager for a process that stays.
 - `archaic-deploy-agent --version`.
 

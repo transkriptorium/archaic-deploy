@@ -48,6 +48,14 @@ pub struct Status {
     /// Stopped by someone, not by the idle timer: nothing but a start, or a container found running, ends it.
     #[serde(default)]
     pub held: bool,
+    /// False for a container that this program did not start: it is never stopped or restarted unasked.
+    #[serde(default = "yes")]
+    pub ours: bool,
+}
+
+/// An older peer does not say, and stops what it runs.
+fn yes() -> bool {
+    true
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -160,6 +168,7 @@ impl Entry {
             host: self.d.placement.host.clone(),
             leases: self.leases,
             held: self.held,
+            ours: self.ours || self.container.is_none(),
         }
     }
 
@@ -854,9 +863,21 @@ impl Manager {
     }
 
     async fn stop_with(&self, name: &DeploymentName, held: bool) -> Result<Status, ManagerError> {
-        let (host, cid) = self.with(name, |e| (e.on.clone(), e.container.clone()))?;
-        if let Some(id) = &cid {
-            self.host(&host)?.stop(id).await?;
+        if held {
+            // one that someone started since the last pass
+            self.look(Some(name)).await?;
+        }
+        // Held from here on: a pass that sees the container exit does not take it for a crash.
+        let (host, cid, before) = self.with(name, |e| {
+            let before = std::mem::replace(&mut e.held, held);
+            (e.on.clone(), e.container.clone(), before)
+        })?;
+        if let Some(id) = &cid
+            && let Err(e) = self.host(&host)?.stop(id).await
+        {
+            // unless it was removed all the same, which is a stop
+            self.with(name, |x| x.held = x.state == State::Stopped || before)?;
+            return Err(e.into());
         }
         self.with(name, |e| {
             if e.state != State::Stopped {

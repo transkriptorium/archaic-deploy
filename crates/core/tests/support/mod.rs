@@ -27,6 +27,7 @@ struct HostInner {
     down: bool,
     stop_fails: bool,
     start_gate: Option<std::sync::Arc<tokio::sync::Notify>>,
+    stop_gate: Option<std::sync::Arc<tokio::sync::Notify>>,
 }
 
 #[derive(Default)]
@@ -112,6 +113,10 @@ impl FakeHost {
     pub fn set_start_gate(&self, gate: Option<std::sync::Arc<tokio::sync::Notify>>) {
         self.0.lock().unwrap().start_gate = gate;
     }
+    /// `stop` leaves the container exited, waits for `notify_one`, then removes it (or fails).
+    pub fn set_stop_gate(&self, gate: std::sync::Arc<tokio::sync::Notify>) {
+        self.0.lock().unwrap().stop_gate = Some(gate);
+    }
     pub fn set_stop_fails(&self, fails: bool) {
         self.0.lock().unwrap().stop_fails = fails;
     }
@@ -156,8 +161,16 @@ impl ContainerRuntime for FakeHost {
         Ok(id)
     }
     async fn stop(&self, id: &ContainerId) -> Result<(), HostError> {
+        let gate = {
+            let mut g = self.0.lock().unwrap();
+            g.calls.push(format!("stop {}", id.0));
+            g.stop_gate.clone()
+        };
+        if let Some(gate) = gate {
+            self.set_container_state(&id.0, ContainerState::Exited { code: 0 });
+            gate.notified().await;
+        }
         let mut g = self.0.lock().unwrap();
-        g.calls.push(format!("stop {}", id.0));
         if g.stop_fails {
             return Err(HostError::Other("stop refused".into()));
         }
