@@ -136,7 +136,8 @@ pub fn resolve(need: &Need, candidates: &[Candidate]) -> Resolution {
     let startable = hits.iter().find(|c| {
         c.deployment.policy.kind == PolicyKind::OnDemand
             && match c.status.state {
-                State::Pending | State::Stopped => true,
+                State::Pending => true,
+                State::Stopped => !c.status.held,
                 State::Failed => !c.mismatched,
                 _ => false,
             }

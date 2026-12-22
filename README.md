@@ -2,7 +2,7 @@
 
 Starts, configures and watches the model servers that archaic-recipes need: a vLLM server, a layout detector, PERO text recognition and an optional table-structure service. You declare them in one YAML file; archaic-deploy checks that they fit on the GPU, starts them as containers, waits until they answer, restarts the ones that die and stops the idle ones.
 
-Version 0.3.0. Licence: PolyForm Noncommercial 1.0.0, see [Licence](#licence).
+Version 0.3.1. Licence: PolyForm Noncommercial 1.0.0, see [Licence](#licence).
 
 ## Quick start
 
@@ -87,7 +87,7 @@ A deployment runs on a host. `kind: local` means the Docker daemon of the machin
 A deployment is `ready` only when it really answers, not when its container is up:
 
 - Every service: `GET /health` returns success.
-- vLLM: `GET /v1/models` also lists the declared model, and its `max_model_len` is at least the declared one. A different model or a shorter context is a mismatch: the container is stopped and the deployment fails with the reason. A mismatch is not retried automatically, because each retry would load the model again.
+- vLLM: `GET /v1/models` also lists the declared model, and its `max_model_len` is at least the declared one. A different model or a shorter context is a mismatch: a container the server started is stopped, any other is left running, and the deployment fails with the reason. A mismatch is not retried automatically, because each retry would load the model again.
 - Other services that report a model name must report the declared one.
 
 States: `pending`, `starting` (container up, no health yet), `loading` (health up, model not listed yet), `ready`, `failed`, `stopped`. A deployment that is not ready after `start_timeout` (20 minutes) fails. A ready one whose `/health` fails for 10 minutes is restarted. `always_on` deployments that fail are restarted after 10 seconds, up to 5 times, then left `failed` with `gave up after 5 restarts` and the last reason. A `stopped` deployment (stopped by hand or by idle stop) is never restarted by the loop.
@@ -106,7 +106,10 @@ States: `pending`, `starting` (container up, no health yet), `loading` (health u
 
 - Readiness treats a missing `max_model_len` in `/v1/models` as ready (older vLLM versions do not report it).
 - `local` hosts need NVML and Docker on the machine running the command or server; v1 targets GPU hosts.
-- Adoption of a running container matches by label only. If the file changed while the server was down, a non-vLLM service keeps running with its old settings until you `stop` and start it by hand.
+- **Whose container it is.** The server puts its name on every container it starts (label `archaic-deploy.started-by`). Only those does it ever stop or replace on its own: by the idle timer, after a hang, after a mismatch. Any other container with the deployment label is adopted, served while it answers as declared, and otherwise left running with the reason in `last_failure`; it is served again when it answers. Containers started by the `archaic-deploy` command, or before 0.3.1, are such ones until the server starts them anew: they are not restarted after a hang. `ours` in the status is false for them. Two servers that share a host must not share a deployment name: they would take each other's containers. An agent before 0.1.2 does not report labels, so after a restart of the server all its containers are.
+- **Changes from outside.** Someone may change containers beside a running server. One they replaced, on another host too, is adopted at the next pass. One they removed was stopped by them. A crash leaves its container behind and is restarted; so is one stopped with `docker stop` and not removed.
+- **The file** is read again before a start; an edit alone restarts nothing, and a new entry needs a restart of the server. A `start` fails when the declaration can't be used. A restart after a crash then uses the last good one and says so in `last_failure`. An entry that is no longer in the file is not started.
+- A deployment someone stopped (`Status.held`) starts again only through `start`, `up`, or a container found running; no call starts it, `on_demand` or not. One stopped by its idle timer starts with the next call. The server does not remember it over its own restart; an embedding program can (`Manager::set_held`).
 - The HTTP resolve (`POST /v1/needs/resolve`) takes no lease, so `idle_stop` can stop the deployment right after the answer. In-process callers should use `Manager::ensure_leased`.
 - Commands other than `up` and the server only adopt running containers; they never start one.
 

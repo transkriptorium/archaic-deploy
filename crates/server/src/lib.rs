@@ -15,8 +15,8 @@ use archaic_deploy_agent::{
     nvml::{Nvml, NvmlGpus},
 };
 use archaic_deploy_core::{
-    CombinedHost, DeploymentsFile, Host, HostName, HostSpec, Manager, ManagerError, SystemClock,
-    Timing,
+    CombinedHost, DeploymentsFile, Held, Host, HostName, HostSpec, Manager, ManagerError, Source,
+    SystemClock, Timing,
 };
 use archaic_deploy_docker::DockerRuntime;
 
@@ -77,14 +77,40 @@ pub async fn build_manager(
     env: &dyn Fn(&str) -> Option<String>,
     launch: bool,
 ) -> Result<(Arc<Manager>, Option<ManagerError>), BuildError> {
+    build_manager_with(file, env, launch, None).await
+}
+
+/// What a process that stays gives its manager.
+pub struct Resident {
+    /// `Manager::set_owner`.
+    pub owner: &'static str,
+    /// `Manager::set_source`.
+    pub source: Arc<Source>,
+    /// `Manager::set_held`.
+    pub held: Held,
+}
+
+/// `build_manager` for a process that stays.
+pub async fn build_manager_with(
+    file: &DeploymentsFile,
+    env: &dyn Fn(&str) -> Option<String>,
+    launch: bool,
+    resident: Option<Resident>,
+) -> Result<(Arc<Manager>, Option<ManagerError>), BuildError> {
     let hosts = build_hosts(&file.hosts, env)?;
-    let manager = Arc::new(Manager::new(
+    let mut manager = Manager::new(
         hosts,
         file.hosts.clone(),
         Arc::new(HttpProbe::new()),
         Arc::new(SystemClock),
         Timing::default(),
-    ));
+    );
+    if let Some(r) = resident {
+        manager.set_owner(r.owner);
+        manager.set_source(r.source);
+        manager.set_held(r.held);
+    }
+    let manager = Arc::new(manager);
     manager.set_launch(launch);
     manager.set_fleet(file.fleet.clone());
     let applied = if launch {

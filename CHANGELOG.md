@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.1
+
+- **A running manager no longer undoes what someone else did to its containers.** A container that was gone was started again from the declaration read at start, so `archaic-deploy stop` was undone, and a container replaced with a new spec was replaced by the old one. Now a container that runs is adopted, one that was removed was stopped by someone, and the file is read again before a start (`Manager::set_source`; the server sets it). Nodes are unchanged: their control says what runs.
+- **Only its own containers are stopped or replaced without being asked**: those with the label `archaic-deploy.started-by` and its name (`Manager::set_owner`; the server sets it). Any other is served when it answers, and else left running with the reason in `last_failure`. This is new for the idle timer, a hang and a mismatch. Containers from before this version count as someone else's until they are started anew.
+- `start` fails when the declaration in the file can't be used. A restart after a crash uses the last good one and says so in `last_failure`.
+- `Status.held`: stopped by someone, not by the idle timer. No call starts it, also when it is `on_demand` (before, the next call did). `stop` works from every state. `Manager::{set_held, held}` carry it over a restart; when it is not known what was stopped, nothing is started.
+- `Status.ours`: false for a container this program did not start.
+- `Manager::wake` starts a deployment for a call. `build_manager_with` builds a manager for a process that stays.
+- `archaic-deploy-agent --version`.
+
 ## 0.3.0
 
 - `archaic-deploy-fleet`, the protocol between a control and its nodes: an Ed25519 key per side (fingerprint `sha256:` of the SubjectPublicKeyInfo), the one-time pairing bundle, pinned-key TLS 1.3 with no CA and no resumption, one listener that tells pairing from node connections by ALPN, and the tunnel the node dials (an HTTP/1.1 upgrade to HTTP/2 with the roles reversed) with its wire bodies.

@@ -27,6 +27,7 @@ struct HostInner {
     down: bool,
     stop_fails: bool,
     start_gate: Option<std::sync::Arc<tokio::sync::Notify>>,
+    stop_gate: Option<std::sync::Arc<tokio::sync::Notify>>,
 }
 
 #[derive(Default)]
@@ -50,6 +51,42 @@ impl FakeHost {
             port: None,
             port_ip: None,
         });
+    }
+    /// What `archaic-deploy` leaves for `d` when someone else runs it: a new container in the place of any other.
+    pub fn run_outside(&self, id: &str, d: &Deployment) {
+        let spec = container_spec(d, None).unwrap();
+        let mut g = self.0.lock().unwrap();
+        g.containers.retain(|c| c.deployment != d.name);
+        g.containers.push(ManagedContainer {
+            name: spec.name,
+            id: ContainerId(id.into()),
+            deployment: d.name.clone(),
+            state: ContainerState::Running,
+            labels: spec.labels,
+            image: spec.image,
+            port: None,
+            port_ip: None,
+        });
+    }
+    /// Someone else removes the container of `deployment`.
+    pub fn remove_outside(&self, deployment: &str) {
+        let name = DeploymentName::try_new(deployment).unwrap();
+        self.0
+            .lock()
+            .unwrap()
+            .containers
+            .retain(|c| c.deployment != name);
+    }
+    /// The running containers of `deployment`.
+    pub fn running(&self, deployment: &str) -> Vec<String> {
+        let name = DeploymentName::try_new(deployment).unwrap();
+        let g = self.0.lock().unwrap();
+        let of = |c: &&ManagedContainer| c.deployment == name && c.state == ContainerState::Running;
+        g.containers
+            .iter()
+            .filter(of)
+            .map(|c| c.id.0.clone())
+            .collect()
     }
     pub fn set_container_state(&self, id: &str, state: ContainerState) {
         for c in &mut self.0.lock().unwrap().containers {
@@ -76,6 +113,10 @@ impl FakeHost {
     pub fn set_start_gate(&self, gate: Option<std::sync::Arc<tokio::sync::Notify>>) {
         self.0.lock().unwrap().start_gate = gate;
     }
+    /// `stop` leaves the container exited, waits for `notify_one`, then removes it (or fails).
+    pub fn set_stop_gate(&self, gate: std::sync::Arc<tokio::sync::Notify>) {
+        self.0.lock().unwrap().stop_gate = Some(gate);
+    }
     pub fn set_stop_fails(&self, fails: bool) {
         self.0.lock().unwrap().stop_fails = fails;
     }
@@ -99,7 +140,9 @@ impl ContainerRuntime for FakeHost {
             g.started.push(spec.clone());
             let dep = &spec.labels[LABEL_DEPLOYMENT];
             let id = ContainerId(format!("c-{dep}"));
-            g.containers.retain(|c| c.id != id);
+            // as Docker: the container of that name is replaced
+            g.containers
+                .retain(|c| c.id != id && c.deployment.as_ref() as &str != dep.as_str());
             g.containers.push(ManagedContainer {
                 name: String::new(),
                 id: id.clone(),
@@ -118,8 +161,16 @@ impl ContainerRuntime for FakeHost {
         Ok(id)
     }
     async fn stop(&self, id: &ContainerId) -> Result<(), HostError> {
+        let gate = {
+            let mut g = self.0.lock().unwrap();
+            g.calls.push(format!("stop {}", id.0));
+            g.stop_gate.clone()
+        };
+        if let Some(gate) = gate {
+            self.set_container_state(&id.0, ContainerState::Exited { code: 0 });
+            gate.notified().await;
+        }
         let mut g = self.0.lock().unwrap();
-        g.calls.push(format!("stop {}", id.0));
         if g.stop_fails {
             return Err(HostError::Other("stop refused".into()));
         }

@@ -212,13 +212,15 @@ async fn fit_refusal_names_the_holder_and_starts_nothing() {
 }
 
 #[tokio::test]
-async fn container_vanishing_marks_failed() {
+async fn a_container_someone_removed_stays_away() {
     let r = rig();
     r.mgr.deploy(dep("qwen", 8300, "here")).await.unwrap();
     r.host
         .set_container_state("c-qwen", ContainerState::Missing);
     r.mgr.reconcile().await;
-    assert_eq!(state(&r, "qwen"), State::Failed);
+    let s = r.mgr.status(&n("qwen")).unwrap();
+    assert_eq!((s.state, s.held), (State::Stopped, true));
+    assert!(s.last_failure.unwrap().contains("removed by someone else"));
 }
 
 #[tokio::test]
@@ -356,10 +358,8 @@ async fn stop_then_start_again() {
     let r = rig();
     r.mgr.deploy(dep("qwen", 8300, "here")).await.unwrap();
     assert_eq!(r.mgr.stop(&n("qwen")).await.unwrap().state, State::Stopped);
-    assert!(matches!(
-        r.mgr.stop(&n("qwen")).await,
-        Err(ManagerError::BadState(..))
-    ));
+    // again: it is what was asked for
+    assert_eq!(r.mgr.stop(&n("qwen")).await.unwrap().state, State::Stopped);
     let st = r.mgr.start(&n("qwen")).await.unwrap();
     assert_eq!(st.state, State::Starting);
     assert_eq!(st.restarts, 1);

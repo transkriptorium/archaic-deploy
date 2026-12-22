@@ -10,6 +10,7 @@ use archaic_deploy_docker::DockerRuntime;
 use clap::Parser;
 
 #[derive(Parser)]
+#[command(version)]
 struct Args {
     /// Private address to listen on (loopback, 10/8, 172.16/12, 192.168/16 or fc00::/7).
     #[arg(long)]
