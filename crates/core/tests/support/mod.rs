@@ -51,6 +51,42 @@ impl FakeHost {
             port_ip: None,
         });
     }
+    /// What `archaic-deploy` leaves for `d` when someone else runs it: a new container in the place of any other.
+    pub fn run_outside(&self, id: &str, d: &Deployment) {
+        let spec = container_spec(d, None).unwrap();
+        let mut g = self.0.lock().unwrap();
+        g.containers.retain(|c| c.deployment != d.name);
+        g.containers.push(ManagedContainer {
+            name: spec.name,
+            id: ContainerId(id.into()),
+            deployment: d.name.clone(),
+            state: ContainerState::Running,
+            labels: spec.labels,
+            image: spec.image,
+            port: None,
+            port_ip: None,
+        });
+    }
+    /// Someone else removes the container of `deployment`.
+    pub fn remove_outside(&self, deployment: &str) {
+        let name = DeploymentName::try_new(deployment).unwrap();
+        self.0
+            .lock()
+            .unwrap()
+            .containers
+            .retain(|c| c.deployment != name);
+    }
+    /// The running containers of `deployment`.
+    pub fn running(&self, deployment: &str) -> Vec<String> {
+        let name = DeploymentName::try_new(deployment).unwrap();
+        let g = self.0.lock().unwrap();
+        let of = |c: &&ManagedContainer| c.deployment == name && c.state == ContainerState::Running;
+        g.containers
+            .iter()
+            .filter(of)
+            .map(|c| c.id.0.clone())
+            .collect()
+    }
     pub fn set_container_state(&self, id: &str, state: ContainerState) {
         for c in &mut self.0.lock().unwrap().containers {
             if c.id.0 == id {
@@ -99,7 +135,9 @@ impl ContainerRuntime for FakeHost {
             g.started.push(spec.clone());
             let dep = &spec.labels[LABEL_DEPLOYMENT];
             let id = ContainerId(format!("c-{dep}"));
-            g.containers.retain(|c| c.id != id);
+            // as Docker: the container of that name is replaced
+            g.containers
+                .retain(|c| c.id != id && c.deployment.as_ref() as &str != dep.as_str());
             g.containers.push(ManagedContainer {
                 name: String::new(),
                 id: id.clone(),

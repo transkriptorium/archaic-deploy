@@ -107,11 +107,24 @@ fn need(model: Option<&str>, ctx: Option<u32>) -> Need {
 
 const WAIT: Duration = Duration::from_secs(600);
 
+/// `qwen` on demand, stopped by its idle timer: the next call may start it, unlike one that someone stopped.
+async fn idle(r: &Rig) {
+    let policy = "{kind: on_demand, idle_stop_minutes: 1}";
+    r.mgr.deploy(dep("qwen", 8300, policy)).await.unwrap();
+    up(r);
+    for _ in 0..3 {
+        r.mgr.reconcile().await;
+    }
+    r.clock.advance(60);
+    r.mgr.reconcile().await;
+    assert_eq!((st(r).state, st(r).held), (State::Stopped, false));
+    r.probe.set(URL, Observed::default());
+}
+
 #[tokio::test(start_paused = true)]
 async fn on_demand_stopped_is_startable_and_ensure_starts_it() {
     let r = rig();
-    r.mgr.deploy(dep("qwen", 8300, "on_demand")).await.unwrap();
-    r.mgr.stop(&n("qwen")).await.unwrap();
+    idle(&r).await;
     let want = need(Some(MODEL), Some(40000));
     assert_eq!(r.mgr.resolve(&want), Resolution::Startable(n("qwen")));
     up(&r);
@@ -283,8 +296,7 @@ fn mismatching(r: &Rig) {
 #[tokio::test(start_paused = true)]
 async fn concurrent_ensures_start_once_and_both_succeed() {
     let r = rig();
-    r.mgr.deploy(dep("qwen", 8300, "on_demand")).await.unwrap();
-    r.mgr.stop(&n("qwen")).await.unwrap();
+    idle(&r).await;
     up(&r);
     let gate = Arc::new(tokio::sync::Notify::new());
     r.host.set_start_gate(Some(gate.clone()));
@@ -357,8 +369,7 @@ async fn ensure_never_starts_a_gave_up_always_on() {
 #[tokio::test(start_paused = true)]
 async fn fit_refusal_is_an_error_not_a_wait() {
     let r = rig();
-    r.mgr.deploy(dep("qwen", 8300, "on_demand")).await.unwrap();
-    r.mgr.stop(&n("qwen")).await.unwrap();
+    idle(&r).await;
     r.host.set_gpus(vec![GpuInfo {
         index: 0,
         total_mib: 24000,
@@ -391,8 +402,7 @@ async fn ensure_leased_on_a_ready_one_holds_it_up() {
 #[tokio::test(start_paused = true)]
 async fn host_launch_failure_is_reported_to_every_caller_at_once() {
     let r = rig();
-    r.mgr.deploy(dep("qwen", 8300, "on_demand")).await.unwrap();
-    r.mgr.stop(&n("qwen")).await.unwrap();
+    idle(&r).await;
     r.host.set_down(true);
     let want = need(None, None);
     let t0 = tokio::time::Instant::now();

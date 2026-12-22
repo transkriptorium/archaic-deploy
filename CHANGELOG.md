@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **A running manager no longer undoes what someone else did to its containers.** A container that is gone was started again from the declaration read at start, so `archaic-deploy stop` was undone, and a container replaced with a new spec was replaced by the old one. Now a container that runs is adopted; one that was removed counts as stopped by someone; and `Manager::set_source` (the server sets it) reads the file again before a start or an adoption. Nodes are unchanged: a missing container there is started again, because their control says what runs.
+- `Status.held`: stopped by someone, not by the idle timer. No call starts it, also when it is `on_demand` (before, the next call did). `Manager::set_held` and `build_manager_with` carry it over a restart.
+- An adopted container that serves another model or a shorter context than declared is refused and left running; it was stopped. One started here is still stopped.
+- `archaic-deploy-agent --version`.
+
 ## 0.3.0
 
 - `archaic-deploy-fleet`, the protocol between a control and its nodes: an Ed25519 key per side (fingerprint `sha256:` of the SubjectPublicKeyInfo), the one-time pairing bundle, pinned-key TLS 1.3 with no CA and no resumption, one listener that tells pairing from node connections by ALPN, and the tunnel the node dials (an HTTP/1.1 upgrade to HTTP/2 with the roles reversed) with its wire bodies.

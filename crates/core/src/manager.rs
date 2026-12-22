@@ -1,6 +1,6 @@
 //! The lifecycle: deploy, reconcile, stop, logs, and adoption of running containers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -45,6 +45,9 @@ pub struct Status {
     pub host: HostName,
     #[serde(default)]
     pub leases: u32,
+    /// Stopped by someone, not by the idle timer: nothing but a start, or a container found running, ends it.
+    #[serde(default)]
+    pub held: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -91,6 +94,13 @@ struct Entry {
     launching: bool,
     /// The last failure was a model mismatch.
     mismatched: bool,
+    /// See `Status::held`.
+    held: bool,
+    /// The container was found running, not started here: when it does not answer as declared it is left alone.
+    adopted: bool,
+    /// An adopted container labelled with another declaration's hash: only someone's `stop`, `start` or `deploy`
+    /// ends it.
+    outside: bool,
 }
 
 impl Entry {
@@ -112,6 +122,9 @@ impl Entry {
             generation,
             launching: false,
             mismatched: false,
+            held: false,
+            adopted: false,
+            outside: false,
         }
     }
 
@@ -140,7 +153,30 @@ impl Entry {
             restarts: self.restarts,
             host: self.d.placement.host.clone(),
             leases: self.leases,
+            held: self.held,
         }
+    }
+
+    /// The declaration's own hash, as `launch` would label its container.
+    fn hash(&self) -> Option<String> {
+        let s = container_spec(&self.d, None).ok()?;
+        s.labels.get(LABEL_SPEC_HASH).cloned()
+    }
+
+    /// Takes a container found running, whatever ended the last one.
+    fn take(&mut self, c: &ManagedContainer, now: u64) {
+        self.state = State::Starting;
+        self.adopted = true;
+        let label = c.labels.get(LABEL_SPEC_HASH);
+        self.outside = label.is_some() && label != self.hash().as_ref();
+        self.container = Some(c.id.clone());
+        self.started_at = Some(now);
+        self.since = now;
+        self.last_failure = None;
+        self.retry_at = None;
+        self.was_ready = false;
+        self.mismatched = false;
+        self.held = false;
     }
 }
 
@@ -181,6 +217,9 @@ impl Drop for Lease {
     }
 }
 
+/// Reads the declarations as they are now; `None` when they can't be read.
+pub type Source = dyn Fn() -> Option<DeploymentsFile> + Send + Sync;
+
 pub struct Manager {
     hosts: BTreeMap<HostName, Arc<dyn Host>>,
     specs: BTreeMap<HostName, HostSpec>,
@@ -197,6 +236,9 @@ pub struct Manager {
     launch_policy: std::sync::atomic::AtomicBool,
     /// Adopt only a container whose spec-hash label matches its declaration (the node).
     adopt_by_hash: std::sync::atomic::AtomicBool,
+    source: Mutex<Option<Arc<Source>>>,
+    /// The names `apply` records as stopped by someone.
+    held: Mutex<BTreeSet<DeploymentName>>,
 }
 
 impl Manager {
@@ -219,6 +261,8 @@ impl Manager {
             generations: std::sync::atomic::AtomicU64::new(0),
             launch_policy: true.into(),
             adopt_by_hash: false.into(),
+            source: Mutex::default(),
+            held: Mutex::default(),
         }
     }
 
@@ -234,6 +278,23 @@ impl Manager {
     pub fn set_adopt_by_hash(&self, on: bool) {
         self.adopt_by_hash
             .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Where a declaration of the file is read again before its container is started or taken over, so that a
+    /// restart never brings back what the file no longer says. Without it the declarations of `apply` stand.
+    pub fn set_source(&self, f: Arc<Source>) {
+        *self.source.lock().unwrap_or_else(PoisonError::into_inner) = Some(f);
+    }
+
+    /// The deployments someone had stopped (`Status::held`) before this manager was made: the next `apply` does not
+    /// start them. One that runs all the same is taken over.
+    pub fn set_held(&self, names: BTreeSet<DeploymentName>) {
+        *self.held.lock().unwrap_or_else(PoisonError::into_inner) = names;
+    }
+
+    fn by_hash(&self) -> bool {
+        self.adopt_by_hash
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// With `false`, `reconcile` neither launches pending nor restarts failed `always_on` entries.
@@ -338,11 +399,16 @@ impl Manager {
             }
         }
         {
+            let held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
             let mut g = self.lock();
             for d in &valid {
                 g.entries.entry(d.name.clone()).or_insert_with(|| {
                     let mut e = Entry::new((*d).clone(), self.next_generation());
                     e.from_file = true;
+                    if held.contains(&d.name) {
+                        e.state = State::Stopped;
+                        e.held = true;
+                    }
                     e
                 });
             }
@@ -363,25 +429,19 @@ impl Manager {
                 let mut g = self.lock();
                 // By hash: a container labelled with another spec's hash is not this
                 // declaration's; one without the label (older) is taken as before.
-                let by_hash = self
-                    .adopt_by_hash
-                    .load(std::sync::atomic::Ordering::Relaxed);
+                let by_hash = self.by_hash();
                 if let Some(e) = g.entries.get_mut(&c.deployment)
                     && e.d.placement.host == *hn
                     && !e.launching
+                    && matches!(e.state, State::Pending | State::Stopped)
                     && (!by_hash
-                        || c.labels.get(LABEL_SPEC_HASH).is_none_or(|h| {
-                            container_spec(&e.d, None)
-                                .ok()
-                                .as_ref()
-                                .and_then(|s| s.labels.get(LABEL_SPEC_HASH))
-                                == Some(h)
-                        }))
-                    && e.go(&Event::ContainerStarted).is_ok()
+                        || c.labels
+                            .get(LABEL_SPEC_HASH)
+                            .is_none_or(|h| e.hash().as_ref() == Some(h)))
                 {
-                    e.container = Some(c.id);
-                    e.started_at = Some(now);
-                    e.since = now;
+                    e.take(&c, now);
+                    // a node's containers are its control's: it may stop them
+                    e.adopted = !by_hash;
                 }
             }
         }
@@ -460,7 +520,7 @@ impl Manager {
             g.entries
                 .insert(name.clone(), Entry::new(d, self.next_generation()));
         }
-        self.launch(&name).await
+        self.launch_with(&name, true).await
     }
 
     /// Replacing an entry mid-launch would let the old launch's guard clear the new entry's flag.
@@ -487,6 +547,7 @@ impl Manager {
             State::Failed | State::Stopped => {
                 e.restarts += 1;
                 e.mismatched = false;
+                e.held = false;
                 e.container = None;
                 e.retry_at = None;
                 e.was_ready = false;
@@ -497,8 +558,109 @@ impl Manager {
         self.launch(name).await
     }
 
-    /// The start sequence for a `Pending` deployment: fit check, then start the container.
+    /// Reads the declaration of `name` again. An unreadable file, or a declaration that is not valid beside the
+    /// others, leaves the one we have. False when the file no longer has it.
+    fn refresh(&self, name: &DeploymentName) -> bool {
+        let source = self
+            .source
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let ours = self.with(name, |e| e.from_file).unwrap_or(false);
+        let Some(file) = source.filter(|_| ours).and_then(|f| f()) else {
+            return true;
+        };
+        let Some(d) = file.deployments.iter().find(|d| d.name == *name) else {
+            return false;
+        };
+        let mut g = self.lock();
+        let others: Vec<Deployment> = g
+            .entries
+            .values()
+            .filter(|e| e.d.name != *name)
+            .map(|e| e.d.clone())
+            .collect();
+        if validate_deployment(&self.specs, &others, d).is_ok()
+            && let Some(e) = g.entries.get_mut(name)
+        {
+            e.d = d.clone();
+        }
+        true
+    }
+
+    /// Takes over the containers someone else started for deployments that have none, or whose last one was left
+    /// alone. `gone` were just seen to miss theirs; one with no other in its place was stopped by someone.
+    async fn take_over(&self, gone: &[DeploymentName]) {
+        let bare: Vec<(DeploymentName, HostName)> = {
+            let g = self.lock();
+            let bare = |e: &&Entry| {
+                !e.launching && matches!(e.state, State::Pending | State::Stopped | State::Failed)
+            };
+            let of = |e: &Entry| (e.d.name.clone(), e.d.placement.host.clone());
+            g.entries.values().filter(bare).map(of).collect()
+        };
+        let hosts: BTreeSet<&HostName> = bare.iter().map(|(_, h)| h).collect();
+        for hn in hosts {
+            // listed after `bare` was read: a container stopped by us meanwhile is not in it
+            let Ok(host) = self.host(hn) else { continue };
+            let Ok(found) = host.list_managed().await else {
+                continue;
+            };
+            for (name, _) in bare.iter().filter(|(_, h)| h == hn) {
+                let c = found
+                    .iter()
+                    .find(|c| c.deployment == *name && c.state == ContainerState::Running);
+                let Some(c) = c else {
+                    if gone.contains(name) {
+                        let _ = self.with(name, |e| {
+                            if e.state == State::Failed && !e.launching {
+                                e.state = State::Stopped;
+                                e.held = true;
+                                e.retry_at = None;
+                                e.last_failure = Some(
+                                    "its container was removed by someone else; start it to run it again"
+                                        .into(),
+                                );
+                            }
+                        });
+                    }
+                    continue;
+                };
+                let before = self.with(name, |e| e.d.clone()).ok();
+                self.refresh(name);
+                let now = self.clock.now();
+                let _ = self.with(name, |e| {
+                    let same = e.container.as_ref() == Some(&c.id) && before.as_ref() == Some(&e.d);
+                    let bare = matches!(e.state, State::Pending | State::Stopped | State::Failed);
+                    if !e.launching && bare && !same {
+                        e.take(c, now);
+                    }
+                });
+            }
+        }
+    }
+
+    /// The start sequence for a `Pending` deployment: fit check, then start the container. One that runs already is
+    /// taken over instead.
     async fn launch(&self, name: &DeploymentName) -> Result<Status, ManagerError> {
+        self.launch_with(name, self.by_hash()).await
+    }
+
+    /// `replace`: a container of this name that runs is replaced.
+    async fn launch_with(
+        &self,
+        name: &DeploymentName,
+        replace: bool,
+    ) -> Result<Status, ManagerError> {
+        if !self.refresh(name) {
+            let why = "it is no longer in the deployments file".to_string();
+            self.with(name, |e| {
+                let _ = e.go(&Event::StopRequested);
+                e.held = true;
+                e.last_failure = Some(why);
+            })?;
+            return Err(ManagerError::BadState(name.clone(), State::Stopped));
+        }
         let d = self.with(name, |e| match e.state {
             State::Pending if !e.launching => {
                 e.launching = true;
@@ -508,6 +670,28 @@ impl Manager {
         })??;
         // Cleared on drop too, so a cancelled launch does not wedge the deployment.
         let _marker = LaunchMarker { m: self, name };
+        if !replace {
+            let host = self
+                .host(&d.placement.host)
+                .inspect_err(|e| self.record(name, e.to_string()))?;
+            let found = host
+                .list_managed()
+                .await
+                .map_err(|e| self.host_failed(name, e))?;
+            let running =
+                |c: &&ManagedContainer| c.deployment == *name && c.state == ContainerState::Running;
+            if let Some(c) = found.iter().find(running) {
+                let now = self.clock.now();
+                return self.with(name, |e| {
+                    // stopped or changed meanwhile: not ours to take back
+                    if e.state != State::Pending {
+                        return Err(ManagerError::BadState(name.clone(), e.state));
+                    }
+                    e.take(c, now);
+                    Ok(e.status())
+                })?;
+            }
+        }
         self.launch_pending(name, &d).await
     }
 
@@ -557,6 +741,8 @@ impl Manager {
                 e.since = now;
                 e.gpu_memory_mib = Some(mib);
                 e.last_failure = None;
+                e.adopted = false;
+                e.outside = false;
                 Ok(e.status())
             })
             .and_then(|r| r);
@@ -574,13 +760,23 @@ impl Manager {
         r
     }
 
+    /// Stops it for good: only `start`, or a container someone else starts, ends it.
     pub async fn stop(&self, name: &DeploymentName) -> Result<Status, ManagerError> {
+        self.stop_with(name, true).await
+    }
+
+    async fn stop_with(&self, name: &DeploymentName, held: bool) -> Result<Status, ManagerError> {
         let (host, cid) = self.with(name, |e| (e.d.placement.host.clone(), e.container.clone()))?;
-        if let Some(id) = cid {
-            self.host(&host)?.stop(&id).await?;
+        if let Some(id) = &cid {
+            self.host(&host)?.stop(id).await?;
         }
         self.with(name, |e| {
-            e.go(&Event::StopRequested)?;
+            // a pass that ran meanwhile may have seen the container gone, and stopped it already
+            if cid.is_none() || e.state != State::Stopped {
+                e.go(&Event::StopRequested)?;
+            }
+            e.held = held;
+            e.last_failure = e.last_failure.take().filter(|_| !held);
             e.container = None;
             Ok(e.status())
         })?
@@ -606,6 +802,7 @@ impl Manager {
                 })
                 .collect()
         };
+        let mut gone = Vec::new();
         for (d, state, cid, url, since, was_ready) in live {
             let Ok(host) = self.host(&d.placement.host) else {
                 continue;
@@ -618,6 +815,8 @@ impl Manager {
                     let why = "container is missing".to_string();
                     let ev = Event::ContainerGone(why.clone());
                     self.fail(name, host, &cid, ev, why, false).await;
+                    // a crash leaves its container behind; this one was removed, and perhaps replaced
+                    gone.push(d.name.clone());
                     continue;
                 }
                 Ok(ContainerState::Exited { code }) => {
@@ -651,7 +850,11 @@ impl Manager {
                     self.fail(name, host, &cid, Event::StartTimeout, why, true)
                         .await;
                     // Restart at once: the wait for the delay already happened.
-                    let _ = self.with(name, |e| e.retry_at = Some(now));
+                    let _ = self.with(name, |e| {
+                        if !e.outside {
+                            e.retry_at = Some(now);
+                        }
+                    });
                 }
                 Readiness::Down | Readiness::Loading if timed_out && state != State::Ready => {
                     let why = format!("not ready after {}s", self.timing.start_timeout_secs);
@@ -678,6 +881,10 @@ impl Manager {
                     }
                 }
             }
+        }
+        // a node's containers are its control's: what is missing there is started again
+        if !self.by_hash() {
+            self.take_over(&gone).await;
         }
         self.apply_policies().await;
     }
@@ -757,7 +964,7 @@ impl Manager {
             let _ = self.launch(&name).await;
         }
         for name in idle {
-            let _ = self.stop(&name).await;
+            let _ = self.stop_with(&name, false).await;
         }
     }
 
@@ -802,18 +1009,26 @@ impl Manager {
     ) {
         let tail = host.logs(cid, 20).await.unwrap_or_default();
         let mut stop_failed = false;
-        if stop && let Err(e) = host.stop(cid).await {
+        let mismatch = matches!(ev, Event::Mismatch(_));
+        let left = |e: &mut Entry| e.outside || e.adopted && mismatch;
+        let left = stop && self.with(name, left).unwrap_or(false);
+        if left {
+            why = format!(
+                "{why} (it was not started here, so it is left running and gets no calls: put the declaration right, or stop it and start it)"
+            );
+            stop_failed = true;
+        } else if stop && let Err(e) = host.stop(cid).await {
             why = format!("{why} (stop failed: {e})");
             stop_failed = true;
         }
         if !tail.is_empty() {
             why = format!("{why}\n{}", tail.join("\n"));
         }
-        let mismatched = matches!(ev, Event::Mismatch(_));
-        let retry = (!mismatched).then(|| self.clock.now() + self.timing.restart_delay_secs);
+        let retry = (!mismatch && !left).then(|| self.clock.now() + self.timing.restart_delay_secs);
         self.react(name, cid, &ev, |e| {
             e.retry_at = retry;
-            e.mismatched = mismatched;
+            // no call starts, and so replaces, one that is left running
+            e.mismatched = mismatch || left;
             e.last_failure = Some(why);
             // Keep the id when the stop failed, so a later start or stop can deal with it.
             if !stop_failed {
@@ -824,6 +1039,13 @@ impl Manager {
 
     pub fn statuses(&self) -> Vec<Status> {
         self.lock().entries.values().map(Entry::status).collect()
+    }
+
+    /// Every deployment as it is declared now, which `set_source` may have changed since `apply`, with its status.
+    pub fn declared(&self) -> Vec<(Deployment, Status)> {
+        let g = self.lock();
+        let both = |e: &Entry| (e.d.clone(), e.status());
+        g.entries.values().map(both).collect()
     }
 
     pub fn status(&self, name: &DeploymentName) -> Option<Status> {

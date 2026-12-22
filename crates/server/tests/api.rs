@@ -355,14 +355,11 @@ async fn bearer_scheme_is_case_insensitive() {
 #[tokio::test]
 async fn resolve_maps_a_host_start_failure_like_start() {
     let r = rig();
-    call(
-        &r.app,
-        "POST",
-        "/v1/deployments",
-        Some(dep("qwen", 8300, 0.5)),
-    )
-    .await;
-    call(&r.app, "POST", "/v1/deployments/qwen/stop", None).await;
+    // declared and cold: one that someone stopped is not started by a call
+    let file =
+        json!({"hosts": {"here": {"kind": "local"}}, "deployments": [dep("qwen", 8300, 0.5)]});
+    let file = DeploymentsFile::from_yaml(&file.to_string()).unwrap();
+    r.mgr.apply(&file).await.unwrap();
     r.host.set_down(true);
     let need = json!({"service": "vllm", "model": MODEL, "wait_secs": 0});
     let (s, body) = call(&r.app, "POST", "/v1/needs/resolve", Some(need)).await;
@@ -407,4 +404,19 @@ fn build_hosts_names_the_missing_key_variable() {
     .unwrap();
     let e = build_hosts(&file.hosts, &|_| None).err().unwrap();
     assert!(e.to_string().contains("ARCHAIC_DEPLOY_KEY_FAR"), "{e}");
+}
+
+#[tokio::test]
+async fn no_call_starts_what_someone_stopped() {
+    let r = rig();
+    let d = Some(dep("qwen", 8300, 0.5));
+    call(&r.app, "POST", "/v1/deployments", d).await;
+    let (_, body) = call(&r.app, "POST", "/v1/deployments/qwen/stop", None).await;
+    assert_eq!(j(&body)["held"], true);
+    let need = json!({"service": "vllm", "model": MODEL, "wait_secs": 0});
+    let (s, body) = call(&r.app, "POST", "/v1/needs/resolve", Some(need)).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{body}");
+    let (s, body) = call(&r.app, "POST", "/v1/deployments/qwen/start", None).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(j(&body)["held"], false);
 }

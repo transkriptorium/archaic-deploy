@@ -1,8 +1,8 @@
-use std::{net::IpAddr, path::PathBuf};
+use std::{net::IpAddr, path::PathBuf, sync::Arc};
 
 use archaic_deploy_agent::read_key_file;
 use archaic_deploy_core::{BindAddr, DeploymentsFile, Port};
-use archaic_deploy_server::{build_manager, router};
+use archaic_deploy_server::{build_manager_with, router};
 use clap::Parser;
 
 #[derive(Parser)]
@@ -36,9 +36,18 @@ async fn run(a: Args) -> Result<(), String> {
     let text = std::fs::read_to_string(&a.deployments)
         .map_err(|e| format!("{}: {e}", a.deployments.display()))?;
     let file = DeploymentsFile::from_yaml(&text).map_err(|e| e.to_string())?;
-    let (manager, applied) = build_manager(&file, &|k| std::env::var(k).ok(), true)
-        .await
-        .map_err(|e| e.to_string())?;
+    let path = a.deployments.clone();
+    let source = Arc::new(move || {
+        let text = std::fs::read_to_string(&path).map_err(|e| e.to_string());
+        let read = text.and_then(|t| DeploymentsFile::from_yaml(&t).map_err(|e| e.to_string()));
+        read.inspect_err(|e| eprintln!("archaic-deploy-server: {}: {e}", path.display()))
+            .ok()
+    });
+    let env = |k: &str| std::env::var(k).ok();
+    let (manager, applied) =
+        build_manager_with(&file, &env, true, Some(source), Default::default())
+            .await
+            .map_err(|e| e.to_string())?;
     if let Some(e) = applied {
         eprintln!("archaic-deploy-server: warning: {e}");
     }

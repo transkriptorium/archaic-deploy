@@ -7,7 +7,7 @@
 
 pub mod api;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use archaic_deploy_agent::{
@@ -15,8 +15,8 @@ use archaic_deploy_agent::{
     nvml::{Nvml, NvmlGpus},
 };
 use archaic_deploy_core::{
-    CombinedHost, DeploymentsFile, Host, HostName, HostSpec, Manager, ManagerError, SystemClock,
-    Timing,
+    CombinedHost, DeploymentName, DeploymentsFile, Host, HostName, HostSpec, Manager, ManagerError,
+    Source, SystemClock, Timing,
 };
 use archaic_deploy_docker::DockerRuntime;
 
@@ -77,6 +77,18 @@ pub async fn build_manager(
     env: &dyn Fn(&str) -> Option<String>,
     launch: bool,
 ) -> Result<(Arc<Manager>, Option<ManagerError>), BuildError> {
+    build_manager_with(file, env, launch, None, BTreeSet::new()).await
+}
+
+/// `build_manager` for a process that stays: `source` reads the file again before a start (`Manager::set_source`),
+/// `held` are the deployments someone had stopped before the last one ended (`Manager::set_held`).
+pub async fn build_manager_with(
+    file: &DeploymentsFile,
+    env: &dyn Fn(&str) -> Option<String>,
+    launch: bool,
+    source: Option<Arc<Source>>,
+    held: BTreeSet<DeploymentName>,
+) -> Result<(Arc<Manager>, Option<ManagerError>), BuildError> {
     let hosts = build_hosts(&file.hosts, env)?;
     let manager = Arc::new(Manager::new(
         hosts,
@@ -85,6 +97,10 @@ pub async fn build_manager(
         Arc::new(SystemClock),
         Timing::default(),
     ));
+    if let Some(s) = source {
+        manager.set_source(s);
+    }
+    manager.set_held(held);
     manager.set_launch(launch);
     manager.set_fleet(file.fleet.clone());
     let applied = if launch {
