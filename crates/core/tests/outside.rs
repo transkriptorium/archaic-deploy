@@ -12,6 +12,7 @@ const URL: &str = "http://127.0.0.1:8300";
 
 struct Rig {
     host: Arc<FakeHost>,
+    there: Arc<FakeHost>,
     probe: Arc<FakeProbe>,
     clock: Arc<FakeClock>,
     mgr: Arc<Manager>,
@@ -23,7 +24,7 @@ struct Rig {
 type One<'a> = (&'a str, &'a str, u16, u32, &'a str);
 
 fn file(ds: &[One]) -> DeploymentsFile {
-    let mut y = "hosts:\n  here: {kind: local}\ndeployments:\n".to_string();
+    let mut y = "hosts:\n  here: {kind: local}\n  there: {kind: local}\ndeployments:\n".to_string();
     for (name, model, port, seqs, policy) in ds {
         y += &format!(
             "  - {{name: {name}, service: vllm, image: \"v/v:1\", settings: {{model: {model}, max_model_len: 4096, \
@@ -46,15 +47,21 @@ impl Rig {
     /// A manager over the same machine, as after a restart.
     fn manager(&self) -> Arc<Manager> {
         let here = HostName::try_new("here").unwrap();
-        let m = Manager::new(
-            BTreeMap::from([(here.clone(), self.host.clone() as Arc<dyn Host>)]),
-            BTreeMap::from([(here, HostSpec::Local)]),
+        let there = HostName::try_new("there").unwrap();
+        let mut m = Manager::new(
+            BTreeMap::from([
+                (here.clone(), self.host.clone() as Arc<dyn Host>),
+                (there.clone(), self.there.clone() as Arc<dyn Host>),
+            ]),
+            BTreeMap::from([(here, HostSpec::Local), (there, HostSpec::Local)]),
             self.probe.clone(),
             self.clock.clone(),
             Timing::default(),
         );
         let f = self.file.clone();
-        m.set_source(Arc::new(move || f.lock().unwrap().clone()));
+        m.set_owner("tests");
+        let read = move || f.lock().unwrap().clone().ok_or("cut short".to_string());
+        m.set_source(Arc::new(read));
         Arc::new(m)
     }
 
@@ -106,6 +113,7 @@ async fn rig(f: &DeploymentsFile, model: &str) -> Rig {
     }]);
     let mut r = Rig {
         host,
+        there: Arc::new(FakeHost::new()),
         probe: Arc::new(FakeProbe::new()),
         clock: Arc::new(FakeClock::new(1000)),
         mgr: Arc::new(Manager::new(
@@ -121,6 +129,8 @@ async fn rig(f: &DeploymentsFile, model: &str) -> Rig {
     r.write(f);
     r.serves(model);
     r.mgr.apply(f).await.unwrap();
+    // one on demand waits for a call
+    let _ = r.mgr.wake(&n("qwen")).await;
     for _ in 0..3 {
         r.mgr.reconcile().await;
     }
@@ -274,7 +284,7 @@ async fn what_someone_stopped_stays_stopped_also_after_a_restart() {
         assert!(matches!(r.mgr.resolve(&need), Resolution::Unavailable(_)));
         // the next process is told what was held
         let m = r.manager();
-        m.set_held(BTreeSet::from([n("qwen")]));
+        m.set_held(Ok(BTreeSet::from([n("qwen")])));
         m.apply(&f).await.unwrap();
         for _ in 0..240 {
             r.clock.advance(15);
@@ -288,7 +298,7 @@ async fn what_someone_stopped_stays_stopped_also_after_a_restart() {
         m.start(&n("qwen")).await.unwrap();
         assert!(!m.status(&n("qwen")).unwrap().held);
         let m = r.manager();
-        m.set_held(BTreeSet::from([n("qwen")]));
+        m.set_held(Ok(BTreeSet::from([n("qwen")])));
         m.apply(&f).await.unwrap();
         let s = m.status(&n("qwen")).unwrap();
         assert_eq!((s.state, s.held), (State::Starting, false));
@@ -338,7 +348,7 @@ async fn a_restart_reads_the_file_again() {
     let k = r.started();
     crash().await;
     r.hour().await;
-    assert_eq!((r.st().state, r.started()), (State::Stopped, k));
+    assert_eq!((r.st().held, r.started()), (false, k));
     assert!(r.st().last_failure.unwrap().contains("no longer in the"));
 }
 
@@ -375,4 +385,307 @@ async fn a_node_starts_what_is_missing() {
         m.reconcile().await;
     }
     assert_eq!(r.host.running("qwen").len(), 1);
+}
+
+const IDLE: &str = "{kind: on_demand, idle_stop_minutes: 1}";
+
+fn vllm() -> Need {
+    Need {
+        service: ServiceKind::Vllm,
+        model: None,
+        min_context: None,
+    }
+}
+
+impl Rig {
+    fn silent(&self) {
+        self.probe.set(URL, Observed::default());
+    }
+
+    async fn crash(&self) {
+        let id = self.host.running("qwen").remove(0);
+        self.host
+            .set_container_state(&id, ContainerState::Exited { code: 1 });
+        self.mgr.reconcile().await;
+    }
+
+    fn last_args(&self) -> Vec<String> {
+        self.host.started().pop().unwrap().args
+    }
+}
+
+/// A benchmark on a card: nobody calls it, and it is not ours to stop, whatever its spec.
+#[tokio::test]
+async fn the_idle_timer_leaves_what_someone_else_started() {
+    for seqs in [8, 16] {
+        let r = rig(&one("org/a", 8, IDLE), "org/a").await;
+        r.host
+            .run_outside("bench", &one("org/a", seqs, IDLE).deployments[0]);
+        r.hour().await;
+        assert_eq!(r.host.running("qwen"), ["bench"], "{seqs}");
+        assert_eq!((r.st().state, r.started()), (State::Ready, 1));
+    }
+}
+
+/// Not ours, and silent for long: left running whatever its labels, the reason given, taken back when it answers.
+#[tokio::test]
+async fn a_silent_container_of_someone_else_is_left_and_taken_back() {
+    for labelled in [true, false] {
+        for was_ready in [true, false] {
+            let r = rig(&one("org/a", 8, "always_on"), "org/a").await;
+            if labelled {
+                r.host
+                    .run_outside("theirs", &one("org/a", 16, "always_on").deployments[0]);
+            } else {
+                r.host.remove_outside("qwen");
+                r.host
+                    .add_container("theirs", "qwen", ContainerState::Running);
+            }
+            if was_ready {
+                for _ in 0..4 {
+                    r.mgr.reconcile().await;
+                }
+                assert_eq!(r.st().state, State::Ready);
+            }
+            r.silent();
+            r.hour().await;
+            assert_eq!(r.host.running("qwen"), ["theirs"], "{labelled} {was_ready}");
+            let why = r.st().last_failure.unwrap();
+            assert!(why.contains("left running"), "{why}");
+            assert_eq!((r.st().state, r.started()), (State::Failed, 1));
+            r.serves("org/a");
+            r.hour().await;
+            assert_eq!((r.st().state, r.started()), (State::Ready, 1));
+            assert_eq!(r.st().last_failure, None);
+        }
+    }
+}
+
+/// Our own container after an edit of the file and a restart of ours: its spec is an old one, and it is still ours.
+#[tokio::test]
+async fn our_own_container_stays_ours_over_an_edit_and_a_restart() {
+    let mut r = rig(&one("org/a", 8, "always_on"), "org/a").await;
+    let new = one("org/a", 16, "always_on");
+    r.write(&new);
+    r.mgr = r.manager();
+    r.mgr.apply(&new).await.unwrap();
+    for _ in 0..4 {
+        r.mgr.reconcile().await;
+    }
+    assert_eq!((r.st().state, r.started()), (State::Ready, 1));
+    r.silent();
+    for _ in 0..45 {
+        r.clock.advance(15);
+        r.mgr.reconcile().await;
+    }
+    assert_eq!(r.started(), 2, "hung for ten minutes: started again");
+    assert!(r.last_args().contains(&"16".to_string()));
+}
+
+#[tokio::test]
+async fn an_explicit_start_never_runs_an_old_spec() {
+    let r = rig(&one("org/a", 8, "always_on"), "org/a").await;
+    r.mgr.stop(&n("qwen")).await.unwrap();
+    let mut bad = one("org/a", 32, "always_on");
+    bad.deployments[0].placement.host = HostName::try_new("nowhere").unwrap();
+    for (file, why) in [
+        (None, "can't be read"),
+        (Some(bad), "nowhere"),
+        (Some(file(&[])), "no longer in the"),
+    ] {
+        *r.file.lock().unwrap() = file;
+        let e = r.mgr.start(&n("qwen")).await.unwrap_err().to_string();
+        assert!(e.contains(why), "{e}");
+        assert_eq!((r.st().state, r.st().held), (State::Stopped, true));
+    }
+    assert_eq!(r.started(), 1);
+}
+
+/// Two deployments trade their shares: valid together, not against the ones in memory.
+#[tokio::test]
+async fn two_deployments_can_trade_their_shares_and_ports() {
+    let pair = |a: f64, b: f64, pa: u16, pb: u16| {
+        let y = [("q", a, pa), ("z", b, pb)].map(|(name, u, port)| {
+            format!(
+                "  - {{name: {name}, service: vllm, image: \"v/v:1\", settings: {{model: org/{name}, max_model_len: 4096, \
+                 gpu_memory_utilization: {u}}}, placement: {{host: here, gpu: 0, port: {port}, bind: 127.0.0.1}}, \
+                 policy: on_demand}}\n"
+            )
+        });
+        DeploymentsFile::from_yaml(&format!(
+            "hosts:\n  here: {{kind: local}}\n  there: {{kind: local}}\ndeployments:\n{}",
+            y.concat()
+        ))
+        .unwrap()
+    };
+    let r = rig(&one("org/a", 8, "always_on"), "org/a").await;
+    let m = r.manager();
+    r.host.remove_outside("qwen");
+    m.apply(&pair(0.3, 0.6, 8301, 8302)).await.unwrap();
+    r.write(&pair(0.6, 0.3, 8302, 8301));
+    m.start(&n("q")).await.unwrap();
+    assert!(
+        r.last_args().contains(&"0.6".to_string()),
+        "{:?}",
+        r.last_args()
+    );
+    m.start(&n("z")).await.unwrap();
+    assert!(
+        r.last_args().contains(&"0.3".to_string()),
+        "{:?}",
+        r.last_args()
+    );
+}
+
+#[tokio::test]
+async fn a_restart_from_an_old_declaration_says_why() {
+    let r = rig(&one("org/a", 8, "always_on"), "org/a").await;
+    *r.file.lock().unwrap() = None;
+    r.crash().await;
+    r.clock.advance(10);
+    r.mgr.reconcile().await;
+    assert_eq!(r.started(), 2);
+    let why = r.st().last_failure.unwrap();
+    assert!(why.contains("can't be read"), "{why}");
+}
+
+#[tokio::test]
+async fn one_stopped_by_its_idle_timer_can_be_stopped_for_good() {
+    let r = rig(&one("org/a", 8, IDLE), "org/a").await;
+    r.hour().await;
+    assert_eq!((r.st().state, r.st().held), (State::Stopped, false));
+    assert!(r.mgr.stop(&n("qwen")).await.unwrap().held);
+    assert!(matches!(r.mgr.resolve(&vllm()), Resolution::Unavailable(_)));
+}
+
+/// `docker stop`, a pass, `docker rm`: a stop by hand, not a crash.
+#[tokio::test]
+async fn a_container_removed_after_its_exit_was_stopped() {
+    for policy in ["always_on", "on_demand"] {
+        let r = rig(&one("org/a", 8, policy), "org/a").await;
+        r.crash().await;
+        assert_eq!(r.st().state, State::Failed);
+        r.host.remove_outside("qwen");
+        if policy == "on_demand" {
+            // a call before the next pass
+            let wait = std::time::Duration::ZERO;
+            r.mgr.ensure(&vllm(), wait).await.unwrap_err();
+        }
+        r.hour().await;
+        assert_eq!((r.st().state, r.st().held), (State::Stopped, true));
+        assert_eq!(r.started(), 1, "{policy}");
+    }
+}
+
+#[tokio::test]
+async fn one_that_moved_to_another_host_is_adopted_there() {
+    let moved = |f: &DeploymentsFile| {
+        let mut f = f.clone();
+        f.deployments[0].placement.host = HostName::try_new("there").unwrap();
+        f
+    };
+    let old = one("org/a", 8, "always_on");
+    for by in ["pass", "start", "restart"] {
+        let mut r = rig(&old, "org/a").await;
+        let new = moved(&old);
+        r.host.remove_outside("qwen");
+        r.mgr.reconcile().await;
+        assert!(r.st().held);
+        r.write(&new);
+        r.there.run_outside("theirs", &new.deployments[0]);
+        match by {
+            "start" => drop(r.mgr.start(&n("qwen")).await.unwrap()),
+            "restart" => {
+                r.mgr = r.manager();
+                r.mgr.set_held(Ok(BTreeSet::from([n("qwen")])));
+                r.mgr.apply(&new).await.unwrap();
+            }
+            _ => {}
+        }
+        r.hour().await;
+        assert_eq!((r.st().state, r.st().held), (State::Ready, false), "{by}");
+        assert_eq!(r.st().host.to_string(), "there");
+        assert_eq!((r.started(), r.there.started().len()), (1, 0));
+        r.mgr.stop(&n("qwen")).await.unwrap();
+        assert!(r.there.running("qwen").is_empty(), "stopped where it runs");
+    }
+}
+
+/// A valid file with half of its entries, as an editor may leave it for a moment.
+#[tokio::test]
+async fn half_a_file_holds_nothing_for_good() {
+    let f = one("org/a", 8, "always_on");
+    let r = rig(&f, "org/a").await;
+    r.write(&file(&[]));
+    r.crash().await;
+    r.clock.advance(10);
+    r.mgr.reconcile().await;
+    assert_eq!((r.started(), r.st().held), (1, false));
+    r.write(&f);
+    r.clock.advance(15);
+    r.mgr.reconcile().await;
+    r.hour().await;
+    assert_eq!((r.st().state, r.started()), (State::Ready, 2));
+}
+
+/// The record of what someone stopped is broken: nothing is started by surprise, and the reason is in the status.
+#[tokio::test]
+async fn when_it_is_not_known_what_was_stopped_nothing_is_started() {
+    let f = one("org/a", 8, "always_on");
+    let mut r = rig(&f, "org/a").await;
+    // what runs goes on
+    r.mgr = r.manager();
+    r.mgr.set_held(Err("cut short".into()));
+    r.mgr.apply(&f).await.unwrap();
+    r.hour().await;
+    assert_eq!((r.st().state, r.started()), (State::Ready, 1));
+    r.host.remove_outside("qwen");
+    r.mgr = r.manager();
+    r.mgr.set_held(Err("cut short".into()));
+    r.mgr.apply(&f).await.unwrap();
+    r.hour().await;
+    assert_eq!((r.st().held, r.started()), (true, 1));
+    assert!(r.st().last_failure.unwrap().contains("cut short"));
+    assert_eq!(r.mgr.held(), BTreeSet::from([n("qwen")]));
+    r.mgr.start(&n("qwen")).await.unwrap();
+    assert!(r.mgr.held().is_empty());
+}
+
+#[tokio::test]
+async fn a_held_name_without_a_valid_declaration_stays_held() {
+    let r = rig(&one("org/a", 8, "always_on"), "org/a").await;
+    let m = r.manager();
+    m.set_held(Ok(BTreeSet::from([n("other")])));
+    m.apply(&one("org/a", 8, "always_on")).await.unwrap();
+    assert_eq!(m.held(), BTreeSet::from([n("other")]));
+}
+
+/// Its containers can't be listed: one may run there, so none is started over it.
+#[tokio::test]
+async fn a_host_that_does_not_answer_gets_no_second_container() {
+    let r = rig(&one("org/a", 8, "always_on"), "org/a").await;
+    r.crash().await;
+    r.host.set_down(true);
+    r.hour().await;
+    assert_eq!(r.started(), 1);
+    r.host.set_down(false);
+    r.host
+        .run_outside("theirs", &one("org/a", 16, "always_on").deployments[0]);
+    r.mgr.start(&n("qwen")).await.unwrap();
+    assert_eq!(r.host.running("qwen"), ["theirs"]);
+}
+
+/// Nobody is told to wait for one that will not be started.
+#[tokio::test]
+async fn one_the_file_no_longer_has_is_not_startable() {
+    let f = one("org/a", 8, IDLE);
+    let r = rig(&f, "org/a").await;
+    r.hour().await;
+    assert!(matches!(r.mgr.resolve(&vllm()), Resolution::Startable(_)));
+    r.write(&file(&[]));
+    r.mgr.reconcile().await;
+    assert!(matches!(r.mgr.resolve(&vllm()), Resolution::Unavailable(_)));
+    r.write(&f);
+    r.mgr.reconcile().await;
+    assert!(matches!(r.mgr.resolve(&vllm()), Resolution::Startable(_)));
 }

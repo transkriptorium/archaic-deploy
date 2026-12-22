@@ -8,6 +8,8 @@ use crate::{Deployment, Mount, ServiceKind, Settings};
 pub const LABEL_DEPLOYMENT: &str = "archaic-deploy.deployment";
 pub const LABEL_FLEET: &str = "archaic-deploy.fleet";
 pub const LABEL_SPEC_HASH: &str = "archaic-deploy.spec-hash";
+/// See `Manager::set_owner`.
+pub const LABEL_STARTED_BY: &str = "archaic-deploy.started-by";
 pub const CONTAINER_PORT: u16 = 8000;
 
 /// The agent's wire body. `publish` is (bind, host port, container port).

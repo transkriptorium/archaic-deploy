@@ -358,10 +358,8 @@ async fn stop_then_start_again() {
     let r = rig();
     r.mgr.deploy(dep("qwen", 8300, "here")).await.unwrap();
     assert_eq!(r.mgr.stop(&n("qwen")).await.unwrap().state, State::Stopped);
-    assert!(matches!(
-        r.mgr.stop(&n("qwen")).await,
-        Err(ManagerError::BadState(..))
-    ));
+    // again: it is what was asked for
+    assert_eq!(r.mgr.stop(&n("qwen")).await.unwrap().state, State::Stopped);
     let st = r.mgr.start(&n("qwen")).await.unwrap();
     assert_eq!(st.state, State::Starting);
     assert_eq!(st.restarts, 1);
