@@ -62,6 +62,20 @@ impl Closed {
         }
     }
 
+    pub fn is_function(self) -> bool {
+        matches!(self, Self::Function | Self::ImageFunction)
+    }
+
+    /// As it is written in a catalogue.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Function => "function",
+            Self::ImageFunction => "image_function",
+            Self::Builder => "builder",
+            Self::Publisher => "publisher",
+        }
+    }
+
     pub fn user(port: u16) -> u32 {
         USERS_FROM + u32::from(port)
     }
@@ -98,7 +112,10 @@ pub fn check_closed(
         }
     };
     if !fits {
-        return Err(format!("{repo} is no image for `closed: {closed:?}`"));
+        return Err(format!(
+            "{repo} is no image for `closed: {}`",
+            closed.as_str()
+        ));
     }
     if closed != Closed::Publisher && !args.is_empty() {
         return Err(format!("{repo} takes no arguments"));

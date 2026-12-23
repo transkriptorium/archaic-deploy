@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 use serde::Deserialize;
 
 use crate::{
-    Closed, DEPLOYMENT_PLACEHOLDER, GpuFraction, ImageRef, MaxModelLen, ModelId, Mount, ServiceKind,
+    Closed, DEPLOYMENT_PLACEHOLDER, GlueFunction, GpuFraction, ImageRef, MaxModelLen, ModelId,
+    Mount, ServiceKind, check_function,
 };
 
 /// The registry host the public catalogue carries; a private overlay sets the real one.
@@ -78,6 +79,9 @@ pub struct ServiceEntry {
     /// See `ServiceSettings::closed`.
     #[serde(default)]
     pub closed: Option<Closed>,
+    /// Which glue function it is, for whoever checks a recipe that calls it.
+    #[serde(default)]
+    pub function: Option<GlueFunction>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -178,6 +182,10 @@ impl Catalogue {
             }
             check_placeholders(format!("service {kind:?}"), &e.mounts)?;
             check_replicas(format!("{kind:?}"), e.replicas)?;
+            check_function(kind, e).map_err(|err| CatalogueError::Entry {
+                entry: format!("services {kind}"),
+                msg: err.to_string(),
+            })?;
         }
         Ok(cat)
     }
