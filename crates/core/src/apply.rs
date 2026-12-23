@@ -381,6 +381,15 @@ pub async fn standing<'a>(
     all
 }
 
+/// `pero-0 (its container exited with code 1)`.
+fn not_ready(n: &DeploymentName, s: Option<&Standing>) -> String {
+    let why = s.map(|s| s.why.clone().unwrap_or_else(|| state_str(s.state)));
+    format!(
+        "{n} ({})",
+        why.unwrap_or_else(|| "it has no container".into())
+    )
+}
+
 /// Waits until everything that stays is ready. An earlier apply may have started it and given up, and what is about to stop may
 /// be doing its work until then.
 #[allow(clippy::too_many_arguments)]
@@ -417,12 +426,9 @@ pub async fn wait_standing(
         // one that serves something else than declared will not change its mind
         let never = all.iter().all(|s| s.state == State::Failed);
         if never || tokio::time::Instant::now() >= deadline {
-            let names = all.iter().map(|s| {
-                let why = s.why.clone().unwrap_or_else(|| state_str(s.state));
-                format!("{} ({why})", s.deployment.name)
-            });
+            let names = all.iter().map(|s| not_ready(&s.deployment.name, Some(s)));
             return Err(format!(
-                "nothing more was stopped: kept from an earlier apply and not ready: {}",
+                "nothing more was stopped: kept and not ready: {}",
                 names.collect::<Vec<_>>().join(", ")
             ));
         }
@@ -640,9 +646,28 @@ pub async fn apply_items(
             n == 0
         });
     }
-    // a move's source on another machine is somebody else's to stop
-    if late.iter().any(|i| victim(live, i).is_some()) {
-        let past = |n: &DeploymentName| o.proceed_without.contains(n);
+    let past = |n: &DeploymentName| o.proceed_without.contains(n);
+    // Who takes over from what is deleted, nobody knows. A move is its own successor: it is looked at once more right before
+    // its source goes, as its new container may have died since it was ready.
+    let (moved, deleted): (Vec<_>, Vec<_>) =
+        late.into_iter().partition(|i| i.action == Action::Move);
+    let mut dead = Vec::new();
+    for it in moved.into_iter().filter(|i| victim(live, i).is_some()) {
+        let others = |n: &DeploymentName| *n != it.name;
+        let now = standing(file, &others, hosts, &*ask).await;
+        if past(&it.name) || now.iter().any(|s| s.state == State::Ready) {
+            stop_items(&[it], plan, live, hosts, &mut stopped, sink).await?;
+        } else {
+            dead.push(not_ready(&it.name, now.first()));
+        }
+    }
+    if !dead.is_empty() {
+        return Err(format!(
+            "nothing more was stopped: moved and not ready any more, so what it replaces keeps running: {}",
+            dead.join(", ")
+        ));
+    }
+    if deleted.iter().any(|i| victim(live, i).is_some()) {
         let left: Vec<&str> = left_alone
             .iter()
             .filter(|n| !past(n))
@@ -654,14 +679,10 @@ pub async fn apply_items(
                 left.join(", ")
             ));
         }
-        let changes = |n: &DeploymentName| {
-            let other = |i: &PlanItem| !matches!(i.action, Action::Keep | Action::Delete);
-            plan.items.iter().any(|i| i.name == *n && other(i))
-        };
-        let leave = |n: &DeploymentName| past(n) || changes(n);
-        wait_standing(file, &leave, hosts, &*ask, o.poll, deadline, sink).await?;
+        // what was started just now among them: it is looked at again
+        wait_standing(file, &past, hosts, &*ask, o.poll, deadline, sink).await?;
     }
-    stop_items(&late, plan, live, hosts, &mut stopped, sink).await?;
+    stop_items(&deleted, plan, live, hosts, &mut stopped, sink).await?;
     Ok(ApplySummary {
         skipped,
         ready: true,

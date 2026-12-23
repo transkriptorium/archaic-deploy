@@ -245,3 +245,111 @@ async fn a_start_does_not_wait_for_what_is_kept_when_it_stops_nothing() {
     let s = apply_items(&plan, &file, &[], &r.hosts, r.probe.clone(), &o, &none, &tx).await;
     assert!(s.unwrap().ready);
 }
+
+/// Two moves and a deletion. Both new containers got ready, and one dies before its source is stopped.
+#[tokio::test]
+async fn of_two_moves_only_the_one_whose_target_still_lives_stops_its_source() {
+    for on_demand in [false, true] {
+        let mut r = rig();
+        let a = r.p.deployments[0].clone();
+        let mut b = a.clone();
+        b.name = DeploymentName::try_new("b-0").unwrap();
+        b.placement.port = Port::try_new(8301).unwrap();
+        if on_demand {
+            b.policy.kind = PolicyKind::OnDemand;
+        }
+        r.probe.set(
+            "http://10.0.0.5:8301",
+            r.probe.probe(&a.placement.url(), a.service).await,
+        );
+        // each half of the card
+        r.file.deployments = vec![a.clone(), b.clone()];
+        let source = Arc::new(FakeHost::new());
+        let elsewhere = HostName::try_new("gpu2").unwrap();
+        r.hosts.insert(elsewhere.clone(), source.clone());
+        let mut live = Vec::new();
+        let mut items = Vec::new();
+        for d in [&a, &b] {
+            source.run_outside(&format!("src-{}", d.name), d);
+            let mut from = d.placement.clone();
+            from.host = elsewhere.clone();
+            let id = ContainerId(format!("src-{}", d.name));
+            live.push(Live {
+                id: id.clone(),
+                host: elsewhere.clone(),
+                deployment: d.name.clone(),
+                ..live_of(&r.p).remove(0)
+            });
+            items.push(PlanItem {
+                name: d.name.clone(),
+                action: Action::Move,
+                host: d.placement.host.clone(),
+                from: Some(from),
+                to: Some(d.placement.clone()),
+                container: Some(id),
+                leases: Some(0),
+                reason: String::new(),
+            });
+        }
+        let old = DeploymentName::try_new("old-0").unwrap();
+        live.push(Live {
+            id: ContainerId("c-old".into()),
+            deployment: old.clone(),
+            ..live_of(&r.p).remove(0)
+        });
+        items.push(PlanItem {
+            name: old,
+            action: Action::Delete,
+            host: a.placement.host.clone(),
+            from: None,
+            to: None,
+            container: Some(ContainerId("c-old".into())),
+            leases: Some(0),
+            reason: String::new(),
+        });
+        let plan = Plan {
+            fleet: F.into(),
+            items,
+            budgets: vec![],
+            foreign: vec![],
+            warnings: vec![],
+            derived_hash: String::new(),
+            live_hash: String::new(),
+        };
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let o = ApplyOpts {
+            allow_moves: true,
+            wait: Duration::from_secs(1),
+            ..opts()
+        };
+        // asked for after every start was ready and before anything is stopped
+        let target = r.host.clone();
+        let dies = move || -> BoxFuture<'static, Result<BTreeMap<DeploymentName, u32>, String>> {
+            target.set_container_state("c-b-0", ContainerState::Exited { code: 1 });
+            Box::pin(async { Ok(BTreeMap::new()) })
+        };
+        let res = apply_items(
+            &plan,
+            &r.file,
+            &live,
+            &r.hosts,
+            r.probe.clone(),
+            &o,
+            &dies,
+            &tx,
+        )
+        .await;
+        let e = res.err().expect("not a success");
+        assert!(e.contains("b-0 (its container exited with code 1)"), "{e}");
+        assert_eq!(
+            source.calls(),
+            [format!("stop src-{}", a.name)],
+            "{on_demand}: {e}"
+        );
+        assert!(
+            !r.host.calls().iter().any(|c| c.starts_with("stop")),
+            "{:?}",
+            r.host.calls()
+        );
+    }
+}

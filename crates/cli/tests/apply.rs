@@ -467,6 +467,27 @@ async fn nothing_is_stopped_when_a_successor_was_skipped() {
     assert_eq!(f.calls(), ["stop c-old-0"]);
 }
 
+/// A move that was carried out is its own successor: its source goes, whatever else is not ready.
+#[tokio::test]
+async fn a_move_stops_its_own_source_though_another_that_stays_is_dead() {
+    let mut there = applied();
+    let moving = there.remove(0);
+    let name = moving.deployment.to_string();
+    let last = there.pop().unwrap();
+    there.push(exited(last));
+    let mut gone = derived().remove(0);
+    gone.name = DeploymentName::try_new("old-0").unwrap();
+    there.push(mc(&gone, Some("example"), true));
+    let (new, old) = (Fake::with(there), Fake::with(vec![moving]));
+    let hosts = [("gpu1", &new), ("gpu2", &old)];
+    let extra = ["--allow-moves", "--force-leases", "--wait-secs", "1"];
+    let (code, out, err) = run_on("apply", "transcribe-pages", &extra, &hosts, true).await;
+    assert_eq!(old.calls(), [format!("stop c-{name}")], "{out}{err}");
+    // and the deletion, whose successor nobody knows, waits for all of them
+    assert_eq!(code, 1, "{out}{err}");
+    assert_eq!(new.calls(), [format!("start archaic-deploy-{name}")]);
+}
+
 /// Nothing to do, and nothing of it answers: that is not worth a failure, but a word.
 #[tokio::test]
 async fn an_apply_without_changes_says_what_does_not_answer() {

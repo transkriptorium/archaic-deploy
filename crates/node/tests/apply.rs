@@ -381,6 +381,26 @@ async fn stop_phase_waits_for_what_the_node_keeps() {
     done(r);
 }
 
+/// The control saw the target ready on another machine: nothing here is asked.
+#[tokio::test]
+async fn a_moves_source_stops_though_something_else_here_is_dead() {
+    let fake = FakeHost::default();
+    let dead = dep("dead", 8300, false);
+    fake.add(running(&dead, "c-dead", "fleet-a"));
+    fake.add(running(&dep("moved", 8302, false), "c-moved", "fleet-a"));
+    let (r, c, me) = rig("apply-moved", fake, true, |_| {}).await;
+    r.probe.up.store(false, Ordering::SeqCst);
+    let (conn, mut evs) = connect(c.as_ref().unwrap(), &me).await;
+    let mut moved = item("moved", Action::Move, Some("c-moved"));
+    moved.host = HostName::try_new("node2").unwrap();
+    moved.from = Some(dep("moved", 8302, false).placement);
+    let a = apply(Phase::Stop, vec![moved], vec![dead]);
+    assert_eq!(put_desired(&conn, &a).await, StatusCode::ACCEPTED);
+    let last = steps_until(&mut evs, |s| s.name == n("moved")).await.pop();
+    assert_eq!(last.unwrap().outcome, StepOutcome::Stopped);
+    done(r);
+}
+
 /// What the node keeps has just crashed: the wait before a stop must not keep it from coming back.
 #[tokio::test]
 async fn a_crash_is_repaired_while_a_stop_waits() {

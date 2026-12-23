@@ -379,10 +379,16 @@ impl Node {
         let hosts = [(self.me.clone(), self.host.clone())].into();
         let given = self.file(a.deployments.clone());
         let mut wait = self.wait;
+        // a move's source runs here as a delete, and the control saw its target ready: then nothing here is asked
+        let past: BTreeSet<DeploymentName> =
+            match a.items.iter().any(|i| i.action == Action::Delete) {
+                true => a.proceed_without.clone(),
+                false => a.deployments.iter().map(|d| d.name.clone()).collect(),
+            };
         if a.phase == Phase::Stop {
             // Reconcile goes on meanwhile, so what has just crashed comes back. The steps of what is kept are not the control's.
             let (quiet, _) = tokio::sync::mpsc::unbounded_channel();
-            let leave = |n: &DeploymentName| a.proceed_without.contains(n);
+            let leave = |n: &DeploymentName| past.contains(n);
             let until = tokio::time::Instant::now() + self.wait;
             let r = wait_standing(
                 &given,
@@ -433,7 +439,7 @@ impl Node {
         let opts = ApplyOpts {
             allow_moves: a.allow_moves,
             force_leases: a.force_leases,
-            proceed_without: a.proceed_without.clone(),
+            proceed_without: past,
             wait,
             poll: self.poll,
         };
