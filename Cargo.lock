@@ -74,6 +74,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "archaic-deploy-catalogue"
+version = "0.4.0"
+dependencies = [
+ "archaic-deploy-core",
+ "axum",
+ "base64 0.22.1",
+ "futures-util",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.21",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "archaic-deploy-cli"
 version = "0.4.0"
 dependencies = [
@@ -99,6 +116,7 @@ dependencies = [
  "nutype",
  "serde",
  "serde_json",
+ "serde_path_to_error",
  "serde_yaml",
  "sha2",
  "thiserror 2.0.21",

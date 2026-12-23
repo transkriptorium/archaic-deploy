@@ -10,6 +10,8 @@ pub const LABEL_FLEET: &str = "archaic-deploy.fleet";
 pub const LABEL_SPEC_HASH: &str = "archaic-deploy.spec-hash";
 /// See `Manager::set_owner`.
 pub const LABEL_STARTED_BY: &str = "archaic-deploy.started-by";
+/// On an image, not on a container we make: what the service says about itself (see `describe`).
+pub const LABEL_SERVICE: &str = "archaic-deploy.service";
 pub const CONTAINER_PORT: u16 = 8000;
 
 /// The agent's wire body. `publish` is (bind, host port, container port).
