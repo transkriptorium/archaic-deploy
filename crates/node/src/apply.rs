@@ -195,14 +195,13 @@ impl Node {
                     spec.name, m.host_path
                 )
             })?;
-            if s.whole(&digest).is_none() {
+            let here = s.claim(&digest, self.clock.now());
+            if !here.map_err(|e| e.to_string())? {
                 return Err(format!(
                     "{}: its model {digest} is not on this machine",
                     spec.name
                 ));
             }
-            s.touch(&digest, self.clock.now())
-                .map_err(|e| e.to_string())?;
         }
         Ok(())
     }

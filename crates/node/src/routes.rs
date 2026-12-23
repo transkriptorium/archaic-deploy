@@ -192,6 +192,7 @@ impl From<StoreError> for Fail {
             }
             StoreError::GoOnAt(_) => (StatusCode::CONFLICT, "go_on_at"),
             StoreError::NotBegun => (StatusCode::NOT_FOUND, "not_announced"),
+            StoreError::Slow => (StatusCode::REQUEST_TIMEOUT, "too_slow"),
             StoreError::Wrong(_) => (StatusCode::UNPROCESSABLE_ENTITY, "wrong"),
             StoreError::Io(_) => (StatusCode::INTERNAL_SERVER_ERROR, "disk"),
         };

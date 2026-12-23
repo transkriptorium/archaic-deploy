@@ -9,6 +9,7 @@ use std::fs::Permissions;
 use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::PoisonError;
 use std::time::{Duration, SystemTime};
 
 use archaic_deploy_core::{ModelFile, check_model_path, digest_of};
@@ -20,11 +21,16 @@ use tokio::io::AsyncWriteExt;
 
 /// The most bytes of one part.
 pub const MAX_PART: u64 = 64 << 20;
+const UNREAD: &str = "how much of the disk is free cannot be told";
 const DAY: u64 = 86_400;
 /// How long a model that nobody wants is kept.
 const KEEP_SECS: u64 = 14 * DAY;
 /// And how long it is safe even when its room is needed: what was replaced may still be running.
 const SAFE_SECS: u64 = DAY;
+
+/// How long nothing of a part may arrive, and how long all of it may take: whoever sends has the only turn meanwhile.
+const STALL: Duration = Duration::from_secs(30);
+const PART_TIME: Duration = Duration::from_secs(600);
 
 /// Bytes free on the store's disk; `None` when it cannot be told.
 pub type Free = Box<dyn Fn() -> Option<u64> + Send + Sync>;
@@ -45,6 +51,8 @@ pub enum StoreError {
     GoOnAt(u64),
     #[error("this model was not announced")]
     NotBegun,
+    #[error("the rest of the part did not arrive in time; what did is kept")]
+    Slow,
     #[error("{0}")]
     Wrong(String),
     #[error("{0}")]
@@ -108,6 +116,10 @@ pub struct Store {
     free: Free,
     /// One change at a time.
     turn: tokio::sync::Mutex<()>,
+    /// Held for a moment by who claims a model and by who removes one. `turn` can take minutes, and no deployment waits for it.
+    claims: std::sync::Mutex<()>,
+    stall: Duration,
+    part_time: Duration,
 }
 
 /// The digest's 64 digits.
@@ -187,6 +199,9 @@ impl Store {
             max,
             free,
             turn: Default::default(),
+            claims: Default::default(),
+            stall: STALL,
+            part_time: PART_TIME,
         })
     }
 
@@ -203,17 +218,39 @@ impl Store {
         })
     }
 
-    pub fn with_limits(self, _stall: Duration, _part: Duration) -> Self {
+    /// Other times than 30 seconds without a byte and ten minutes for a whole part.
+    pub fn with_limits(mut self, stall: Duration, part: Duration) -> Self {
+        (self.stall, self.part_time) = (stall, part);
         self
     }
 
+    fn claims(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.claims.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether the model is all here; from then on it is in use and not removed for its room.
     pub fn claim(&self, digest: &str, now: u64) -> Result<bool, StoreError> {
+        let _claims = self.claims();
         hex(digest)?;
         let here = self.whole(digest).is_some();
         if here {
             self.touch(digest, now)?;
         }
         Ok(here)
+    }
+
+    /// Removes a model that nobody wants, unless somebody claimed it since it was looked at. Whether it went.
+    fn drop_unused(&self, seen: &Held) -> Result<bool, StoreError> {
+        let _claims = self.claims();
+        let mark = std::fs::metadata(self.mark(hex(&seen.digest)?));
+        if mark
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| unix(t) > seen.used)
+        {
+            return Ok(false);
+        }
+        self.drop_model(&seen.digest)?;
+        Ok(true)
     }
 
     fn part(&self, hex: &str) -> PathBuf {
@@ -368,9 +405,7 @@ impl Store {
         now: u64,
     ) -> Result<(), StoreError> {
         let held = self.held()?;
-        let free = (self.free)().ok_or_else(|| {
-            StoreError::Wrong("how much of the disk is free cannot be told".into())
-        })?;
+        let free = (self.free)().ok_or_else(|| std::io::Error::other(UNREAD))?;
         // what is still to come of the other models counts as taken
         let mut promised = 0;
         let mut takes = Vec::new();
@@ -410,9 +445,16 @@ impl Store {
                 return Err(short(0).unwrap_or(e));
             };
             gained += all;
-            go.push(&h.digest);
+            go.push((h, all));
         }
-        go.into_iter().try_for_each(|d| self.drop_model(d))
+        let mut gained = 0;
+        for (h, all) in go {
+            if self.drop_unused(h)? {
+                gained += all;
+            }
+        }
+        // one of them may have been claimed just now
+        short(gained).map_or(Ok(()), Err)
     }
 
     /// One part of one file. The last part of a file is checked against its sum, and the last file makes the model whole.
@@ -446,7 +488,7 @@ impl Store {
         }
         let takes = (f.size - have).min(MAX_PART);
         // others use the disk too: asked again for each part
-        let free = (self.free)().unwrap_or(0);
+        let free = (self.free)().ok_or_else(|| std::io::Error::other(UNREAD))?;
         if takes.saturating_add(self.reserve) > free {
             self.drop_model(digest)?;
             return Err(StoreError::NoRoom {
@@ -456,49 +498,22 @@ impl Store {
             });
         }
         make_parents(&part, &open)?;
-        let mut to = tokio::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&open)
-            .await?;
-        let mut got = 0;
-        while let Some(c) = body.next().await {
-            let c = match c {
-                Ok(c) => c,
-                Err(e) => {
-                    to.flush().await?;
-                    return Err(StoreError::Io(std::io::Error::other(e.to_string())));
-                }
-            };
-            got += c.len() as u64;
-            if got > takes {
-                to.flush().await?;
-                to.set_len(have).await?;
-                return Err(StoreError::Wrong(format!(
-                    "{path}: more than its part may hold"
-                )));
+        let got = match self.receive(&open, have, takes, f.size, &mut body).await {
+            Err(StoreError::Io(e)) if e.kind() == ErrorKind::StorageFull => {
+                self.drop_model(digest)?;
+                return Err(StoreError::NoRoom {
+                    needs: f.size - have,
+                    free: 0,
+                    keeps: self.reserve,
+                });
             }
-            let written = to.write_all(&c).await;
-            if let Err(e) = written {
-                if e.kind() == ErrorKind::StorageFull {
-                    self.drop_model(digest)?;
-                    return Err(StoreError::NoRoom {
-                        needs: f.size - have,
-                        free: 0,
-                        keeps: self.reserve,
-                    });
-                }
-                return Err(e.into());
-            }
-        }
-        to.flush().await?;
+            r => r?,
+        };
         self.touch(digest, now)?;
         let have = have + got;
         if have < f.size {
             return Ok(Put { have, whole: false });
         }
-        to.sync_all().await?;
-        drop(to);
         let read = open.clone();
         let sum = tokio::task::spawn_blocking(move || sha256_of(&read)).await;
         if f.sha256 != Some(sum.map_err(std::io::Error::other)??) {
@@ -520,6 +535,52 @@ impl Store {
         Ok(Put { have, whole: true })
     }
 
+    /// Appends a part of at most `takes` bytes to the `have` that are at `open`. A full disk may show only when the last of it is
+    /// written out, so that is inside here too. What arrived before a break stays.
+    async fn receive<E: std::fmt::Display>(
+        &self,
+        open: &Path,
+        have: u64,
+        takes: u64,
+        size: u64,
+        body: &mut (impl Stream<Item = Result<Bytes, E>> + Send + Unpin),
+    ) -> Result<u64, StoreError> {
+        let mut to = tokio::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(open)
+            .await?;
+        let end = tokio::time::Instant::now() + self.part_time;
+        let mut got = 0;
+        loop {
+            let by = end.min(tokio::time::Instant::now() + self.stall);
+            let c = match tokio::time::timeout_at(by, body.next()).await {
+                Ok(None) => break,
+                Ok(Some(Ok(c))) => c,
+                Ok(Some(Err(e))) => {
+                    to.flush().await?;
+                    return Err(std::io::Error::other(e.to_string()).into());
+                }
+                Err(_) => {
+                    to.flush().await?;
+                    return Err(StoreError::Slow);
+                }
+            };
+            got += c.len() as u64;
+            if got > takes {
+                to.flush().await?;
+                to.set_len(have).await?;
+                return Err(StoreError::Wrong("more than the part may hold".into()));
+            }
+            to.write_all(&c).await?;
+        }
+        to.flush().await?;
+        if have + got == size {
+            to.sync_all().await?;
+        }
+        Ok(got)
+    }
+
     /// Marks what is wanted as used now, and removes what nobody wanted for fourteen days. How many went.
     pub async fn clean(&self, wanted: &BTreeSet<String>, now: u64) -> Result<usize, StoreError> {
         let _turn = self.turn.lock().await;
@@ -528,8 +589,7 @@ impl Store {
             if wanted.contains(&h.digest) {
                 self.touch(&h.digest, now)?;
             } else if h.used.saturating_add(KEEP_SECS) < now {
-                self.drop_model(&h.digest)?;
-                gone += 1;
+                gone += usize::from(self.drop_unused(&h)?);
             }
         }
         Ok(gone)

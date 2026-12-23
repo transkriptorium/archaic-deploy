@@ -115,6 +115,7 @@ impl Rig {
             .unwrap()
         };
         let a = NodeApply {
+            proceed_without: Default::default(),
             plan_id: "p1".into(),
             plan_hash: "h".into(),
             actor: "admin".into(),

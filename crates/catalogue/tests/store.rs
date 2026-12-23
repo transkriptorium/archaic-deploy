@@ -544,3 +544,17 @@ async fn a_disk_found_full_at_the_end_of_a_part_is_no_room() {
     assert!(matches!(e, StoreError::NoRoom { .. }), "{e:?}");
     assert_eq!(r.s.held().unwrap(), [], "no half model stays");
 }
+
+/// The node stopped after the last byte and before the check: an empty part has it checked.
+#[tokio::test]
+async fn a_file_with_all_its_bytes_is_checked_by_an_empty_part() {
+    let r = rig("unchecked", None);
+    let (d, f) = model(&[("a", b"0123456789")]);
+    r.s.begin(&d, &f, &none(), NOW).await.unwrap();
+    let open = r.dir.join(d.replace("sha256:", ".part-")).join("open");
+    std::fs::create_dir_all(&open).unwrap();
+    std::fs::write(open.join("a"), b"0123456789").unwrap();
+    let again = r.s.begin(&d, &f, &none(), NOW).await.unwrap();
+    assert_eq!(again, [miss("a", 10)]);
+    assert!(r.s.put(&d, "a", 10, body(b""), NOW).await.unwrap().whole);
+}
