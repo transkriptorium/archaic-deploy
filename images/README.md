@@ -47,6 +47,25 @@ docker push registry.example/archaic/deploy-<name>:<tag>
 Base images are pinned by digest; `images.lock` lists, per image, the base digest and the built
 digest. CI checks the pins and the lock but never builds.
 
+## What an image says about itself
+
+One label, `archaic-deploy.service`, holds JSON (at most 16 KiB) that a catalogue reads from the registry without fetching the image:
+
+```json
+{"schema": 1, "name": "lines", "version": "0.2.0",
+ "title": {"en": "Line reader", "es": "Lector de líneas"},
+ "path": "/page", "inputs": {"image": "image"}, "outputs": {"page": "doc"},
+ "health": "/health",
+ "memory": {"cpu": {"ram_mib": 4000}, "gpu": {"ram_mib": 3000, "gpu_mib": 2500}},
+ "model": {"required": true, "tasks": ["line-reading"], "formats": ["torch"], "architectures": ["crnn"],
+           "max_mib": 2000, "path": "/models/current", "args": ["--model", "{path}"], "env": {}},
+ "settings": [{"name": "LINES_BATCH", "type": "int", "default": "16", "doc": {"en": "Lines read at once."}}]}
+```
+
+`schema`, `name`, `version` and `memory` are required. `memory.cpu` or `memory.gpu` left out: it does not run that way. `model` left out: it serves no model of ours; `{path}` in its `args` and `env` is the folder in the container where the model's files are. A setting is an environment variable; its type is `text`, `int`, `float` or `bool`. Fields a reader does not know are ignored. An image that carries one of the deployer's own container labels (`archaic-deploy.deployment`, `.fleet`, `.spec-hash`, `.started-by`) is refused.
+
+Pass it when building: `docker build --label "archaic-deploy.service=$(cat service.json)" ...`. The images here don't carry one yet.
+
 ## kraken
 
 `POST /page` (image body, optional `X-Page-Id`) answers `{"lines":[{"polygon":[[x,y],...],"baseline":[[x,y],...]}]}` in integer page pixels, from kraken's bundled `blla` model on the CPU; `GET /health`. It needs no mount and no GPU. `KR_BL_TOL` (default 3) is the baseline simplification tolerance; 3 is kraken's own and gives mostly two-point baselines, 1 keeps the curve. `KR_PARTS` (default 10) worker processes share the port, each with `KR_THREADS` (default 4) torch threads. Pinned to kraken 5.3.0 on torch 2.7.1 (CPU wheels). `KR_PAGE_S` (default 180) is the seconds one attempt may take: a page that exceeds it is retried once at half size (coordinates scaled back), then answered with 504. Test: `images/tests/run.sh kraken` (needs docker; draws its own page).

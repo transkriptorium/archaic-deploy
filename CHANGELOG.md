@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- New: a service's image can say what it is, in one label, `archaic-deploy.service` (`ServiceDescription`, `describe_labels`): name and version, ports, health address, memory with and without a card, which models it serves and how it is told which one, its settings. Nothing deploys by it yet.
+- New crate `archaic-deploy-catalogue`: `Registry::read` lists the images of the repositories named in its settings with tags, digest, age, size and what each says about itself. It reads only, with an account that may pull. No new outside package.
+
 ## 0.4.0
 
 - New: `GET /node/v1/figures` on a node: what the machine and this fleet's containers use, read every 10 s. The heartbeat is as before, so nodes and controls of either version work together. `archaic-deploy-node run --tell-all-containers` tells the machine's other containers too.
