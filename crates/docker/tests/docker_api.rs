@@ -52,6 +52,11 @@ async fn serve() -> (DockerRuntime, Calls) {
             )
                 .into_response(),
             ("POST", "/containers/abc/start") => StatusCode::NO_CONTENT.into_response(),
+            ("GET", "/images/reg.test/there:1/json") => axum::Json(json!({"Id": "sha256:1"})).into_response(),
+            ("GET", "/images/reg.test/broken:1/json") => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            ("GET", p) if p.starts_with("/images/") => {
+                (StatusCode::NOT_FOUND, axum::Json(json!({"message": "No such image"}))).into_response()
+            }
             ("POST", "/images/create") if q.contains("denied") => {
                 "{\"status\":\"Pulling\"}\n{\"error\":\"denied\",\"errorDetail\":{\"message\":\"denied\"}}\n".into_response()
             }
@@ -646,4 +651,24 @@ async fn a_container_without_a_way_out_is_listed_with_its_address() {
             .filter(|c| c.deployment.as_ref() != "closed")
             .all(|c| c.address.is_none())
     );
+}
+
+/// Asked before an old container is stopped: what is not there would be known only when it is gone.
+#[tokio::test]
+async fn an_image_that_is_not_there_is_said_before_the_start() {
+    let (rt, calls) = serve().await;
+    let of = |image: &str| {
+        serde_json::from_value::<ContainerSpec>(
+            json!({"name": "archaic-deploy-a", "image": image, "args": [], "env": {},
+            "labels": {}, "publish": null, "gpu": 0, "mounts": []}),
+        )
+        .unwrap()
+    };
+    rt.takes(&of("reg.test/there:1")).await.unwrap();
+    let e = rt.takes(&of("reg.test/gone:1")).await.unwrap_err();
+    assert!(e.to_string().contains("docker pull reg.test/gone:1"), "{e}");
+    // Docker's own trouble is no word about the image
+    let e = rt.takes(&of("reg.test/broken:1")).await.unwrap_err();
+    assert!(!e.to_string().contains("not on the machine"), "{e}");
+    assert!(calls.lock().unwrap().iter().all(|c| c.0 == "GET"));
 }

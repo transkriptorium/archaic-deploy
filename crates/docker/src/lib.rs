@@ -542,6 +542,17 @@ impl ContainerRuntime for DockerRuntime {
         }
         Ok(())
     }
+
+    async fn takes(&self, spec: &ContainerSpec) -> Result<(), HostError> {
+        match self.docker.inspect_image(&spec.image).await {
+            Ok(_) => Ok(()),
+            Err(e) if is_404(&e) => Err(HostError::Refused(format!(
+                "its image is not on the machine; there: docker pull {}",
+                spec.image
+            ))),
+            Err(e) => Err(host_err(e)),
+        }
+    }
 }
 
 /// 304: already stopped.

@@ -454,6 +454,39 @@ impl Node {
         }
     }
 
+    /// What takes the place of a container that stops first is written down before it does. A node that is started again in the
+    /// middle goes on with the new one, and does not bring the old one back beside it. The phase writes the list anew at its end.
+    fn before_the_stop(&self, a: &NodeApply, items: &[PlanItem]) {
+        let mut d = lock(&self.desired).clone();
+        let mut any = false;
+        for i in items
+            .iter()
+            .filter(|i| i.container.is_some() && !i.beside())
+        {
+            let skipped = i.leases.unwrap_or(0) > 0 && !a.force_leases
+                || i.action != Action::Update && !a.allow_moves;
+            if skipped {
+                continue;
+            }
+            let new = a.deployments.iter().find(|n| n.name == i.name);
+            let old = d.deployments.iter_mut().find(|o| o.name == i.name);
+            if let (Some(new), Some(old)) = (new, old) {
+                *old = new.clone();
+                any = true;
+            }
+        }
+        if any {
+            self.write(&d);
+        }
+    }
+
+    fn write(&self, d: &Desired) {
+        let bytes = serde_json::to_vec_pretty(d).expect("desired serialises");
+        if let Err(e) = write_private(&self.dir, DESIRED_FILE, &bytes) {
+            eprintln!("{e}");
+        }
+    }
+
     async fn run_phase(
         self: Arc<Self>,
         a: NodeApply,
@@ -609,6 +642,9 @@ impl Node {
             Some(busy) => busy,
             None => self.busy.clone().lock_owned().await,
         };
+        if a.phase == Phase::Start {
+            self.before_the_stop(&a, &rest);
+        }
         if res.is_ok() && !rest.is_empty() {
             res = run(of(rest), &a.proceed_without, wait).await.map(drop);
         }
@@ -703,10 +739,7 @@ impl Node {
             plan_id: Some(a.plan_id.clone()),
             deployments: next,
         };
-        let bytes = serde_json::to_vec_pretty(&d).expect("desired serialises");
-        if let Err(e) = write_private(&self.dir, DESIRED_FILE, &bytes) {
-            eprintln!("{e}");
-        }
+        self.write(&d);
         *lock(&self.desired) = d;
     }
 }

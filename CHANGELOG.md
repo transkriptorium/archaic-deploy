@@ -8,8 +8,9 @@
 
   `archaic-deploy apply --recipes <r>... --hosts <file> --stop-first <name>`
 
-  A script that applies without anybody looking needs this flag for such services. Those are all with a pinned port, with a card that has no room for two, or with a writable folder. **`pero` of the shipped catalogue is one of them**, as it mounts its folder writable, for the temporary files of `/page`. If you call only `/page/v2`, set `read_only: true` on that mount. If you call `/page` on a node, mount `/data` read-only, with an empty folder `bne` in it, and a folder with `scratch: true` at `/data/bne`.
-- **Update the control first, then the nodes.** A control of 0.5.0 cannot read the heartbeat of a node that runs a service by name. A node of 0.5.0 beside a new control stops the old container first, whatever the plan says; the control sees that it is an old one, and the plan says so and wants the confirmation.
+  Before you confirm: an apply from the command line never pulls. The image must be on the machine (`docker pull`), and `apply` says so before it stops anything; only an agent of 0.5.0 cannot be asked. A script that applies without anybody looking needs this flag for such services. Those are all with a pinned port, with a card that has no room for two, or with a writable folder. **`pero` of the shipped catalogue is one of them**, as it mounts its folder writable, for the temporary files of `/page`. If you call only `/page/v2`, set `read_only: true` on that mount. If you call `/page` on a node, mount `/data` read-only, with an empty folder `bne` in it, and a folder with `scratch: true` at `/data/bne`.
+- **A change gives the service another port of its range**: 8301 after 8300, and back with the next one. Whoever reaches services through the control, the server or `need` notices nothing. Whoever calls one at a fixed address has to pin its port in the hosts file, and then each change of it needs `--stop-first`.
+- **Update the control first, then the nodes.** The control of nodes is archaic-gateway, and the new one is the first version whose changelog says that it uses archaic-deploy 0.6.0. A control of 0.5.0 cannot read the heartbeat of a node that runs a service by name. A node of 0.5.0 beside a new control stops the old container first, whatever the plan says. The new gateway sees that it is an old one, so its plan says so and wants the confirmation. That is seen when the plan is made: a node put back to 0.5.0 between plan and apply stops the old one first without a word, so plan anew after any change of a node's version.
 - **The way back.** One service by name in a node's `desired.json` makes 0.5.0 drop the whole file ("starting with nothing desired"): the containers run on, but nobody restarts any of them after a crash, not `pero` either. A control of 0.5.0 does the same with the set it has stored. So take the services by name out of the recipes and apply, on every node, before you go back to 0.5.0.
 
 ### apply
@@ -19,11 +20,12 @@
 - When both cannot run at the same time, the plan says why: no room on the card (with how much is missing), a port that both would need, or a folder that both would write to. **Then nothing is stopped without `--stop-first <name>`**, which says that the service may be down until the new one is ready. The flag is taken for any change, also when the plan sees no reason.
 - Before the first container stops, `apply` asks whether the machine takes the new one, and whether the card would have the room without the old one. The second is known only where the agent or node sees which container holds the memory.
 - On a node, an old container goes on doing the work, and is looked after, until the new one has taken over. A new one that did not get ready keeps its memory; the end of the apply names it, with the command that removes it.
+- A node that dies in the middle of a change with `--stop-first` goes on with the new container when it is started again, and never runs two that have one port or write to one folder.
 - Repaired: a kept service on a node was stopped when only its policy changed.
 - Repaired: a second container that is dead no longer hides the one that runs.
 - New: `scratch: true` on a writable mount whose content is worth nothing afterwards. Each container gets an empty folder of its own in it, called by its digits, and it goes with the container. So two of them can run side by side. A node of 0.5.0 refuses it.
 - Nodes and agents say their version in every answer, in the header `archaic-deploy-version`.
-- API: `PlanItem` has `interrupts`, `ApplyOpts` has `stop_first`, `Skip` has `WouldInterrupt`; `hash_of`, `own_container`, `deployment_in`; `Plan::on_old_nodes` and `Plan::stop_first`; `ContainerRuntime::takes`; `GpuHolder` has `container`.
+- API: `PlanItem` has `interrupts`, `ApplyOpts` has `stop_first`, `Skip` has `WouldInterrupt`; `hash_of`, `own_container`, `deployment_in`; `Plan::on_old_nodes` and `Plan::stop_first`; `ContainerRuntime::takes`, and `POST /v1/takes` on an agent; `GpuHolder` has `container`.
 
 ### Services by name
 

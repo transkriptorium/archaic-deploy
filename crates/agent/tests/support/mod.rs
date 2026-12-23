@@ -131,6 +131,12 @@ impl ContainerRuntime for FakeHost {
         }
         Ok(g.containers.clone())
     }
+    async fn takes(&self, spec: &ContainerSpec) -> Result<(), HostError> {
+        match spec.image.contains("absent") {
+            true => Err(HostError::Refused("its image is not on the machine".into())),
+            false => Ok(()),
+        }
+    }
     async fn pull(&self, _: &str) -> Result<(), HostError> {
         Ok(())
     }

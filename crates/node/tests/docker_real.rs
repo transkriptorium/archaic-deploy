@@ -394,6 +394,7 @@ async fn a_change_on_a_real_node_is_what_the_plan_says() {
         .unwrap()
     };
     let (old, new) = (dep(free_port(), "1"), dep(free_port(), "2"));
+    let last = dep(free_port(), "3");
     let run = async {
         let conn = control.node_conn(&me, &Default::default()).await;
         let q = Request::get("/node/v1/events").body(Body::empty()).unwrap();
@@ -402,7 +403,7 @@ async fn a_change_on_a_real_node_is_what_the_plan_says() {
         let mut evs = Box::pin(archaic_deploy_fleet::sse_events(res.into_body(), 1 << 20));
         let mut seen: Vec<ManagedContainer> = vec![];
         let mut orders = vec![];
-        for (id, d) in [("p1", &old), ("p2", &new)] {
+        for (id, d) in [("p1", &old), ("p2", &new), ("p3", &last)] {
             // as a control does it: from the last heartbeat to a plan, and the plan to the node
             let placed = Placed {
                 deployments: vec![d.clone()],
@@ -423,6 +424,9 @@ async fn a_change_on_a_real_node_is_what_the_plan_says() {
             .unwrap();
             if is_old {
                 plan.on_old_nodes(&[me].into());
+            }
+            if id == "p3" {
+                assert!(plan.stop_first(&d.name));
             }
             let why = plan.items[0].interrupts;
             let a = NodeApply {
@@ -482,11 +486,19 @@ async fn a_change_on_a_real_node_is_what_the_plan_says() {
         StepOutcome::Stopped,
     );
     assert_eq!(orders[0], (None, vec![started.clone(), ready.clone()]));
+    let first = vec![stopped.clone(), started.clone(), ready.clone()];
     let want = match is_old {
-        true => (Some(Interrupts::OldNode), vec![stopped, started, ready]),
+        true => (Some(Interrupts::OldNode), first.clone()),
         false => (None, vec![started, ready, stopped]),
     };
     assert_eq!(orders[1], want);
+    // confirmed by name, and the real Docker says beforehand that it has the image
+    let want = if is_old {
+        Interrupts::OldNode
+    } else {
+        Interrupts::Asked
+    };
+    assert_eq!(orders[2], (Some(want), first));
     let ports: Vec<_> = seen.iter().map(|c| c.port).collect();
-    assert_eq!(ports, [Some(new.placement.port.into_inner())]);
+    assert_eq!(ports, [Some(last.placement.port.into_inner())]);
 }

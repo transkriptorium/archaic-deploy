@@ -158,6 +158,10 @@ impl<H: ContainerRuntime> ContainerRuntime for PolicyHost<H> {
     async fn list_managed(&self) -> Result<Vec<ManagedContainer>, HostError> {
         self.inner.list_managed().await
     }
+    async fn takes(&self, spec: &ContainerSpec) -> Result<(), HostError> {
+        self.policy.check(spec).map_err(HostError::Refused)?;
+        self.inner.takes(spec).await
+    }
     async fn pull(&self, image: &str) -> Result<(), HostError> {
         self.policy.check_image(image).map_err(HostError::Refused)?;
         self.inner.pull(image).await

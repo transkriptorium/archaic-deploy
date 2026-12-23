@@ -493,6 +493,7 @@ pub fn router(host: Arc<dyn Host>, key: String, policy: AgentPolicy) -> Router {
                 }),
             )
             .route("/v1/containers", get(list).post(start))
+            .route("/v1/takes", post(takes))
             .route("/v1/containers/{id}", get(state))
             .route("/v1/containers/{id}/stop", post(stop))
             .route("/v1/containers/{id}/logs", get(logs))
@@ -525,6 +526,22 @@ async fn start(State(a): State<App>, Json(spec): Json<ContainerSpec>) -> Reply<S
         .start(&spec)
         .await
         .map(|id| Json(StartResponse { id }))
+        .map_err(host_fail)
+}
+
+/// Whether `start` would take it, and nothing more.
+async fn takes(
+    State(a): State<App>,
+    Json(spec): Json<ContainerSpec>,
+) -> Result<StatusCode, (StatusCode, Json<ErrorBody>)> {
+    let spec = a
+        .policy
+        .check(&spec)
+        .map_err(|e| fail(StatusCode::FORBIDDEN, e))?;
+    a.host
+        .takes(&spec)
+        .await
+        .map(|()| StatusCode::NO_CONTENT)
         .map_err(host_fail)
 }
 

@@ -1250,3 +1250,101 @@ async fn every_answer_says_the_version() {
     }
     done(r);
 }
+
+/// The node dies at any point of a change that has to stop the old one first. Started again it goes on with the new one, and never
+/// runs both.
+#[tokio::test]
+async fn a_node_started_again_in_the_middle_of_a_change_runs_one() {
+    let old = dep("pero", 8300, false);
+    let (new, mut it) = change(&old, "c-old", 8301);
+    it.interrupts = Some(archaic_deploy_core::Interrupts::Asked);
+    // where both would have the same port, the new one is all that runs, wherever it died
+    let mut same = new.clone();
+    same.placement.port = old.placement.port;
+    let mut first = it.clone();
+    first.to = Some(same.placement.clone());
+    for (at_stop, new, it) in [
+        (true, &same, &first),
+        (false, &same, &first),
+        (false, &new, &it),
+    ] {
+        let fake = FakeHost::default();
+        fake.add(running(&old, "c-old", "fleet-a"));
+        let (r, c, me) = rig("apply-died", fake.clone(), true, |dir| {
+            write_desired(dir, vec![old.clone()])
+        })
+        .await;
+        let (conn, _evs) = connect(c.as_ref().unwrap(), &me).await;
+        fake.stall(at_stop, !at_stop);
+        let start = apply(Phase::Start, vec![it.clone()], vec![new.clone()]);
+        assert_eq!(put_desired(&conn, &start).await, StatusCode::ACCEPTED);
+        eventually("it is in the middle", || {
+            fake.calls().contains(&"stalled".into())
+        })
+        .await;
+        r.node.abort();
+        let list = std::fs::read(r.dir.join(DESIRED_FILE)).unwrap();
+        fake.stall(false, false);
+        let (again, _c, _me) = rig("apply-again", fake.clone(), false, |dir| {
+            std::fs::write(dir.join(DESIRED_FILE), &list).unwrap()
+        })
+        .await;
+        let name = container_spec(new, None).unwrap().name;
+        let one = || {
+            fake.containers()
+                .iter()
+                .map(|c| c.name.clone())
+                .eq([name.clone()])
+        };
+        eventually("only the new one runs", one).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(one(), "{:?}", fake.containers());
+        let starts = fake
+            .calls()
+            .iter()
+            .filter(|c| c.starts_with("start"))
+            .count();
+        assert_eq!(starts, 1, "{:?}", fake.calls());
+        done(again);
+        done(r);
+    }
+}
+
+/// The control goes away in the middle of a phase and is started again: the node ends the phase by itself, and the new connection
+/// says so. What the control then sends a second time finds nothing to do and stops nothing.
+#[tokio::test]
+async fn a_control_started_again_in_the_middle_finds_the_phase_done() {
+    let old = dep("pero", 8300, false);
+    let (new, it) = change(&old, "c-old", 8301);
+    let fake = FakeHost::default();
+    fake.add(running(&old, "c-old", "fleet-a"));
+    let (r, c, me) = rig("apply-control", fake, true, |dir| {
+        write_desired(dir, vec![old.clone()])
+    })
+    .await;
+    let c = c.unwrap();
+    // the new one is not ready before the control is gone
+    r.probe.dead.lock().unwrap().push(8301);
+    let start = apply(Phase::Start, vec![it], vec![new.clone()]);
+    {
+        let (conn, evs) = connect(&c, &me).await;
+        assert_eq!(put_desired(&conn, &start).await, StatusCode::ACCEPTED);
+        let begun = || r.fake.calls().iter().any(|c| c.starts_with("start"));
+        eventually("the new one is started", begun).await;
+        drop(evs);
+        drop(conn);
+    }
+    r.probe.dead.lock().unwrap().clear();
+    let (conn, mut evs) = connect(&c, &me).await;
+    let hb = beat_where(&mut evs, |hb| hb.desired_plan.as_deref() == Some("p1")).await;
+    assert!(kept(&r) == [new.clone()]);
+    let there: Vec<_> = hb.containers.iter().map(|c| c.name.clone()).collect();
+    assert_eq!(there, [container_spec(&new, None).unwrap().name]);
+    let before = r.fake.calls();
+    assert_eq!(
+        put_when_free(&conn, &start).await,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(r.fake.calls(), before);
+    done(r);
+}

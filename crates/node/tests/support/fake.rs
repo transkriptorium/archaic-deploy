@@ -19,6 +19,8 @@ struct Inner {
     calls: Vec<String>,
     next: u32,
     stall_pull: bool,
+    stall_stop: bool,
+    stall_start: bool,
     started: Vec<ContainerSpec>,
 }
 
@@ -40,6 +42,11 @@ impl FakeHost {
     pub fn stall_pull(&self, on: bool) {
         self.0.lock().unwrap().stall_pull = on;
     }
+    /// The next stop, or the next start, never ends: here the node dies in the middle of it.
+    pub fn stall(&self, stop: bool, start: bool) {
+        let mut g = self.0.lock().unwrap();
+        (g.stall_stop, g.stall_start) = (stop, start);
+    }
     pub fn calls(&self) -> Vec<String> {
         self.0.lock().unwrap().calls.clone()
     }
@@ -55,6 +62,10 @@ impl FakeHost {
 #[async_trait]
 impl ContainerRuntime for FakeHost {
     async fn start(&self, spec: &ContainerSpec) -> Result<ContainerId, HostError> {
+        if self.0.lock().unwrap().stall_start {
+            self.0.lock().unwrap().calls.push("stalled".into());
+            std::future::pending::<()>().await;
+        }
         let mut g = self.0.lock().unwrap();
         let dep = &spec.labels[LABEL_DEPLOYMENT];
         // without the digits of its content: most tests are not about them
@@ -77,6 +88,10 @@ impl ContainerRuntime for FakeHost {
         Ok(id)
     }
     async fn stop(&self, id: &ContainerId) -> Result<(), HostError> {
+        if self.0.lock().unwrap().stall_stop {
+            self.0.lock().unwrap().calls.push("stalled".into());
+            std::future::pending::<()>().await;
+        }
         let mut g = self.0.lock().unwrap();
         g.calls.push(format!("stop {}", id.0));
         g.containers.retain(|c| c.id != *id);

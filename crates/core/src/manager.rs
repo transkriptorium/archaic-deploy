@@ -814,14 +814,19 @@ impl Manager {
         e.into()
     }
 
-    /// Before a start: another container of the deployment that has ended goes, and one that runs too when `running`.
-    async fn clear(&self, host: &dyn Host, spec: &ContainerSpec, running: bool) {
+    /// Before a start: another container of the deployment that has ended goes, and one that runs when `goes` says so.
+    async fn clear(
+        &self,
+        host: &dyn Host,
+        spec: &ContainerSpec,
+        goes: impl Fn(&ManagedContainer) -> bool,
+    ) {
         for c in host.list_managed().await.unwrap_or_default() {
             let own = spec.labels.get(LABEL_DEPLOYMENT).map(String::as_str)
                 == Some(c.deployment.as_ref())
                 && c.labels.get(LABEL_FLEET) == spec.labels.get(LABEL_FLEET);
             let runs = c.state == ContainerState::Running;
-            if own && c.name != spec.name && (running || !runs) {
+            if own && c.name != spec.name && (!runs || goes(&c)) {
                 // if it cannot be stopped, the start says what is in the way
                 let _ = host.stop(&c.id).await;
             }
@@ -850,7 +855,7 @@ impl Manager {
         // a new one that never got ready may still have the room of the one that a node has to bring back
         if fit.is_err() && self.by_hash() && !self.beside.load(std::sync::atomic::Ordering::Relaxed)
         {
-            self.clear(host.as_ref(), &spec, true).await;
+            self.clear(host.as_ref(), &spec, |_| true).await;
             fit = fits().await?;
         }
         let mib = match fit {
@@ -863,8 +868,18 @@ impl Manager {
                 return Err(ManagerError::Fit(fe));
             }
         };
-        // this one takes its place and its port; on a node, and in an apply, what may run side by side is decided there
-        self.clear(host.as_ref(), &spec, !self.by_hash()).await;
+        // This one takes its place. An apply decides itself what runs side by side. A node that died in the middle of a change
+        // finds what was left, and two never run that have one port or write to one folder.
+        let apply = self.beside.load(std::sync::atomic::Ordering::Relaxed);
+        let mounts = match &d.settings {
+            Settings::Vllm(s) => &s.mounts,
+            Settings::Service(s) => &s.mounts,
+        };
+        let writes = mounts.iter().any(|m| !m.read_only && !m.scratch);
+        let port = d.placement.port.into_inner();
+        let goes =
+            |c: &ManagedContainer| !self.by_hash() || !apply && (writes || c.port == Some(port));
+        self.clear(host.as_ref(), &spec, goes).await;
         let id = host
             .start(&spec)
             .await

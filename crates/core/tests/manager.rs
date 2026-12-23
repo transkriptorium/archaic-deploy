@@ -732,3 +732,41 @@ async fn a_node_forgets_a_deployment_without_stopping_it() {
         assert_eq!(stops, !node, "{:?}", r.host.calls());
     }
 }
+
+/// A node that died in the middle of a change: one of them runs, whichever its list says.
+#[tokio::test]
+async fn a_node_never_runs_two_that_write_to_one_folder() {
+    for (mount, stops) in [
+        (
+            "{host_path: /w/d, container_path: /w, read_only: false}",
+            true,
+        ),
+        (
+            "{host_path: /w/d, container_path: /w, read_only: false, scratch: true}",
+            false,
+        ),
+        (
+            "{host_path: /w/d, container_path: /w, read_only: true}",
+            false,
+        ),
+    ] {
+        for beside in [false, true] {
+            let r = rig();
+            r.mgr.set_adopt_by_hash(true);
+            r.mgr.set_beside(beside);
+            r.host
+                .add_container("left", "qwen", ContainerState::Running);
+            r.host
+                .set_container_label("left", LABEL_SPEC_HASH, "of another content");
+            let mut d = dep("qwen", 8300, "here");
+            let Settings::Vllm(s) = &mut d.settings else {
+                panic!()
+            };
+            s.mounts = vec![serde_yaml::from_str(mount).unwrap()];
+            r.mgr.deploy(d).await.unwrap();
+            let stopped = r.host.calls().contains(&"stop left".to_owned());
+            assert!(r.host.calls().iter().any(|c| c.starts_with("start")));
+            assert_eq!(stopped, stops && !beside, "{mount} {beside}");
+        }
+    }
+}

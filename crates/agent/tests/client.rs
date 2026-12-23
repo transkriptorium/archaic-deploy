@@ -195,10 +195,21 @@ async fn an_old_agent_is_asked_before_a_long_name_is_sent() {
     let long = |n: usize| {
         let mut s = spec("registry.example/vllm:1");
         s.name = format!("archaic-deploy-{}-0123abcd", "a".repeat(n));
+        s.labels.insert(LABEL_DEPLOYMENT.into(), "a".repeat(n));
         s
     };
-    let new = AgentClient::new(agent(Arc::new(FakeHost::new())).await, "k".into());
-    assert!(new.takes(&long(63)).await.is_ok());
+    let host = Arc::new(FakeHost::new());
+    let new = AgentClient::new(agent(host.clone()).await, "k".into());
+    new.takes(&long(63)).await.unwrap();
+    // it says what its policy and its machine refuse, and starts nothing for it
+    let e = new.takes(&spec("evil.example/x")).await.unwrap_err();
+    assert!(e.to_string().contains("not allowed"), "{e}");
+    let e = new
+        .takes(&spec("registry.example/absent:1"))
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("not on the machine"), "{e}");
+    assert!(host.list_managed().await.unwrap().is_empty());
     // one of before: the same answers, and no word about its version
     let old = Router::new().route(
         "/v1/containers",

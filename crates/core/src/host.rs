@@ -59,7 +59,7 @@ pub trait ContainerRuntime: Send + Sync {
     async fn list_managed(&self) -> Result<Vec<ManagedContainer>, HostError>;
     /// Fetches `image` so a later `start` finds it locally.
     async fn pull(&self, image: &str) -> Result<(), HostError>;
-    /// Whether it would refuse `spec` for what it is, asked before anything is stopped for it.
+    /// Whether it could start `spec`: the image is there, and nothing in it is refused. Asked before anything is stopped for it.
     async fn takes(&self, _spec: &ContainerSpec) -> Result<(), HostError> {
         Ok(())
     }

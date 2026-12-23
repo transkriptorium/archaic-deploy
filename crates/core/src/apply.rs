@@ -528,6 +528,8 @@ async fn start_dead(
             // the same look at the card as before any other start
             let gpus = host.gpus().await.map_err(|e| e.to_string())?;
             check_fit(d, &gpus).map_err(|e| e.to_string())?;
+            // its old log goes only when the new one can start
+            host.takes(&spec).await.map_err(|e| e.to_string())?;
             // one of an earlier version has another name, and would stay beside the new one
             if now.iter().any(|c| c.id == *id && c.name != spec.name) {
                 host.stop(id).await.map_err(|e| e.to_string())?;
