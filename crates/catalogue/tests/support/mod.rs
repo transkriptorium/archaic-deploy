@@ -102,6 +102,8 @@ pub struct Shelf {
     /// 0 is as it should be.
     pub manifest_status: u16,
     pub hang: bool,
+    /// Every question gets this, as from something in front of the registry.
+    pub all: Option<(u16, &'static str)>,
 }
 
 #[derive(Clone)]
@@ -200,6 +202,9 @@ async fn answer(State(shelf): State<Arc<Mutex<Shelf>>>, req: Request) -> Respons
         std::future::pending::<()>().await;
     }
     let s = shelf.lock().unwrap();
+    if let Some((status, words)) = s.all {
+        return say(status, words);
+    }
     if path == "/token" {
         return say(200, {
             let t = format!("abc{}", s.token);
