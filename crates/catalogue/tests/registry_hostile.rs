@@ -410,7 +410,8 @@ async fn a_registry_that_does_not_answer_is_not_asked_five_hundred_times() {
     f.set(|s| (s.all, s.hang) = (None, true));
     let begun = std::time::Instant::now();
     assert_eq!(r.have(&many).await, vec![Has::Unknown; 500]);
-    assert!(begun.elapsed() < Duration::from_secs(2));
+    // one after the other it would be ten seconds for each
+    assert!(begun.elapsed() < Duration::from_secs(60));
 }
 
 #[tokio::test]

@@ -83,18 +83,6 @@ impl ContainerRuntime for Fake {
                 c.id.0 = "theirs".into();
                 c.state = ContainerState::Exited { code: -1 };
             }
-            tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                for c in st
-                    .lock()
-                    .unwrap()
-                    .0
-                    .iter_mut()
-                    .filter(|c| c.id.0 == "theirs")
-                {
-                    c.state = ContainerState::Running;
-                }
-            });
             return Err(HostError::Other("the name is already in use".into()));
         }
         tokio::time::sleep(self.start_takes).await;
@@ -155,7 +143,13 @@ impl ContainerRuntime for Fake {
         Ok(self.said.clone())
     }
     async fn list_managed(&self) -> Result<Vec<ManagedContainer>, HostError> {
-        Ok(self.containers())
+        let now = self.containers();
+        // the other apply's container has been seen once before it runs
+        let mut g = self.st.lock().unwrap();
+        for c in g.0.iter_mut().filter(|c| c.id.0 == "theirs") {
+            c.state = ContainerState::Running;
+        }
+        Ok(now)
     }
     async fn pull(&self, _: &str) -> Result<(), HostError> {
         Ok(())

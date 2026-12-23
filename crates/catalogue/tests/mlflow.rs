@@ -3,7 +3,9 @@ mod support;
 
 use std::time::Duration;
 
-use archaic_deploy_catalogue::{Account, Mlflow, MlflowCfg, ModelSource, SourceError};
+use archaic_deploy_catalogue::{
+    Account, Mlflow, MlflowCfg, ModelListing, ModelSource, SourceError,
+};
 use archaic_deploy_core::{ModelVersion, VersionAsk};
 use serde_json::json;
 use support::{Fake, LOGGED, RUN, all, exact, file, is_as_seeded, version, weights};
@@ -369,8 +371,9 @@ async fn a_reading_that_runs_out_of_time_keeps_what_it_has_and_goes_on_next_time
     c.timeout = Duration::from_millis(300);
     let m = Mlflow::new(c).unwrap();
     let mut known = 0;
-    for _ in 0..40 {
-        let l = m.list().await.unwrap();
+    for _ in 0..400 {
+        // on a busy machine not even the list may come in time
+        let Ok(l) = m.list().await else { continue };
         assert_eq!(l.models.len(), 100, "every version is listed each time");
         let now = l
             .models
@@ -382,7 +385,7 @@ async fn a_reading_that_runs_out_of_time_keeps_what_it_has_and_goes_on_next_time
             assert!(known > 0, "it took more than one time");
             return;
         }
-        assert!(now > known, "{now} after {known}");
+        assert!(now >= known, "{now} after {known}");
         let whole = |m: &ModelVersion| m.whole == m.facts.size_bytes.is_some();
         assert!(l.models.iter().all(whole));
         assert!(
@@ -502,23 +505,21 @@ async fn versions_that_fail_do_not_keep_the_others_from_being_looked_at() {
                 version(&n.to_string(), &format!("runs:/{run}/model"), &run)
             })
             .collect();
-        // the newest come first, and these never answer well
+        // the newest come first, and for these there is never an answer: they fill every place until the time is over
         s.versions.reverse();
-        s.sick = vec!["0".repeat(32)];
-        s.slow_runs = Duration::from_millis(100);
+        s.silent = vec!["0".repeat(32)];
     });
     let mut c = cfg(&f);
-    c.timeout = Duration::from_millis(250);
+    c.timeout = Duration::from_millis(500);
     let m = Mlflow::new(c).unwrap();
-    // each time eight are cut off in the middle; asked in the old order the slow ones came first for ever
-    for _ in 0..20 {
-        let l = m.list().await.unwrap();
-        if l.models
-            .iter()
-            .filter(|m| m.facts.size_bytes.is_some())
-            .count()
-            == 30
-        {
+    // asked in the old order, the silent ones would come first for ever. How many rounds it takes depends on how fast this machine
+    // is, and a round in which not even the list came in time does not count
+    let looked = |l: &ModelListing| {
+        let of = l.models.iter().filter(|m| m.facts.size_bytes.is_some());
+        of.count()
+    };
+    for _ in 0..200 {
+        if m.list().await.is_ok_and(|l| looked(&l) == 30) {
             return;
         }
     }

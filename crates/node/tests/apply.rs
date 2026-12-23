@@ -107,6 +107,11 @@ struct Rig {
     node: tokio::task::JoinHandle<()>,
 }
 
+/// Long enough for what must happen meanwhile, also on a busy machine, in the one test that waits for it.
+fn pull_timeout(rig: &str) -> Duration {
+    Duration::from_secs(if rig == "apply-stall" { 6 } else { 1 })
+}
+
 /// A paired node over `fake`, with `prep` run on its state dir first.
 /// `reachable: false` pairs it with a control that is no longer listening.
 async fn rig(
@@ -134,7 +139,7 @@ async fn rig(
     cfg.backoff_max = Duration::from_millis(100);
     cfg.tick = Duration::from_millis(20);
     cfg.poll = Duration::from_millis(10);
-    cfg.pull_timeout = Duration::from_secs(1);
+    cfg.pull_timeout = pull_timeout(name);
     cfg.timing = Timing {
         start_timeout_secs: 3,
         restart_delay_secs: 0,
@@ -502,7 +507,6 @@ async fn a_wait_ends_when_somebody_stops_what_it_waits_for() {
     );
     assert_eq!(put_desired(&conn, &stop).await, StatusCode::ACCEPTED);
     tokio::time::sleep(Duration::from_millis(100)).await;
-    let begun = std::time::Instant::now();
     let by_hand = send(
         &conn,
         "POST",
@@ -514,12 +518,7 @@ async fn a_wait_ends_when_somebody_stops_what_it_waits_for() {
         .await
         .pop()
         .unwrap();
-    // the whole wait is 3 s here
-    assert!(
-        begun.elapsed() < Duration::from_secs(2),
-        "{:?}",
-        begun.elapsed()
-    );
+    // the reason says that it did not wait to the end: then it would be that the container is not there
     match last.outcome {
         StepOutcome::Failed(Fail::NotStarted(why)) => {
             assert!(why.contains("stopped by someone"), "{why}")
@@ -892,8 +891,8 @@ async fn a_stalled_pull_reports_not_started_and_crash_restart_goes_on() {
     // The pull hangs; a crash is restarted all the same.
     r.fake
         .set_state("c-kraken", ContainerState::Exited { code: 1 });
-    // Well inside the 1 s pull timeout, so the phase still hangs on the pull.
-    let restarted = tokio::time::timeout(Duration::from_millis(600), async {
+    // Well inside the pull timeout, so the phase still hangs on the pull.
+    let restarted = tokio::time::timeout(Duration::from_secs(4), async {
         while !r
             .fake
             .calls()

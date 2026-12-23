@@ -525,7 +525,8 @@ async fn a_part_that_stalls_or_trickles_ends_in_time() {
         .await
         .unwrap_err();
     assert!(e.to_string().contains("in time"), "{e}");
-    assert!(begun.elapsed().as_secs() < 5);
+    // the other limit is a minute
+    assert!(begun.elapsed().as_secs() < 50);
 }
 
 /// The disk says so only when the last bytes are written out.

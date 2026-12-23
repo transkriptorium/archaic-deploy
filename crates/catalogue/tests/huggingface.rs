@@ -679,8 +679,8 @@ async fn one_with_a_new_name_is_named_with_it_and_hides_no_other() {
 async fn a_hub_that_wants_quiet_gets_it() {
     let f = Fake::start().await;
     for (head, says, secs) in [
-        ("retry-after", "1", "1 s"),
-        ("ratelimit", "\"api\";r=0;t=1", "1 s"),
+        ("retry-after", "30", "30 s"),
+        ("ratelimit", "\"api\";r=0;t=30", "30 s"),
         ("retry-after", "tomorrow", "60 s"),
         ("retry-after", "99999999", "3600 s"),
     ] {
@@ -690,16 +690,25 @@ async fn a_hub_that_wants_quiet_gets_it() {
         });
         let h = hub(&f);
         let e = h.list().await.unwrap_err().to_string();
-        assert!(e.contains(&format!("for {secs}")), "{says}: {e}");
+        // a second may have passed
+        let less = secs.replace("30 s", "29 s");
+        let told = e.contains(&format!("for {secs}")) || e.contains(&format!("for {less}"));
+        assert!(told, "{says}: {e}");
         let before = f.asked().len();
         f.set(|h| h.api_status = 200);
         assert!(h.list().await.is_err());
         assert_eq!(f.asked().len(), before, "not asked again before then");
-        if secs == "1 s" {
-            tokio::time::sleep(Duration::from_millis(1100)).await;
-            assert_eq!(h.list().await.unwrap().models.len(), 1);
-        }
     }
+    // and then it is asked again
+    f.set(|h| {
+        h.api_status = 429;
+        h.api_heads = vec![("retry-after", "1".into())];
+    });
+    let h = hub(&f);
+    h.list().await.unwrap_err();
+    f.set(|h| h.api_status = 200);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(h.list().await.unwrap().models.len(), 1);
 }
 
 #[tokio::test]
