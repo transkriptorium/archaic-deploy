@@ -117,6 +117,8 @@ pub struct SwitchProbe {
     pub inflight: Arc<AtomicU64>,
     /// The next answers, before `up` counts.
     pub next: Arc<Mutex<std::collections::VecDeque<bool>>>,
+    /// How often anything was asked.
+    pub asked: Arc<AtomicU64>,
 }
 
 impl SwitchProbe {
@@ -126,6 +128,7 @@ impl SwitchProbe {
             delay_ms: Arc::default(),
             inflight: Arc::default(),
             next: Arc::default(),
+            asked: Arc::default(),
         }
     }
 }
@@ -134,6 +137,7 @@ impl SwitchProbe {
 impl Probe for SwitchProbe {
     async fn probe(&self, _: &Url, _: ServiceKind) -> Observed {
         self.inflight.fetch_add(1, Ordering::SeqCst);
+        self.asked.fetch_add(1, Ordering::SeqCst);
         let ms = self.delay_ms.load(Ordering::SeqCst);
         tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
         self.inflight.fetch_sub(1, Ordering::SeqCst);

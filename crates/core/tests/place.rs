@@ -666,7 +666,7 @@ fn a_pin_wins_over_best_fit() {
 #[test]
 fn place_checked_accepts_a_cpu_node_placement() {
     let f = cpu_fleet(false);
-    let (file, p) = place_checked(&svc_wanted(&f, "kraken", 0), &f, &[]).unwrap();
+    let (file, p) = place_checked(&svc_wanted(&f, "kraken", 0), &f, &[], &[]).unwrap();
     assert!(p.deployments[0].placement.cpu_only);
     assert_eq!(file.deployments.len(), 1);
 }
@@ -754,4 +754,49 @@ fn an_unknown_mount_placeholder_is_refused() {
         e.to_string().contains("only placeholder is {deployment}"),
         "{e}"
     );
+}
+
+/// A container of `name` on `host` that has this port.
+fn on(host: &str, name: &str, port: u16) -> Live {
+    Live {
+        host: HostName::try_new(host).unwrap(),
+        id: ContainerId(format!("c-{name}")),
+        deployment: DeploymentName::try_new(name).unwrap(),
+        name: String::new(),
+        state: ContainerState::Running,
+        spec_hash: None,
+        fleet: Some("f".into()),
+        image: String::new(),
+        port: Some(port),
+    }
+}
+
+#[test]
+fn a_new_service_gets_no_port_that_a_running_container_still_has() {
+    let f = cpu_fleet(true);
+    let w = svc_wanted(&f, "kraken", 0);
+    let port = |live: &[Live]| {
+        let p = place_beside(&w, &f, &[], live).unwrap();
+        p.deployments[0].placement.port.into_inner()
+    };
+    assert_eq!(port(&[]), 8300);
+    assert_eq!(
+        port(&[on("cpu2", "old-0", 8300), on("cpu2", "old-1", 8301)]),
+        8302
+    );
+    // its own container goes before it starts, one on another machine is not in the way, and one that does not run has no port
+    assert_eq!(port(&[on("cpu2", "kraken-0", 8300)]), 8300);
+    assert_eq!(port(&[on("cpu1", "old-0", 8300)]), 8300);
+    let mut dead = on("cpu2", "old-0", 8300);
+    dead.state = ContainerState::Exited { code: 1 };
+    assert_eq!(port(&[dead]), 8300);
+    // somebody else's is found and named by the plan, as before
+    let mut foreign = on("cpu2", "old-0", 8300);
+    foreign.fleet = None;
+    assert_eq!(port(&[foreign]), 8300);
+    // no port is free: the plan can still be made, and one has to go by hand first
+    let all: Vec<_> = (8300..=8305)
+        .map(|p| on("cpu2", &format!("old-{p}"), p))
+        .collect();
+    assert_eq!(port(&all), 8300);
 }

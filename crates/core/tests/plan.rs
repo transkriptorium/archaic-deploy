@@ -257,3 +257,26 @@ fn gpu_change_is_update() {
         [Action::Update]
     );
 }
+
+#[test]
+fn a_dead_container_is_replaced_unless_it_sleeps_until_needed() {
+    let mut p = placed("v/v:1", 8300, "0.5");
+    let mut live = live_of(&p, Some(F));
+    live[0].state = ContainerState::Exited { code: 128 };
+    // as Docker tells of a container that does not run
+    live[0].port = None;
+    let pl = plan(&p, &live);
+    assert_eq!(actions(&pl), [Action::Update]);
+    assert_eq!(pl.items[0].reason, "its container does not run");
+    assert_eq!(pl.items[0].container, Some(live[0].id.clone()));
+    assert!(pl.warnings.is_empty(), "{:?}", pl.warnings);
+
+    p.deployments[0].policy.kind = PolicyKind::OnDemand;
+    assert_eq!(actions(&plan(&p, &live)), [Action::Keep]);
+    // it was moved and died: its source still does the work
+    let mut source = live_of(&p, Some(F)).remove(0);
+    source.host = HostName::try_new("gpu0").unwrap();
+    source.id = ContainerId("source".into());
+    live.push(source);
+    assert_eq!(actions(&plan(&p, &live)), [Action::Delete, Action::Update]);
+}

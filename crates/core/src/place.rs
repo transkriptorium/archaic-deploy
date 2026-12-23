@@ -5,9 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
 
 use crate::{
-    ConfigError, Deployment, DeploymentName, FleetFile, GpuFraction, HostName, Live, MaxModelLen,
-    ModelId, Mount, Placement, PolicyKind, Port, ServiceKind, ServiceSettings, Settings, VllmEntry,
-    VllmSettings, Wanted, WantedEntry, container_spec, spec_hash, validate_deployment,
+    ConfigError, ContainerState, Deployment, DeploymentName, FleetFile, GpuFraction, HostName,
+    Live, MaxModelLen, ModelId, Mount, Placement, PolicyKind, Port, ServiceKind, ServiceSettings,
+    Settings, VllmEntry, VllmSettings, Wanted, WantedEntry, container_spec, spec_hash,
+    validate_deployment,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -185,11 +186,31 @@ fn fits_error(cards: &[Card], w: &Wanted) -> PlaceError {
     }
 }
 
-fn lowest_free(fleet: &FleetFile, host: &HostName, used: &BTreeSet<Port>) -> Option<Port> {
+/// The lowest port of the host's range that nothing placed has, and no other container of this fleet that still runs: until
+/// `name` is ready that one keeps running beside it. When there is none like that, one whose container has to go first.
+fn lowest_free(
+    fleet: &FleetFile,
+    host: &HostName,
+    used: &BTreeSet<Port>,
+    live: &[Live],
+    name: &DeploymentName,
+) -> Option<Port> {
     let r = fleet.hosts.get(host)?.ports;
-    (r.from.into_inner()..=r.to.into_inner())
-        .filter_map(|p| Port::try_new(p).ok())
-        .find(|p| !used.contains(p))
+    let held = |p: &Port| {
+        live.iter().any(|l| {
+            l.host == *host
+                && l.deployment != *name
+                && l.state == ContainerState::Running
+                && l.is_ours(&fleet.fleet)
+                && l.port == Some(p.into_inner())
+        })
+    };
+    let free = || {
+        (r.from.into_inner()..=r.to.into_inner())
+            .filter_map(|p| Port::try_new(p).ok())
+            .filter(|p| !used.contains(p))
+    };
+    free().find(|p| !held(p)).or_else(|| free().next())
 }
 
 fn inside(m: &Mount, roots: &[String]) -> bool {
@@ -305,6 +326,16 @@ pub fn place(
     fleet: &FleetFile,
     current: &[Deployment],
 ) -> Result<Placed, PlaceError> {
+    place_beside(wanted, fleet, current, &[])
+}
+
+/// `place`, with ports that no container in `live` has which is to go or to be replaced under another name.
+pub fn place_beside(
+    wanted: &[Wanted],
+    fleet: &FleetFile,
+    current: &[Deployment],
+    live: &[Live],
+) -> Result<Placed, PlaceError> {
     let mut cards: Vec<Card> = fleet
         .hosts
         .iter()
@@ -411,11 +442,17 @@ pub fn place(
         };
         let port = match pin.port {
             Some(p) => p,
-            None => lowest_free(fleet, &pin.host, used.entry(pin.host.clone()).or_default())
-                .ok_or_else(|| PlaceError::PortsExhausted {
-                    name: w.name.clone(),
-                    host: pin.host.clone(),
-                })?,
+            None => lowest_free(
+                fleet,
+                &pin.host,
+                used.entry(pin.host.clone()).or_default(),
+                live,
+                &w.name,
+            )
+            .ok_or_else(|| PlaceError::PortsExhausted {
+                name: w.name.clone(),
+                host: pin.host.clone(),
+            })?,
         };
         put(&mut cards, &mut used, &mut at, i, c, port);
     }
@@ -473,11 +510,17 @@ pub fn place(
                 return Err(fits_error(&cards, w));
             };
             let host = cards[c].host.clone();
-            let port = lowest_free(fleet, &host, used.entry(host.clone()).or_default())
-                .ok_or_else(|| PlaceError::PortsExhausted {
-                    name: w.name.clone(),
-                    host,
-                })?;
+            let port = lowest_free(
+                fleet,
+                &host,
+                used.entry(host.clone()).or_default(),
+                live,
+                &w.name,
+            )
+            .ok_or_else(|| PlaceError::PortsExhausted {
+                name: w.name.clone(),
+                host,
+            })?;
             put(&mut cards, &mut used, &mut at, i, c, port);
         }
     }
