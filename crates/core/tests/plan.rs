@@ -274,3 +274,144 @@ fn whether_a_container_runs_changes_no_plan() {
     );
     check_fresh(&before, &now).unwrap();
 }
+
+/// `what` on the card, and a container of it with another content, on a port of its own.
+fn changed(tier: &str) -> (Placed, Vec<Live>) {
+    let p = placed("v/v:1", 8300, tier);
+    let mut live = live_of(&p, Some(F));
+    live[0].spec_hash = Some("of another content".into());
+    live[0].port = Some(8301);
+    (p, live)
+}
+
+#[test]
+fn a_change_runs_beside_the_old_one_when_the_card_has_room() {
+    let (p, live) = changed("0.4");
+    let pl = plan(&p, &live);
+    assert_eq!(actions(&pl), [Action::Update]);
+    assert!(pl.items[0].beside() && pl.items[0].interrupts.is_none());
+    // what others use on the card counts: 1000 in all, 400 twice, 300 of others
+    let others = BTreeMap::from([((HostName::try_new("gpu1").unwrap(), 0), 300)]);
+    let pl = make_plan(F, &p, &live, None, &others).unwrap();
+    assert_eq!(
+        pl.items[0].interrupts,
+        Some(Interrupts::NoRoom { missing_mib: 102 })
+    );
+    assert!(!pl.items[0].beside());
+    // and of one that does not run there is only one
+    let (p, mut live) = changed("0.9");
+    assert!(plan(&p, &live).items[0].interrupts.is_some());
+    live[0].state = ContainerState::Exited { code: 1 };
+    assert_eq!(plan(&p, &live).items[0].interrupts, None);
+}
+
+#[test]
+fn a_plan_says_why_two_cannot_run_side_by_side() {
+    let (p, mut live) = changed("0.4");
+    live[0].port = Some(8300);
+    let pl = plan(&p, &live);
+    assert_eq!(pl.items[0].interrupts, Some(Interrupts::SamePort));
+    let (mut p, live) = changed("0.4");
+    let Settings::Vllm(s) = &mut p.deployments[0].settings else {
+        panic!()
+    };
+    s.mounts = vec![Mount {
+        host_path: "/models/own".into(),
+        container_path: "/own".into(),
+        read_only: false,
+        scratch: false,
+    }];
+    let pl = plan(&p, &live);
+    assert_eq!(pl.items[0].interrupts, Some(Interrupts::SharedFolder));
+    // each has a folder of its own
+    let mut own = p.clone();
+    let Settings::Vllm(s) = &mut own.deployments[0].settings else {
+        panic!()
+    };
+    s.mounts[0].scratch = true;
+    assert_eq!(plan(&own, &live).items[0].interrupts, None);
+    // the plan of a control that does not know of it yet is read as before
+    let mut v = serde_json::to_value(&pl.items[0]).unwrap();
+    v.as_object_mut().unwrap().remove("interrupts");
+    let old: PlanItem = serde_json::from_value(v).unwrap();
+    assert_eq!(old.interrupts, None);
+}
+
+/// Both run: an apply gave up while the new one was loading.
+#[test]
+fn of_two_containers_the_one_with_the_content_stays() {
+    let (p, mut live) = changed("0.4");
+    let mut new = live_of(&p, Some(F)).remove(0);
+    new.id = ContainerId("new".into());
+    live.push(new);
+    let pl = plan(&p, &live);
+    let of = |a: Action| pl.items.iter().find(|i| i.action == a).unwrap();
+    assert_eq!(of(Action::Keep).container, Some(ContainerId("new".into())));
+    assert_eq!(of(Action::Delete).container, Some(live[0].id.clone()));
+    assert!(of(Action::Delete).reason.contains("replaced"));
+}
+
+/// Each that goes beside is there twice at the same time.
+#[test]
+fn two_changes_on_one_card_share_its_room() {
+    let mut p = placed("v/v:1", 8300, "0.3");
+    let mut second = p.deployments[0].clone();
+    second.name = DeploymentName::try_new("vllm-org-a-1").unwrap();
+    second.placement.port = Port::try_new(8302).unwrap();
+    p.deployments.push(second);
+    p.budgets[0].always_on_mib *= 2;
+    let mut live = live_of(&p, Some(F));
+    for (n, l) in live.iter_mut().enumerate() {
+        l.spec_hash = Some("of another content".into());
+        l.port = Some(8303 + n as u16);
+    }
+    // 1000 in all: two of 300, and room for one more
+    let pl = plan(&p, &live);
+    assert_eq!(pl.items[0].interrupts, None);
+    assert!(matches!(
+        pl.items[1].interrupts,
+        Some(Interrupts::NoRoom { .. })
+    ));
+}
+
+/// A container of a version before the digits, under the plain name, and beside it the one that brought it back.
+#[test]
+fn of_two_alike_the_one_that_runs_stays() {
+    let p = placed("v/v:1", 8300, "0.4");
+    let good = live_of(&p, Some(F)).remove(0);
+    let mut dead = good.clone();
+    dead.id = ContainerId("dead".into());
+    dead.state = ContainerState::Exited { code: 137 };
+    for live in [[good.clone(), dead.clone()], [dead, good]] {
+        let pl = plan(&p, &live);
+        assert_eq!(actions(&pl), [Action::Keep, Action::Delete]);
+        assert_eq!(pl.items[1].container.as_ref().unwrap().0, "dead");
+        assert!(pl.warnings.is_empty(), "{:?}", pl.warnings);
+    }
+}
+
+#[test]
+fn a_plan_says_what_an_old_node_and_the_operator_do() {
+    let (p, live) = changed("0.4");
+    let name = p.deployments[0].name.clone();
+    let of = |h: &str| std::collections::BTreeSet::from([HostName::try_new(h).unwrap()]);
+    let mut pl = plan(&p, &live);
+    pl.on_old_nodes(&of("gpu2"));
+    assert!(pl.items[0].beside(), "that is another machine");
+    pl.on_old_nodes(&of("gpu1"));
+    assert_eq!(pl.items[0].interrupts, Some(Interrupts::OldNode));
+    assert!(!pl.items[0].beside());
+    let mut pl = plan(&p, &live);
+    assert!(pl.stop_first(&name));
+    assert_eq!(pl.items[0].interrupts, Some(Interrupts::Asked));
+    // a reason that is there stays
+    let (p, mut live) = changed("0.4");
+    live[0].port = Some(8300);
+    let mut pl = plan(&p, &live);
+    pl.on_old_nodes(&of("gpu1"));
+    assert!(pl.stop_first(&name));
+    assert_eq!(pl.items[0].interrupts, Some(Interrupts::SamePort));
+    // nothing is replaced
+    let mut pl = plan(&p, &live_of(&p, Some(F)));
+    assert!(!pl.stop_first(&name));
+}

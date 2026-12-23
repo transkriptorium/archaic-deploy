@@ -1,3 +1,4 @@
+use std::os::unix::fs::MetadataExt as _;
 use std::sync::Arc;
 use std::{
     net::SocketAddr,
@@ -6,7 +7,8 @@ use std::{
 
 use archaic_deploy_core::{
     BindAddr, CONTAINER_PORT, ContainerId, ContainerSpec, DeploymentName, Host, HostError,
-    LABEL_DEPLOYMENT, LABEL_FLEET, LABEL_SPEC_HASH, Port, check_closed,
+    LABEL_DEPLOYMENT, LABEL_FLEET, LABEL_SPEC_HASH, Port, VERSION_HEADER, check_closed,
+    deployment_in, is_digits,
 };
 use axum::{
     Json, Router,
@@ -231,15 +233,35 @@ impl AgentPolicy {
 
     /// Makes `<rw root>/<dep>` when `p` names it and it is missing; refuses a
     /// symlink or a non-directory there.
-    fn own_rw_dir(&self, p: &FsPath, dep: &str, made: &mut Vec<PathBuf>) -> Result<(), String> {
-        if !self.rw_roots.iter().any(|root| p == root.join(dep)) {
+    fn own_rw_dir(
+        &self,
+        p: &FsPath,
+        dep: &str,
+        container: &str,
+        made: &mut Vec<PathBuf>,
+    ) -> Result<(), String> {
+        // `<rw root>/<deployment>`, or in it the scratch folder of this one container
+        let mut roots = self.rw_roots.iter().map(|r| r.join(dep));
+        let Some(own) = roots.find(|own| p == own || is_scratch(p, own, container)) else {
             return Err(format!(
                 "writable mount {} is not <rw root>/{dep}",
                 p.display()
             ));
+        };
+        if p != own {
+            self.own_rw_dir(&own, dep, container, made)?;
         }
         match std::fs::create_dir(p) {
-            Ok(()) => made.push(p.into()),
+            Ok(()) => {
+                made.push(p.into());
+                // nobody can give a folder of one container its owner beforehand: it has that of the deployment's
+                if p != own
+                    && let Ok(m) = std::fs::metadata(&own)
+                    && let Err(e) = std::os::unix::fs::chown(p, Some(m.uid()), Some(m.gid()))
+                {
+                    eprintln!("{}: {e}", p.display());
+                }
+            }
             Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
                 return Err(format!("{}: {e}", p.display()));
             }
@@ -248,6 +270,24 @@ impl AgentPolicy {
         match std::fs::symlink_metadata(p) {
             Ok(md) if md.is_dir() => Ok(()),
             _ => Err(format!("{} is not a plain directory", p.display())),
+        }
+    }
+
+    /// Removes the scratch folders of a container that is gone: `<rw root>/<deployment>/<digits>`, which only a scratch mount
+    /// makes. A folder of the deployment itself is never touched.
+    pub fn clear_scratch(&self, container: &str, dep: &str) {
+        let digits = container.rsplit('-').next().unwrap_or_default();
+        if deployment_in(container, dep).is_none() || !is_digits(digits) {
+            return;
+        }
+        for root in &self.rw_roots {
+            let at = root.join(dep).join(digits);
+            // no link is followed
+            if std::fs::symlink_metadata(&at).is_ok_and(|m| m.is_dir())
+                && let Err(e) = std::fs::remove_dir_all(&at)
+            {
+                eprintln!("{}: {e}", at.display());
+            }
         }
     }
 
@@ -279,7 +319,11 @@ impl AgentPolicy {
         };
         check_closed(&spec.image, spec.closed, args, &spec.env, &spec.mounts)?;
         if spec.closed.is_none() {
-            return Ok(());
+            let label = spec.labels.get(LABEL_DEPLOYMENT);
+            return match label.filter(|n| n.starts_with("glue-")) {
+                Some(n) => Err(format!("{n} runs only `closed`")),
+                None => Ok(()),
+            };
         }
         let port_ok = port.is_some_and(|p| *p == CONTAINER_PORT.to_string())
             && spec.publish.is_some_and(|(_, _, c)| c == CONTAINER_PORT);
@@ -324,28 +368,22 @@ impl AgentPolicy {
         if !spec.labels.contains_key(LABEL_DEPLOYMENT) {
             return Err("the deployment label is required".into());
         }
-        let Some(dep) = spec
-            .name
-            .strip_prefix("archaic-deploy-")
-            .filter(|n| DeploymentName::try_new(*n).is_ok())
+        // the deployment, and the digits of what runs
+        let label = &spec.labels[LABEL_DEPLOYMENT];
+        let ok = DeploymentName::try_new(label.clone()).is_ok();
+        let Some(dep) = deployment_in(&spec.name, label)
+            .filter(|_| ok)
             .map(str::to_owned)
         else {
-            return Err(format!("container name {} is not allowed", spec.name));
+            return Err(format!(
+                "container name {} is not allowed: the deployment label is {label}",
+                spec.name
+            ));
         };
-        if self.node {
-            if spec.labels[LABEL_DEPLOYMENT] != dep {
-                return Err(format!(
-                    "the deployment label of {} is not {dep}",
-                    spec.name
-                ));
-            }
-            if let Some(l) = spec
-                .labels
-                .keys()
-                .find(|k| ![LABEL_DEPLOYMENT, LABEL_FLEET, LABEL_SPEC_HASH].contains(&k.as_str()))
-            {
-                return Err(format!("label {l} is not allowed"));
-            }
+        let ours = [LABEL_DEPLOYMENT, LABEL_FLEET, LABEL_SPEC_HASH];
+        let mut other = spec.labels.keys().filter(|k| !ours.contains(&k.as_str()));
+        if let Some(l) = other.next().filter(|_| self.node) {
+            return Err(format!("label {l} is not allowed"));
         }
         self.check_walls(&spec)?;
         if let Some((ip, host_port, _)) = spec.publish {
@@ -362,7 +400,7 @@ impl AgentPolicy {
                 && p.components()
                     .all(|c| !matches!(c, Component::ParentDir | Component::CurDir));
             if self.node && lexical && !m.read_only {
-                self.own_rw_dir(p, &dep, made)?;
+                self.own_rw_dir(p, &dep, &spec.name, made)?;
             }
             // A path that does not exist is refused; symlinks are resolved before any check.
             let real = if lexical { p.canonicalize().ok() } else { None };
@@ -376,7 +414,10 @@ impl AgentPolicy {
                 } else if m.read_only {
                     self.mount_roots.iter().any(|root| r.starts_with(root))
                 } else {
-                    self.rw_roots.iter().any(|root| r == root.join(&dep))
+                    self.rw_roots.iter().any(|root| {
+                        let own = root.join(&dep);
+                        r == own || is_scratch(r, &own, &spec.name)
+                    })
                 }
             };
             // On a node no component may be a symlink: what was checked is what Docker resolves.
@@ -409,6 +450,19 @@ impl AgentPolicy {
     }
 }
 
+/// Whether one of its mounts is a scratch folder: what lies there is of a container that ended.
+pub fn has_scratch(spec: &ContainerSpec) -> bool {
+    let digits = spec.name.rsplit('-').next().unwrap_or_default();
+    let of = |p: &str| FsPath::new(p).file_name().is_some_and(|n| n == digits);
+    is_digits(digits) && spec.mounts.iter().any(|m| !m.read_only && of(&m.host_path))
+}
+
+/// Whether `p` is the scratch folder of this container in its deployment's folder: called by the container's digits.
+fn is_scratch(p: &FsPath, own: &FsPath, container: &str) -> bool {
+    let digits = container.rsplit('-').next().unwrap_or_default();
+    is_digits(digits) && p == own.join(digits)
+}
+
 /// Removes the directories a refused `check_making` made; only empty ones go,
 /// and only these, never one that existed before (a running container may mount it).
 pub fn unmake(made: &[PathBuf]) {
@@ -439,15 +493,24 @@ pub fn router(host: Arc<dyn Host>, key: String, policy: AgentPolicy) -> Router {
                 }),
             )
             .route("/v1/containers", get(list).post(start))
+            .route("/v1/takes", post(takes))
             .route("/v1/containers/{id}", get(state))
             .route("/v1/containers/{id}/stop", post(stop))
             .route("/v1/containers/{id}/logs", get(logs))
             .layer(middleware::from_fn_with_state(app.clone(), auth))
+            .layer(middleware::map_response(say_version))
             .layer(DefaultBodyLimit::max(1 << 20));
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .merge(guarded)
         .with_state(app)
+}
+
+/// So that whoever asks knows what this program can do: see `VERSION_HEADER`.
+pub async fn say_version<B>(mut r: axum::http::Response<B>) -> axum::http::Response<B> {
+    let version = axum::http::HeaderValue::from_static(env!("CARGO_PKG_VERSION"));
+    r.headers_mut().insert(VERSION_HEADER, version);
+    r
 }
 
 async fn list(State(a): State<App>) -> Reply<Vec<archaic_deploy_core::ManagedContainer>> {
@@ -463,6 +526,22 @@ async fn start(State(a): State<App>, Json(spec): Json<ContainerSpec>) -> Reply<S
         .start(&spec)
         .await
         .map(|id| Json(StartResponse { id }))
+        .map_err(host_fail)
+}
+
+/// Whether `start` would take it, and nothing more.
+async fn takes(
+    State(a): State<App>,
+    Json(spec): Json<ContainerSpec>,
+) -> Result<StatusCode, (StatusCode, Json<ErrorBody>)> {
+    let spec = a
+        .policy
+        .check(&spec)
+        .map_err(|e| fail(StatusCode::FORBIDDEN, e))?;
+    a.host
+        .takes(&spec)
+        .await
+        .map(|()| StatusCode::NO_CONTENT)
         .map_err(host_fail)
 }
 

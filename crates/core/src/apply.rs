@@ -12,9 +12,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Action, Catalogue, ContainerState, Deployment, DeploymentName, DeploymentsFile, Expect,
-    FleetFile, GpuInfo, Host, HostName, LABEL_FLEET, Live, ManagedContainer, Manager, Placed, Plan,
-    PlanItem, PolicyKind, Probe, Readiness, RecipeReqs, State, Status, SystemClock, Timing, Wanted,
-    check_fit, container_spec, current_from_live, derive, evaluate, place_beside, requested_mib,
+    FleetFile, GpuInfo, Host, HostName, Interrupts, Live, Manager, Placed, Plan, PlanItem,
+    PolicyKind, Probe, Readiness, RecipeReqs, State, Status, SystemClock, Timing, Wanted,
+    check_fit, container_spec, current_from_live, derive, evaluate, own_container, place_beside,
+    requested_mib,
 };
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -25,6 +26,8 @@ pub struct ApplyOpts {
     pub force_leases: bool,
     /// What is kept or skipped and need not be ready before something is stopped.
     pub proceed_without: BTreeSet<DeploymentName>,
+    /// Whose old container may stop before the new one is ready, when both cannot run side by side.
+    pub stop_first: BTreeSet<DeploymentName>,
     /// Those that somebody else starts again when their container dies: a node, a server.
     pub looked_after: BTreeSet<DeploymentName>,
     pub wait: Duration,
@@ -38,6 +41,10 @@ pub enum Skip {
     HoldsLeases {
         n: u32,
     },
+    /// The old one would have to stop first, and nobody said that it may.
+    WouldInterrupt {
+        why: Interrupts,
+    },
     /// Leases appeared while the replacements were starting, so the old container stays.
     LateLeases {
         n: u32,
@@ -50,6 +57,12 @@ impl std::fmt::Display for Skip {
             Self::NeedsAllowMoves => write!(f, "needs --allow-moves"),
             Self::HoldsLeases { n } => {
                 write!(f, "holds {n} active lease(s), needs --force-leases")
+            }
+            Self::WouldInterrupt { why } => {
+                write!(
+                    f,
+                    "would be down until the new one is ready ({why}), needs --stop-first <name>"
+                )
             }
             Self::LateLeases { n } => write!(f, "{n} lease(s) appeared"),
         }
@@ -359,14 +372,10 @@ pub async fn standing<'a>(
     }
     let mut all = Vec::new();
     for d in stay {
-        let own = |c: &&ManagedContainer| {
-            c.deployment == d.name && c.labels.get(LABEL_FLEET) == file.fleet.as_ref()
-        };
         let container = match &listed[&d.placement.host] {
             Err(_) => None,
             Ok(l) => Some(
-                l.iter()
-                    .find(own)
+                own_container(l, d, file.fleet.as_ref())
                     .map_or(ContainerState::Missing, |c| c.state),
             ),
         };
@@ -503,13 +512,12 @@ async fn start_dead(
         }
         // as it is now: it may have come back since the plan was made
         let now = host.list_managed().await.unwrap_or_default();
-        let own = |c: &&ManagedContainer| {
-            c.deployment == d.name && c.labels.get(LABEL_FLEET) == Some(&plan.fleet)
-        };
-        let Some((id, code)) = now.iter().find(own).and_then(|c| match c.state {
-            ContainerState::Exited { code } => Some((&c.id, code)),
-            _ => None,
-        }) else {
+        let Some((id, code)) =
+            own_container(&now, d, Some(&plan.fleet)).and_then(|c| match c.state {
+                ContainerState::Exited { code } => Some((&c.id, code)),
+                _ => None,
+            })
+        else {
             continue;
         };
         let mut failed = None;
@@ -520,6 +528,12 @@ async fn start_dead(
             // the same look at the card as before any other start
             let gpus = host.gpus().await.map_err(|e| e.to_string())?;
             check_fit(d, &gpus).map_err(|e| e.to_string())?;
+            // its old log goes only when the new one can start
+            host.takes(&spec).await.map_err(|e| e.to_string())?;
+            // one of an earlier version has another name, and would stay beside the new one
+            if now.iter().any(|c| c.id == *id && c.name != spec.name) {
+                host.stop(id).await.map_err(|e| e.to_string())?;
+            }
             host.start(&spec).await.map_err(|e| e.to_string())?;
             Ok(())
         }
@@ -531,7 +545,7 @@ async fn start_dead(
                 let mut theirs = false;
                 for _ in 0..5 {
                     let now = host.list_managed().await.unwrap_or_default();
-                    let c = now.iter().find(own);
+                    let c = own_container(&now, d, Some(&plan.fleet));
                     theirs = c.is_some_and(|c| c.state == ContainerState::Running);
                     if theirs || c.is_none_or(|c| c.id == *id) {
                         break;
@@ -561,6 +575,59 @@ async fn start_dead(
         again.insert(d.name.clone(), failed);
     }
     again
+}
+
+/// Before the first old container stops: whether the machines take the new ones, and whether a card would have the room for them
+/// without the old ones. Where a machine cannot say whose the memory is, that shows only later.
+async fn check_first(
+    starts: &[&PlanItem],
+    first: &[&PlanItem],
+    file: &DeploymentsFile,
+    fleet: &str,
+    hosts: &BTreeMap<HostName, Arc<dyn Host>>,
+) -> R<()> {
+    let of = |i: &PlanItem| file.deployments.iter().find(|d| d.name == i.name);
+    let mut cards: BTreeMap<&HostName, Vec<GpuInfo>> = BTreeMap::new();
+    for d in first.iter().filter_map(|i| of(i)) {
+        let at = &d.placement.host;
+        let host = hosts
+            .get(at)
+            .ok_or_else(|| format!("host {at}: not configured"))?;
+        let spec = container_spec(d, Some(fleet)).map_err(|e| e.to_string())?;
+        let no = |e| format!("{}: {e}; nothing was stopped", d.name);
+        host.takes(&spec).await.map_err(|e| no(e.to_string()))?;
+        if !cards.contains_key(at) {
+            cards.insert(at, host.gpus().await.map_err(|e| no(e.to_string()))?);
+        }
+    }
+    for (at, card) in cards
+        .iter()
+        .flat_map(|(h, c)| c.iter().map(move |c| (*h, c)))
+    {
+        let here = |d: &&Deployment| {
+            (&d.placement.host, d.placement.gpu) == (at, card.index) && !d.placement.cpu_only
+        };
+        let coming: Vec<_> = starts.iter().filter_map(|i| of(i)).filter(here).collect();
+        let going: Vec<_> = first.iter().filter_map(|i| i.container.as_ref()).collect();
+        let Some(freed) = card.holders.iter().try_fold(0, |sum, h| {
+            let c = h.container.as_ref()?;
+            let goes = going.iter().any(|g| g.0 == *c);
+            Some(sum + if goes { h.used_mib } else { 0 })
+        }) else {
+            continue;
+        };
+        let need: u64 = coming.iter().map(|d| requested_mib(d, card)).sum();
+        let room = card.free_mib + freed;
+        if need > room {
+            let names: Vec<_> = coming.iter().map(|d| d.name.to_string()).collect();
+            return Err(format!(
+                "{at} GPU {}: {} need {need} MiB, and without the old containers {room} MiB are free; nothing was stopped",
+                card.index,
+                names.join(", ")
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -599,12 +666,18 @@ pub async fn apply_items(
     for it in plan.items.iter().filter(|i| i.action != Action::Keep) {
         let why = if matches!(it.action, Action::Move | Action::Adopt) && !o.allow_moves {
             Some(Skip::NeedsAllowMoves)
-        } else if it.action != Action::Create && it.leases.unwrap_or(0) > 0 && !o.force_leases {
+        } else if !matches!(it.action, Action::Create)
+            && it.leases.unwrap_or(0) > 0
+            && !o.force_leases
+            // the calls go on: it is only stopped when they have ended
+            && !(it.action == Action::Update && it.beside())
+        {
             Some(Skip::HoldsLeases {
                 n: it.leases.unwrap_or(0),
             })
         } else {
-            None
+            let why = it.interrupts.filter(|_| !o.stop_first.contains(&it.name));
+            why.map(|why| Skip::WouldInterrupt { why })
         };
         match why {
             Some(why) => {
@@ -660,20 +733,15 @@ pub async fn apply_items(
         }
         e
     };
-    // A move to another host starts beside the old container; everything else shares the old
-    // container's name, so the old one must go first.
-    let cross = |i: &&PlanItem| {
-        i.action == Action::Move
-            && i.from
-                .as_ref()
-                .zip(i.to.as_ref())
-                .is_some_and(|(f, t)| f.host != t.host)
-    };
+    // A move to another machine, and a change that both fit for, start beside the old container. Else the old one goes first.
     let (beside, first): (Vec<&PlanItem>, Vec<&PlanItem>) = starts
         .iter()
         .copied()
         .filter(|i| i.action != Action::Create)
-        .partition(cross);
+        .partition(|i| i.beside());
+    if !first.is_empty() {
+        check_first(&starts, &first, file, fleet, hosts).await?;
+    }
     let mut stopped = Vec::new();
     stop_items(&first, plan, live, hosts, &mut stopped, sink).await?;
     let ask = probe.clone();
@@ -703,6 +771,9 @@ pub async fn apply_items(
             timing,
         ));
         m.set_fleet(Some(fleet.to_string()));
+        // the old one may still run beside it: that is not the one to take over
+        m.set_adopt_by_hash(true);
+        m.set_beside(true);
         m.apply(&sub).await.map_err(|e| e.to_string())?;
         for x in sub
             .deployments
@@ -788,7 +859,7 @@ pub async fn apply_items(
     // Who takes over from what is deleted, nobody knows. A move is its own successor: it is looked at once more right before
     // its source goes, as its new container may have died since it was ready.
     let (moved, deleted): (Vec<_>, Vec<_>) =
-        late.into_iter().partition(|i| i.action == Action::Move);
+        late.into_iter().partition(|i| i.action != Action::Delete);
     let mut dead = Vec::new();
     for it in moved.into_iter().filter(|i| victim(live, i).is_some()) {
         let others = |n: &DeploymentName| *n != it.name;
@@ -809,7 +880,7 @@ pub async fn apply_items(
     }
     if !dead.is_empty() {
         return Err(format!(
-            "nothing more was stopped: moved and not ready any more, so what it replaces keeps running: {}",
+            "nothing more was stopped: started beside and not ready any more, so what it replaces keeps running: {}",
             dead.join(", ")
         ));
     }

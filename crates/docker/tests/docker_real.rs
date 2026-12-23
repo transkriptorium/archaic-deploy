@@ -75,6 +75,7 @@ async fn started(
         host_path: k.into(),
         container_path: "/run/secrets/receipt".into(),
         read_only: true,
+        scratch: false,
     };
     let spec = ContainerSpec {
         name: name.clone(),

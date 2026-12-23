@@ -7,8 +7,8 @@ use std::sync::Arc;
 use archaic_deploy_agent::AgentPolicy;
 use archaic_deploy_core::{
     Closed, ContainerId, ContainerRuntime, ContainerSpec, ContainerState, DeploymentName,
-    DeploymentsFile, Host, HostName, HostSpec, LABEL_DEPLOYMENT, LABEL_FLEET, Manager, Mount,
-    Observed, Probe, ServiceKind, Timing,
+    DeploymentsFile, Host, HostError, HostName, HostSpec, LABEL_DEPLOYMENT, LABEL_FLEET, Manager,
+    Mount, Observed, Probe, ServiceKind, Timing,
 };
 use archaic_deploy_fleet::wire::NodeApply;
 use archaic_deploy_node::PolicyHost;
@@ -64,11 +64,13 @@ fn good() -> ContainerSpec {
                 host_path: ro("m1").to_string_lossy().into_owned(),
                 container_path: "/models".into(),
                 read_only: true,
+                scratch: false,
             },
             Mount {
                 host_path: rw("qwen").to_string_lossy().into_owned(),
                 container_path: "/work".into(),
                 read_only: false,
+                scratch: false,
             },
         ],
         closed: None,
@@ -215,6 +217,7 @@ async fn a_symlink_swap_or_a_mount_under_a_writable_dir_is_refused() {
         host_path: rw("qwen").to_string_lossy().into_owned(),
         container_path: "/work".into(),
         read_only: false,
+        scratch: false,
     });
     host.start(&first).await.unwrap();
     fake.calls.lock().unwrap().clear();
@@ -230,6 +233,7 @@ async fn a_symlink_swap_or_a_mount_under_a_writable_dir_is_refused() {
         host_path: rw("qwen/d/etc").to_string_lossy().into_owned(),
         container_path: "/x".into(),
         read_only: true,
+        scratch: false,
     }];
     assert!(
         host.start(&second).await.is_err(),
@@ -248,6 +252,7 @@ async fn a_symlink_swap_or_a_mount_under_a_writable_dir_is_refused() {
         host_path: rw("second").to_string_lossy().into_owned(),
         container_path: "/x".into(),
         read_only: false,
+        scratch: false,
     };
     assert!(
         host.start(&second).await.is_err(),
@@ -260,6 +265,7 @@ async fn a_symlink_swap_or_a_mount_under_a_writable_dir_is_refused() {
         host_path: ro("swap").to_string_lossy().into_owned(),
         container_path: "/x".into(),
         read_only: true,
+        scratch: false,
     };
     let swap = ro("swap");
     *fake.on_list.lock().unwrap() = Some(Box::new(move || {
@@ -378,7 +384,11 @@ async fn every_start_path_goes_through_the_policy() {
 
     // The same path with a pinned image does reach the runtime.
     mgr.start(&n("fine")).await.unwrap();
-    assert_eq!(*fake.calls.lock().unwrap(), ["start archaic-deploy-fine"]);
+    let calls = fake.calls.lock().unwrap().clone();
+    assert!(
+        matches!(&calls[..], [c] if c.starts_with("start archaic-deploy-fine-")),
+        "{calls:?}"
+    );
 }
 
 #[test]
@@ -411,6 +421,7 @@ async fn a_refused_start_leaves_no_writable_dir_behind() {
         host_path: rw(dep).to_string_lossy().into_owned(),
         container_path: "/work".into(),
         read_only: false,
+        scratch: false,
     };
     // Refused by a later mount, after the writable one was made.
     let mut s = good();
@@ -422,6 +433,7 @@ async fn a_refused_start_leaves_no_writable_dir_behind() {
             host_path: ro("link").to_string_lossy().into_owned(),
             container_path: "/etc2".into(),
             read_only: true,
+            scratch: false,
         },
     ];
     assert!(host.start(&s).await.is_err());
@@ -438,6 +450,46 @@ async fn a_refused_start_leaves_no_writable_dir_behind() {
     assert!(host.start(&s).await.is_err());
     assert!(rw("other").is_dir());
     assert!(fake.calls.lock().unwrap().is_empty());
+}
+
+/// `<rw root>/<deployment>/<digits>`: made for the container with these digits, and gone with it.
+#[tokio::test]
+async fn a_scratch_folder_is_made_for_one_container_and_goes_with_it() {
+    // one that lists what it started
+    let policy = AgentPolicy::for_node("reg.test", vec![ro("")], vec![rw("")]).unwrap();
+    let fake = support::fake::FakeHost::default();
+    let host = PolicyHost::new(fake, policy, "fleet-a".into()).unwrap();
+    let with = |digits: &str, folder: &str| {
+        let mut s = good();
+        s.name = format!("archaic-deploy-scr-{digits}");
+        s.labels.insert(LABEL_DEPLOYMENT.into(), "scr".into());
+        s.mounts[1].host_path = rw(&format!("scr/{folder}")).to_string_lossy().into_owned();
+        s
+    };
+    for (digits, folder) in [
+        ("0123abcd", "0123abce"),
+        ("0123abcd", "data"),
+        ("0123abcd", "0123abcd/deeper"),
+        ("0123abcd", "../qwen/0123abcd"),
+    ] {
+        let r = host.start(&with(digits, folder)).await;
+        assert!(matches!(r, Err(HostError::Refused(_))), "{folder}: {r:?}");
+    }
+    let id = host.start(&with("0123abcd", "0123abcd")).await.unwrap();
+    let (own, other) = (rw("scr/0123abcd"), rw("scr/kept"));
+    assert!(own.is_dir());
+    std::fs::write(own.join("x"), "1").unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    host.stop(&id).await.unwrap();
+    assert!(!own.exists());
+    // the deployment's own folder, and what else lies in it, is nobody's to remove
+    assert!(other.is_dir());
+    // one that died left its folder: when it is started again it begins with an empty one
+    host.start(&with("0123abcd", "0123abcd")).await.unwrap();
+    std::fs::write(own.join("half"), "1").unwrap();
+    host.start(&with("0123abcd", "0123abcd")).await.unwrap();
+    assert_eq!(std::fs::read_dir(&own).unwrap().count(), 0);
+    assert!(other.is_dir());
 }
 
 /// The control sends the spec, and could be wrong or taken over: the walls are checked again where the container starts.
@@ -480,6 +532,16 @@ async fn a_glue_image_starts_only_behind_its_walls() {
         (
             "a mount",
             Box::new(|s| s.mounts = vec![good().mounts.remove(0)]),
+        ),
+        (
+            "no walls, and an image that does not say what it is",
+            Box::new(|s| {
+                *s = good();
+                s.labels
+                    .insert(LABEL_DEPLOYMENT.into(), "glue-vote-0".into());
+                s.name = "archaic-deploy-glue-vote-0".into();
+                s.mounts.clear();
+            }),
         ),
         (
             "walls for another image",

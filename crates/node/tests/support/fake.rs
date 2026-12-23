@@ -19,6 +19,9 @@ struct Inner {
     calls: Vec<String>,
     next: u32,
     stall_pull: bool,
+    stall_stop: bool,
+    stall_start: bool,
+    started: Vec<ContainerSpec>,
 }
 
 #[derive(Default, Clone)]
@@ -39,8 +42,17 @@ impl FakeHost {
     pub fn stall_pull(&self, on: bool) {
         self.0.lock().unwrap().stall_pull = on;
     }
+    /// The next stop, or the next start, never ends: here the node dies in the middle of it.
+    pub fn stall(&self, stop: bool, start: bool) {
+        let mut g = self.0.lock().unwrap();
+        (g.stall_stop, g.stall_start) = (stop, start);
+    }
     pub fn calls(&self) -> Vec<String> {
         self.0.lock().unwrap().calls.clone()
+    }
+    /// What it was told to start.
+    pub fn started(&self) -> Vec<ContainerSpec> {
+        self.0.lock().unwrap().started.clone()
     }
     pub fn containers(&self) -> Vec<ManagedContainer> {
         self.0.lock().unwrap().containers.clone()
@@ -50,10 +62,16 @@ impl FakeHost {
 #[async_trait]
 impl ContainerRuntime for FakeHost {
     async fn start(&self, spec: &ContainerSpec) -> Result<ContainerId, HostError> {
+        if self.0.lock().unwrap().stall_start {
+            self.0.lock().unwrap().calls.push("stalled".into());
+            std::future::pending::<()>().await;
+        }
         let mut g = self.0.lock().unwrap();
-        g.calls.push(format!("start {}", spec.name));
-        g.next += 1;
         let dep = &spec.labels[LABEL_DEPLOYMENT];
+        // without the digits of its content: most tests are not about them
+        g.calls.push(format!("start archaic-deploy-{dep}"));
+        g.next += 1;
+        g.started.push(spec.clone());
         let id = ContainerId(format!("c-{dep}-{}", g.next));
         g.containers.retain(|c| c.name != spec.name);
         g.containers.push(ManagedContainer {
@@ -70,6 +88,10 @@ impl ContainerRuntime for FakeHost {
         Ok(id)
     }
     async fn stop(&self, id: &ContainerId) -> Result<(), HostError> {
+        if self.0.lock().unwrap().stall_stop {
+            self.0.lock().unwrap().calls.push("stalled".into());
+            std::future::pending::<()>().await;
+        }
         let mut g = self.0.lock().unwrap();
         g.calls.push(format!("stop {}", id.0));
         g.containers.retain(|c| c.id != *id);
@@ -120,6 +142,8 @@ pub struct SwitchProbe {
     pub next: Arc<Mutex<std::collections::VecDeque<bool>>>,
     /// How often anything was asked.
     pub asked: Arc<AtomicU64>,
+    /// What never answers, by its port.
+    pub dead: Arc<Mutex<Vec<u16>>>,
 }
 
 impl SwitchProbe {
@@ -130,13 +154,14 @@ impl SwitchProbe {
             inflight: Arc::default(),
             next: Arc::default(),
             asked: Arc::default(),
+            dead: Arc::default(),
         }
     }
 }
 
 #[async_trait]
 impl Probe for SwitchProbe {
-    async fn probe(&self, _: &Url, _: ServiceKind) -> Observed {
+    async fn probe(&self, at: &Url, _: ServiceKind) -> Observed {
         self.inflight.fetch_add(1, Ordering::SeqCst);
         self.asked.fetch_add(1, Ordering::SeqCst);
         let ms = self.delay_ms.load(Ordering::SeqCst);
@@ -144,6 +169,10 @@ impl Probe for SwitchProbe {
         self.inflight.fetch_sub(1, Ordering::SeqCst);
         let next = self.next.lock().unwrap().pop_front();
         let up = next.unwrap_or_else(|| self.up.load(Ordering::SeqCst));
+        let up = up
+            && !at
+                .port()
+                .is_some_and(|p| self.dead.lock().unwrap().contains(&p));
         Observed {
             health: up.then_some(HealthReport {
                 ok: true,

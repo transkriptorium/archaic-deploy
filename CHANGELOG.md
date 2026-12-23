@@ -1,19 +1,48 @@
 # Changelog
 
-## Unreleased
+## 0.6.0
+
+**Read this before you update to 0.6.0**
+
+- **A change that interrupts a service no longer happens in silence.** Until now each change stopped the old container first, and the service was down until the new one was ready. Now the new one starts beside it. Where that cannot be, `apply` leaves the service as it is, says why, and exits 1 until you confirm it by name:
+
+  `archaic-deploy apply --recipes <r>... --hosts <file> --stop-first <name>`
+
+  Before you confirm: an apply from the command line never pulls. The image must be on the machine (`docker pull`), and `apply` says so before it stops anything; only an agent of 0.5.0 cannot be asked. A script that applies without anybody looking needs this flag for such services. Those are all with a pinned port, with a card that has no room for two, or with a writable folder. **`pero` of the shipped catalogue is one of them**, as it mounts its folder writable, for the temporary files of `/page`. If you call only `/page/v2`, set `read_only: true` on that mount. If you call `/page` on a node, mount `/data` read-only, with an empty folder `bne` in it, and a folder with `scratch: true` at `/data/bne`.
+- **A change gives the service another port of its range**: 8301 after 8300, and back with the next one. Whoever reaches services through the control, the server or `need` notices nothing. Whoever calls one at a fixed address has to pin its port in the hosts file, and then each change of it needs `--stop-first`.
+- **Update the control first, then the nodes.** The control of nodes is archaic-gateway, and the new one is the first version whose changelog says that it uses archaic-deploy 0.6.0. A control of 0.5.0 cannot read the heartbeat of a node that runs a service by name. A node of 0.5.0 beside a new control stops the old container first, whatever the plan says. The new gateway sees that it is an old one, so its plan says so and wants the confirmation. That is seen when the plan is made: a node put back to 0.5.0 between plan and apply stops the old one first without a word, so plan anew after any change of a node's version.
+- **The way back.** One service by name in a node's `desired.json` makes 0.5.0 drop the whole file ("starting with nothing desired"): the containers run on, but nobody restarts any of them after a crash, not `pero` either. A control of 0.5.0 does the same with the set it has stored. So take the services by name out of the recipes and apply, on every node, before you go back to 0.5.0.
+
+### apply
+
+- **A change runs beside the old one.** A new image, model or setting used to stop the old container first. Now the new one starts beside it, on a port of its own, and the old one stops when the new one is ready. If the new one does not get ready, the old one goes on.
+- A container's name ends in eight digits of what runs in it: `archaic-deploy-<name>-<digits>`. The name of the deployment stays as it is, and so do its hash and every container that runs now: none is replaced by the update. The same content has the same digits.
+- When both cannot run at the same time, the plan says why: no room on the card (with how much is missing), a port that both would need, or a folder that both would write to. **Then nothing is stopped without `--stop-first <name>`**, which says that the service may be down until the new one is ready. The flag is taken for any change, also when the plan sees no reason.
+- Before the first container stops, `apply` asks whether the machine takes the new one, and whether the card would have the room without the old one. The second is known only where the agent or node sees which container holds the memory.
+- On a node, an old container goes on doing the work, and is looked after, until the new one has taken over. A new one that did not get ready keeps its memory; the end of the apply names it, with the command that removes it.
+- A node that dies in the middle of a change with `--stop-first` goes on with the new container when it is started again, and never runs two that have one port or write to one folder.
+- Repaired: a kept service on a node was stopped when only its policy changed.
+- Repaired: a second container that is dead no longer hides the one that runs.
+- New: `scratch: true` on a writable mount whose content is worth nothing afterwards. Each container gets an empty folder of its own in it, called by its digits, and it goes with the container. So two of them can run side by side. A node of 0.5.0 refuses it.
+- Nodes and agents say their version in every answer, in the header `archaic-deploy-version`.
+- API: `PlanItem` has `interrupts`, `ApplyOpts` has `stop_first`, `Skip` has `WouldInterrupt`; `hash_of`, `own_container`, `deployment_in`; `Plan::on_old_nodes` and `Plan::stop_first`; `ContainerRuntime::takes`, and `POST /v1/takes` on an agent; `GpuHolder` has `container`.
 
 ### Services by name
 
 - New: a service needs no release of this program any more. `ServiceKind::Named(ServiceName)` is any service by its name, small letters and digits with single dashes between them; the catalogue says what it is, as for `pero` or `layout`: image, memory, mounts. Recipes, pins and policies name it so. In files and on the wire each service is its plain name, as before.
 - A pin or policy with a name that the catalogue does not have is refused when the plan is made, as a slip of the pen would otherwise only show in where things run. Until now an unknown word was refused when the file was read.
 - `ServiceKind` is no longer `Copy`, has `as_str`, `Display` and `FromStr`, and `deployment_name` takes it by reference. **Update the control first:** one of 0.5.0 cannot read the heartbeat of a node that runs a named service.
+- An unknown service in a recipe or hosts file is answered with the nearest known name. In a deployments file any name is a service now, so `check`, `up` and the server warn about one that is close to a known name, as `perro` is to `pero`.
 
 ### Closed services
 
+- A service or deployment called `glue-...` runs only `closed`, whatever its image is called.
 - New: a service can be `closed`, for what runs or handles code that people write: `function`, `image_function`, `builder` or `publisher`. Its container has a read-only root, no capabilities, no new privileges, no card, a user of its own, and limits on memory, processes and processors; only the publisher has a way out. The plan says which of the four, and the numbers belong to the machine that starts it. An image called `glue-...` starts only closed, and closed services start only on a node.
 - A node creates a second network, `archaic-deploy-node-closed`, when the first such service starts. `docs/node.md` has the firewall rule for it.
 - API: `ContainerSpec`, `ServiceSettings` and `ServiceEntry` have a field `closed`, `ManagedContainer` has `address`. Every other service keeps its spec hash, so none is replaced.
-- New: glue functions as services. A catalogue entry can say which function it is (`function`: name, version, fingerprint, ports, params); it stands under the function's own name, `glue-reading-vote-0-2-0`, and is closed as it must be. `glue_entry` makes the whole entry from the function and the image's digest. `Publication::place` gives the one new deployment of a published function, on the first machine of the settings that has room (16 functions with 36864 MiB unless they say otherwise), at a port nobody has, and says nothing of any other service. Nothing calls the two yet.
+- New: glue functions as services. A catalogue entry can say which function it is (`function`: name, version, fingerprint, ports, params); it stands under the function's own name, `glue-reading-vote-0-2-0`, and is closed as it must be. `glue_entry` makes the whole entry from the function and the image's digest. `Publication::place` gives the one new deployment of a published function, on the first machine of the settings that has room (16 functions with 36864 MiB unless they say otherwise), at a port nobody has, and says nothing of any other service. It passes over a machine that is full, silent or older than 0.6.0. `Addition::join` then gives that one machine's whole new set, counted again against the record of that moment (`Told`, which has every machine or is refused). Nothing calls them yet.
+- A catalogue never forgets a version of a function: an entry that is taken out would let somebody publish something else under its name.
+- The builder has 18944 MiB: four compilers of 4 GiB, its folder of 2 GiB, and a replay that brings the images of its pages. The images of archaic-recipes 0.16.0 start only with this version or a newer one.
 - No function has a way out of its network: images come with the call (archaic-recipes 0.16.0). `image_function` differs from `function` in memory and processors only, and takes no variables.
 
 ### Models

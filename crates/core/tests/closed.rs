@@ -180,3 +180,17 @@ fn a_word_from_a_later_version_is_refused_and_not_dropped() {
     assert_eq!(entry(""), Ok(()));
     assert!(entry(", walls: higher").unwrap_err().contains("walls"));
 }
+
+/// Its image may have any name: what is called like a function is one.
+#[test]
+fn what_is_called_like_a_function_runs_only_closed() {
+    for (name, service) in [("x", "glue-vote"), ("glue-vote-0", "kraken")] {
+        let v = json!({"hosts": {"h": {"kind": "node"}}, "deployments": [{
+            "name": name, "service": service, "image": format!("reg.test/archaic/vote@sha256:{DIGEST}"),
+            "settings": {"gpu_memory_mib": 0},
+            "placement": {"host": "h", "gpu": 0, "port": 8300, "bind": "127.0.0.1"}, "policy": "always_on"}]});
+        let v = v.to_string().replace("\"node\"", "\"local\"");
+        let e = DeploymentsFile::from_yaml(&v).unwrap_err().to_string();
+        assert!(e.contains("runs only `closed`"), "{name} {service}: {e}");
+    }
+}

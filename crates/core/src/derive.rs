@@ -7,15 +7,21 @@ use serde::Deserialize;
 
 use crate::{
     Catalogue, DeploymentName, FleetFile, ImageRef, ModelId, Policy, PolicyKind, ServiceEntry,
-    ServiceKind, VllmEntry,
+    ServiceKind, VllmEntry, near,
 };
+
+fn meant(name: &str) -> String {
+    near(name).map_or(String::new(), |n| format!("; did you mean {n}?"))
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum DeriveError {
     #[error("model {0} is not in the catalogue")]
     UnknownModel(ModelId),
-    #[error("service {0:?} is not one this deployer runs")]
+    #[error("service {0:?} is not one this deployer runs{hint}", hint = meant(.0))]
     UnknownService(String),
+    #[error("{0} is too long for a deployment's name: 63 characters at most")]
+    NameTooLong(String),
     #[error(
         "{0}: the image is a placeholder (all-zero digest or registry.example); set the real image in a catalogue overlay before deriving"
     )]
@@ -102,7 +108,7 @@ pub fn deployment_name(
         }
         _ => format!("{svc}{tail}"),
     };
-    Ok(DeploymentName::try_new(name).expect("lowercase alphanumerics and dashes, at most 63"))
+    DeploymentName::try_new(name.as_str()).map_err(|_| DeriveError::NameTooLong(name))
 }
 
 pub fn derive(

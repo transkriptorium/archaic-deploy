@@ -3,8 +3,8 @@ use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::check_closed;
 use crate::types::*;
+use crate::{check_closed, near};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -56,6 +56,20 @@ pub struct DeploymentsFile {
 }
 
 impl DeploymentsFile {
+    /// Services whose name is close to one that this program knows by itself: any name is one now, and a slip of the pen too.
+    pub fn slips(&self) -> Vec<String> {
+        let near = |d: &Deployment| match &d.service {
+            ServiceKind::Named(n) => near(n.as_ref()).map(|k| {
+                format!(
+                    "{}: service {n} is taken as one of that name; was {k} meant?",
+                    d.name
+                )
+            }),
+            _ => None,
+        };
+        self.deployments.iter().filter_map(near).collect()
+    }
+
     pub fn from_yaml(yaml: &str) -> Result<Self, ConfigError> {
         // Via Value because it rejects duplicate keys; map targets would keep the last one.
         let value: serde_yaml::Value = serde_yaml::from_str(yaml)?;
@@ -121,6 +135,10 @@ pub fn validate_deployment(
             deployment: deployment.clone(),
             reason,
         };
+        let glue = [new.service.as_str(), new.name.as_ref()];
+        if s.closed.is_none() && glue.iter().any(|n| n.starts_with("glue-")) {
+            return Err(bad("a service called `glue-...` runs only `closed`".into()));
+        }
         check_closed(new.image.as_ref(), s.closed, &s.args, &s.env, &s.mounts).map_err(bad)?;
         if s.closed.is_some() && s.gpu_memory_mib != 0 {
             return Err(bad("a closed service gets no card".into()));

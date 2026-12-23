@@ -7,9 +7,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Action, Catalogue, Closed, Deployment, FleetFile, HostName, HostSpec, ImageRef, Live,
-    Placement, PlanItem, Policy, PolicyKind, Port, ServiceEntry, ServiceKind, ServiceSettings,
-    Settings, deployment_name, validate_deployment,
+    Action, Catalogue, Closed, Deployment, FleetFile, FleetHost, HostName, HostSpec, ImageRef,
+    Live, Placement, PlanItem, Policy, PolicyKind, Port, ServiceEntry, ServiceKind,
+    ServiceSettings, Settings, deployment_name, validate_deployment,
 };
 
 /// What a recipe has to know of a function. The host of recipes reads it from the catalogue.
@@ -186,36 +186,116 @@ pub(crate) fn check_function(service: &ServiceKind, e: &ServiceEntry) -> Result<
     crate::check_closed(e.image.as_ref(), e.closed, &e.args, &e.env, &e.mounts).map_err(GlueError)
 }
 
+/// What the control told each machine last, all of them: also a machine that has nothing to run is in it. So a record that could not be read, or only in part,
+/// can't be taken for one that is empty.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Told(Vec<Deployment>);
+
+impl Told {
+    /// `last` gives a machine's whole set as it was told last, and `None` when the control has no record of it.
+    pub fn read(
+        fleet: &FleetFile,
+        mut last: impl FnMut(&HostName) -> Option<Vec<Deployment>>,
+    ) -> Result<Self, GlueError> {
+        let mut all = vec![];
+        for host in fleet.hosts.keys() {
+            let Some(set) = last(host) else {
+                return no(format!("there is no record of what {host} was told"));
+            };
+            if let Some(d) = set.iter().find(|d| d.placement.host != *host) {
+                let at = &d.placement.host;
+                return no(format!(
+                    "the record of {host} has {}, which is on {at}",
+                    d.name
+                ));
+            }
+            all.extend(set);
+        }
+        Ok(Self(all))
+    }
+}
+
 /// What somebody publishes, and what is known where it is published.
 pub struct Publication<'a> {
     pub function: &'a GlueFunction,
     pub image: &'a ImageRef,
     pub settings: &'a GlueSettings,
-    /// With the functions that were published before.
+    /// With every function that was ever published, also those that run nowhere any more. By this and by the registry a version stays what it is: an entry
+    /// that is taken out of the catalogue lets somebody publish something else under its name.
     pub catalogue: &'a Catalogue,
     pub fleet: &'a FleetFile,
+    /// The machines that answered just now with `VERSION_HEADER`. One that is silent gets no function, and neither does one of 0.5.0 or before, which has no
+    /// closed services.
+    pub answering: &'a BTreeSet<HostName>,
 }
 
-/// The one deployment a publication adds, and the step that starts it.
+/// The one deployment a publication adds, and the step that starts it. Only `Publication::place` makes one, and nobody can change it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Addition {
-    pub deployment: Deployment,
-    pub item: PlanItem,
+    deployment: Deployment,
+    item: PlanItem,
+    closed: Closed,
+    limits: GlueSettings,
 }
 
 impl Addition {
-    /// What the control tells its nodes now: its record and this one. The record is read here again, so one that has changed since `place` and has the name or
-    /// the port by now is an error, and nothing is sent.
+    pub fn deployment(&self) -> &Deployment {
+        &self.deployment
+    }
+
+    pub fn item(&self) -> &PlanItem {
+        &self.item
+    }
+
+    /// The one machine that is told something now, and its whole set: what it was told last and this one. The record is read here again and the machine's
+    /// functions are counted again. So when it has changed since `place`, and the name, the port or the room is gone, it is an error and nothing is sent.
     pub fn join(
         self,
-        mut told: Vec<Deployment>,
+        told: &Told,
         fleet: &FleetFile,
-    ) -> Result<Vec<Deployment>, GlueError> {
-        let checked = validate_deployment(&fleet.hosts_map(), &told, &self.deployment);
-        checked.map_err(|e| GlueError(format!("the machines have changed meanwhile: {e}")))?;
-        told.push(self.deployment);
-        Ok(told)
+    ) -> Result<(HostName, Vec<Deployment>), GlueError> {
+        let host = self.deployment.placement.host.clone();
+        let changed = |e: String| GlueError(format!("the machines have changed meanwhile: {e}"));
+        takes(&host, self.closed, &self.limits, fleet, told).map_err(changed)?;
+        validate_deployment(&fleet.hosts_map(), &told.0, &self.deployment)
+            .map_err(|e| changed(e.to_string()))?;
+        let own = told.0.iter().filter(|d| d.placement.host == host);
+        let set = own.cloned().chain([self.deployment]).collect();
+        Ok((host, set))
     }
+}
+
+/// Whether one more function may run on this machine.
+fn takes<'a>(
+    host: &HostName,
+    closed: Closed,
+    s: &GlueSettings,
+    fleet: &'a FleetFile,
+    told: &Told,
+) -> Result<&'a FleetHost, String> {
+    let h = fleet.hosts.get(host).ok_or("it is not in the fleet")?;
+    if h.draining {
+        return Err("it takes nothing new".into());
+    } else if h.spec != HostSpec::Node || !h.bind.ip().is_loopback() {
+        return Err("only a node that publishes on loopback runs functions".into());
+    }
+    let here = told.0.iter().filter(|d| d.placement.host == *host);
+    let functions = here.filter_map(|d| match &d.settings {
+        Settings::Service(s) => s.closed.filter(|c| c.is_function()),
+        Settings::Vllm(_) => None,
+    });
+    let memory = |c: Closed| u64::from(c.walls().memory_mib);
+    let there: Vec<u64> = functions.map(memory).collect();
+    if there.len() as u64 >= s.max_services.into() {
+        return Err(format!("it has {} functions, the most it may", there.len()));
+    }
+    if there.iter().sum::<u64>() + memory(closed) > s.max_memory_mib.into() {
+        return Err(format!(
+            "its functions would need more than {} MiB",
+            s.max_memory_mib
+        ));
+    }
+    Ok(h)
 }
 
 impl Publication<'_> {
@@ -225,11 +305,10 @@ impl Publication<'_> {
     /// that one deployment and nothing of the others. The apply adds it to what the control told its nodes last, and sends that. It is asked inside the apply, in its
     /// one slot, so that two people can't each be the last to fit.
     ///
-    /// `told`: every deployment as the control told its nodes last. `live`: every container the machines have, of anybody. Both only say which ports and
-    /// names are free, and how many functions a machine has.
+    /// `live`: every container the machines have, of anybody. Both only say which ports and names are free, and how many functions a machine has.
     ///
     /// Taking a function away is not in here. That needs an administrator, until it has rules of its own.
-    pub fn place(&self, told: &[Deployment], live: &[Live]) -> Result<Addition, GlueError> {
+    pub fn place(&self, told: &Told, live: &[Live]) -> Result<Addition, GlueError> {
         let (service, entry) = glue_entry(self.function, self.image, self.settings)?;
         match self.catalogue.services.get(&service) {
             Some(e) if *e != entry => {
@@ -240,7 +319,7 @@ impl Publication<'_> {
             _ => {}
         }
         let name = deployment_name(&service, None, 0).map_err(|e| GlueError(e.to_string()))?;
-        if told.iter().any(|d| d.name == name) {
+        if told.0.iter().any(|d| d.name == name) {
             return no(format!("{name} is there already"));
         }
         if let Some(l) = live.iter().find(|l| l.deployment == name) {
@@ -273,7 +352,7 @@ impl Publication<'_> {
                         policy: resting(),
                     };
                     let hosts = self.fleet.hosts_map();
-                    let checked = validate_deployment(&hosts, told, &deployment);
+                    let checked = validate_deployment(&hosts, &told.0, &deployment);
                     checked.map_err(|e| GlueError(e.to_string()))?;
                     let item = PlanItem {
                         name: deployment.name.clone(),
@@ -284,8 +363,14 @@ impl Publication<'_> {
                         container: None,
                         leases: None,
                         reason: "published".into(),
+                        interrupts: None,
                     };
-                    return Ok(Addition { deployment, item });
+                    return Ok(Addition {
+                        deployment,
+                        item,
+                        closed: self.function.closed(),
+                        limits: self.settings.clone(),
+                    });
                 }
                 Err(e) => why.push(format!("{host}: {e}")),
             }
@@ -294,30 +379,18 @@ impl Publication<'_> {
     }
 
     /// A place on this machine, or why there is none.
-    fn at(&self, host: &HostName, told: &[Deployment], live: &[Live]) -> Result<Placement, String> {
-        let h = self.fleet.hosts.get(host).ok_or("it is not in the fleet")?;
-        if h.draining {
-            return Err("it takes nothing new".into());
-        } else if h.spec != HostSpec::Node || !h.bind.ip().is_loopback() {
-            return Err("only a node that publishes on loopback runs functions".into());
+    fn at(&self, host: &HostName, told: &Told, live: &[Live]) -> Result<Placement, String> {
+        let h = takes(
+            host,
+            self.function.closed(),
+            self.settings,
+            self.fleet,
+            told,
+        )?;
+        if !self.answering.contains(host) {
+            return Err("it does not answer, or is older than 0.6.0".into());
         }
-        let here = || told.iter().filter(|d| d.placement.host == *host);
-        let functions = here().filter_map(|d| match &d.settings {
-            Settings::Service(s) => s.closed.filter(|c| c.is_function()),
-            Settings::Vllm(_) => None,
-        });
-        let memory = |c: Closed| u64::from(c.walls().memory_mib);
-        let there: Vec<u64> = functions.map(memory).collect();
-        let s = self.settings;
-        if there.len() as u64 >= s.max_services.into() {
-            return Err(format!("it has {} functions, the most it may", there.len()));
-        }
-        if there.iter().sum::<u64>() + memory(self.function.closed()) > s.max_memory_mib.into() {
-            return Err(format!(
-                "its functions would need more than {} MiB",
-                s.max_memory_mib
-            ));
-        }
+        let here = || told.0.iter().filter(|d| d.placement.host == *host);
         // whoever holds a port, runs or not, keeps it; so does one that is pinned and has not come yet
         let pinned = self
             .fleet

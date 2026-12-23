@@ -47,6 +47,9 @@ pub enum HostError {
     Other(String),
 }
 
+/// Nodes and agents say their version with it in every answer. One of 0.5.0 or before sends none.
+pub const VERSION_HEADER: &str = "archaic-deploy-version";
+
 #[async_trait]
 pub trait ContainerRuntime: Send + Sync {
     async fn start(&self, spec: &ContainerSpec) -> Result<ContainerId, HostError>;
@@ -56,6 +59,10 @@ pub trait ContainerRuntime: Send + Sync {
     async fn list_managed(&self) -> Result<Vec<ManagedContainer>, HostError>;
     /// Fetches `image` so a later `start` finds it locally.
     async fn pull(&self, image: &str) -> Result<(), HostError>;
+    /// Whether it could start `spec`: the image is there, and nothing in it is refused. Asked before anything is stopped for it.
+    async fn takes(&self, _spec: &ContainerSpec) -> Result<(), HostError> {
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -91,6 +98,9 @@ impl<R: ContainerRuntime, G: Send + Sync> ContainerRuntime for CombinedHost<R, G
     }
     async fn pull(&self, image: &str) -> Result<(), HostError> {
         self.runtime.pull(image).await
+    }
+    async fn takes(&self, spec: &ContainerSpec) -> Result<(), HostError> {
+        self.runtime.takes(spec).await
     }
 }
 

@@ -115,6 +115,27 @@ const KNOWN: [(&str, ServiceKind); 6] = [
     ("gridsep", ServiceKind::Gridsep),
 ];
 
+/// The service this program knows that `name` was perhaps meant to be: `perro` is one letter from `pero`.
+pub fn near(name: &str) -> Option<&'static str> {
+    let far = |known: &str| {
+        let known: Vec<char> = known.chars().collect();
+        // how many letters are to be changed, put in or left out
+        let mut row: Vec<usize> = (0..=known.len()).collect();
+        for (i, a) in name.chars().take(64).enumerate() {
+            let mut before = std::mem::replace(&mut row[0], i + 1);
+            for (j, b) in known.iter().enumerate() {
+                let new = (before + usize::from(a != *b)).min(row[j].min(row[j + 1]) + 1);
+                before = std::mem::replace(&mut row[j + 1], new);
+            }
+        }
+        row[known.len()]
+    };
+    let all = KNOWN.iter().map(|(k, _)| (far(k), *k));
+    all.min()
+        .filter(|(n, _)| (1..=2).contains(n))
+        .map(|(_, k)| k)
+}
+
 /// The most characters of a service's name: with `-<replica>` behind it, it is a deployment's name.
 pub const MAX_SERVICE_NAME: usize = 58;
 
@@ -243,6 +264,10 @@ pub struct Mount {
     pub container_path: String,
     #[serde(default = "default_true")]
     pub read_only: bool,
+    /// Nothing in it is worth keeping: each container gets an empty folder of its own below it, called by its digits, and the
+    /// folder goes with the container. So two containers of the service can run side by side.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scratch: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

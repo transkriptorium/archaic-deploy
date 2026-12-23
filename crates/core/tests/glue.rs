@@ -1,4 +1,6 @@
 //! What a publication may place by itself: one closed glue service, made from the function and the digest, and nothing else.
+use std::collections::BTreeSet;
+
 use archaic_deploy_core::*;
 use serde_json::{Value, json};
 
@@ -146,6 +148,7 @@ struct Case {
     fleet: FleetFile,
     told: Vec<Deployment>,
     live: Vec<Live>,
+    answering: BTreeSet<HostName>,
 }
 
 impl Case {
@@ -170,6 +173,9 @@ impl Case {
                 json!("always_on"),
             )],
             live: vec![],
+            answering: ["n1", "n2", "gpu"]
+                .map(|m| HostName::try_new(m).unwrap())
+                .into(),
         }
     }
 
@@ -180,8 +186,18 @@ impl Case {
             settings: &self.s,
             catalogue: &self.catalogue,
             fleet: &self.fleet,
+            answering: &self.answering,
         };
-        p.place(&self.told, &self.live).map_err(|e| e.to_string())
+        p.place(&self.record(), &self.live)
+            .map_err(|e| e.to_string())
+    }
+
+    fn record(&self) -> Told {
+        let of = |h: &HostName| {
+            let all = self.told.iter().filter(|d| d.placement.host == *h);
+            Some(all.cloned().collect())
+        };
+        Told::read(&self.fleet, of).unwrap()
     }
 
     fn with(bend: impl FnOnce(&mut Self)) -> Result<(String, u16), String> {
@@ -189,8 +205,8 @@ impl Case {
         bend(&mut c);
         c.place().map(|a| {
             (
-                a.deployment.placement.host.to_string(),
-                a.deployment.placement.port.into_inner(),
+                a.deployment().placement.host.to_string(),
+                a.deployment().placement.port.into_inner(),
             )
         })
     }
@@ -214,8 +230,8 @@ fn a_publication_gives_its_own_closed_service_and_nothing_else() {
         "placement": {"host": "n1", "gpu": 0, "port": 8301, "bind": "127.0.0.1", "cpu_only": true},
         "policy": {"kind": "on_demand", "idle_stop_minutes": 30},
     })).unwrap();
-    assert_eq!(a.deployment, wanted);
-    let i = &a.item;
+    assert_eq!(a.deployment(), &wanted);
+    let i = a.item();
     assert_eq!(
         (&i.name, i.action, &i.host, &i.to),
         (
@@ -229,7 +245,7 @@ fn a_publication_gives_its_own_closed_service_and_nothing_else() {
     // one with images has more memory, and no way out either
     let mut c = Case::new();
     c.f = function("image");
-    let Settings::Service(s) = c.place().unwrap().deployment.settings else {
+    let Settings::Service(s) = c.place().unwrap().deployment().settings.clone() else {
         panic!()
     };
     assert_eq!(s.closed, Some(Closed::ImageFunction));
@@ -408,29 +424,84 @@ fn a_full_machine_sends_it_to_the_next_one() {
 /// The apply has one slot, so the second one is placed after the first is in the record. Were both placed on the same record, the second is not sent.
 #[test]
 fn two_at_once_do_not_both_get_the_last_place() {
-    let second = |told: Vec<Deployment>| {
+    let second = |told: &[Deployment]| {
         let mut c = Case::new();
         c.f.version = "0.3.0".into();
-        c.told = told;
+        c.told = told.into();
         c
     };
     let c = Case::new();
     let first = c.place().unwrap();
-    let stale = second(c.told.clone()).place().unwrap();
-    let told = first.join(c.told.clone(), &c.fleet).unwrap();
-    assert_eq!(told[..1], c.told[..]);
-    let e = stale.join(told.clone(), &c.fleet).unwrap_err().to_string();
+    let stale = second(&c.told).place().unwrap();
+    let (host, set) = first.join(&c.record(), &c.fleet).unwrap();
+    assert_eq!((host.to_string().as_str(), &set[..1]), ("n1", &c.told[..]));
+    assert_eq!(set.len(), 2);
+    let mut c = second(&set);
+    let e = stale.join(&c.record(), &c.fleet).unwrap_err().to_string();
     assert!(e.contains("changed meanwhile") && e.contains("8301"), "{e}");
     // in turn: the next port, and the limit counts the first one
-    let mut c = second(told);
-    assert_eq!(
-        c.place().unwrap().deployment.placement.port.into_inner(),
-        8302
-    );
+    let at = |c: &Case| c.place().unwrap().deployment().placement.clone();
+    assert_eq!(at(&c).port.into_inner(), 8302);
     c.s.max_services = 1;
-    assert_eq!(
-        c.place().unwrap().deployment.placement.host.to_string(),
-        "n2"
+    assert_eq!(at(&c).host.to_string(), "n2");
+}
+
+/// Placed when there was room, at a port that is still free: the count is made again, and so is what the machine may take.
+#[test]
+fn a_place_from_before_is_not_joined_when_the_room_is_gone() {
+    let joined = |bend: &dyn Fn(&mut Case)| {
+        let mut c = Case::new();
+        let early = c.place().unwrap();
+        bend(&mut c);
+        let j = early.join(&c.record(), &c.fleet);
+        j.map(drop).map_err(|e| e.to_string())
+    };
+    let fill = |c: &mut Case, n: u16| {
+        let new = (2..n + 2).map(|i| glue(&format!("glue-x{i}-0-1-0-0"), 8300 + i));
+        c.told.extend(new)
+    };
+    assert_eq!(joined(&|c| fill(c, 15)), Ok(()));
+    let e = joined(&|c| fill(c, 16)).unwrap_err();
+    assert!(e.contains("16 functions"), "{e}");
+    let drain = |c: &mut Case| c.fleet.hosts.values_mut().for_each(|h| h.draining = true);
+    assert!(joined(&drain).unwrap_err().contains("nothing new"));
+}
+
+/// Only the machine that gets it is told, and of the others nothing is said.
+#[test]
+fn only_its_own_machine_is_told() {
+    let mut c = Case::new();
+    let mut far = glue("glue-far-0-1-0-0", 8305);
+    far.placement.host = HostName::try_new("n2").unwrap();
+    c.told.push(far);
+    let (host, set) = c.place().unwrap().join(&c.record(), &c.fleet).unwrap();
+    assert_eq!(host.to_string(), "n1");
+    let names: Vec<_> = set.iter().map(|d| d.name.to_string()).collect();
+    assert_eq!(names, ["kraken-0", NEW]);
+}
+
+#[test]
+fn a_record_that_is_not_whole_is_none() {
+    let c = Case::new();
+    let e = Told::read(&c.fleet, |_| None).unwrap_err().to_string();
+    assert!(e.contains("no record"), "{e}");
+    let but = |h: &HostName| (h.to_string() != "n2").then(Vec::new);
+    let e = Told::read(&c.fleet, but).unwrap_err().to_string();
+    assert!(e.contains("n2"), "{e}");
+    // everything told to everybody is no record of each
+    let all = |_: &HostName| Some(c.told.clone());
+    let e = Told::read(&c.fleet, all).unwrap_err().to_string();
+    assert!(e.contains("which is on n1"), "{e}");
+}
+
+#[test]
+fn a_silent_or_old_machine_is_passed_over() {
+    let gone = |c: &mut Case, m: &str| assert!(c.answering.remove(&HostName::try_new(m).unwrap()));
+    assert_eq!(Case::with(|c| gone(c, "n1")), at("n2", 8300));
+    let e = Case::with(|c| c.answering.clear()).unwrap_err();
+    assert!(
+        e.contains("n1: it does not answer") && e.contains("n2: it"),
+        "{e}"
     );
 }
 

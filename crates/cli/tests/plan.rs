@@ -220,6 +220,7 @@ fn busy_card() -> Vec<GpuInfo> {
             pid: Some(7),
             name: "other".into(),
             used_mib: 40000,
+            container: None,
         }],
     }]
 }
