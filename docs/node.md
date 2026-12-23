@@ -63,6 +63,8 @@ services:
 
 Here the replicas get `/srv/work/myservice-0`, `-1` and `-2`. `{deployment}` is the only placeholder; a catalogue with any other `{...}` in a mount path is refused when loaded. The node creates each directory as root: create them first with the owner the service's user needs.
 
+With `scratch: true` on such a mount each container gets an empty folder of its own in it, `/srv/work/myservice-0/<digits>`, and the node removes that folder with the container. Use it only when nothing in the folder is worth keeping. A change can then run beside the old container; without it both would write to one folder, so the old one has to stop first. The folder `/srv/work/myservice-0` itself is never removed. On an agent (not a node) the folder has to exist, so `scratch` is for nodes.
+
 ### systemd
 
 ```

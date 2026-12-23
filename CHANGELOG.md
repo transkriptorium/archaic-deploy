@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### apply
+
+- **A change runs beside the old one.** A new image, model or setting used to stop the old container first. Now the new one starts beside it, on a port of its own, and the old one stops when the new one is ready. If the new one does not get ready, the old one goes on.
+- A container's name ends in eight digits of what runs in it: `archaic-deploy-<name>-<digits>`. The name of the deployment stays as it is, and so do its hash and every container that runs now: none is replaced by the update. The same content has the same digits.
+- When both cannot run at the same time, the plan says why: no room on the card (with how much is missing), a pinned port, or a folder that both would write to. **Then nothing is stopped without `--stop-first <name>`**, which says that the service may be down until the new one is ready.
+- New: `scratch: true` on a writable mount whose content is worth nothing afterwards. Each container gets an empty folder of its own in it, called by its digits, and it goes with the container. So two of them can run side by side. A node of 0.5.0 refuses it.
+- API: `PlanItem` has `interrupts`, `ApplyOpts` has `stop_first`, `Skip` has `WouldInterrupt`; `hash_of`, `own_container`, `deployment_in`.
+
 ### Models
 
 - New: `HuggingFace`, a source for models of the Hub that the settings name by their commit. `Said` has the variant `Files`.
