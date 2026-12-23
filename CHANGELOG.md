@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Models
+
+- New: `HuggingFace`, a source for models of the Hub that the settings name by their commit. `Said` has the variant `Files`.
+
 ## 0.5.0
 
 **For who raises the version:** `NodeApply` and `ApplyOpts` have the new field `proceed_without`, `ApplyOpts` also `looked_after`, `RunCfg` also `weights`; `place_checked` takes what is on the machines now. Update the control first, then its nodes.
@@ -12,7 +18,6 @@
 
 ### Models
 
-- New: `HuggingFace`, a source for models of the Hub that the settings name by their commit. `Said` has the variant `Files`.
 - New: models behind one interface, `ModelSource` (list, resolve a version or an alias, files, read from an offset), for MLflow and for a folder with `SHA256SUMS`. `fits` says whether a service can serve a model and names each reason; a fact that nobody states is a reason. `digest_of` pins a model by all its files. `OurFacts` adds facts from a file of ours where the model has no tag.
 
 ### Node
