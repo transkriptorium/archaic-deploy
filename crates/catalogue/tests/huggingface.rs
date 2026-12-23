@@ -559,13 +559,15 @@ async fn only_what_its_format_needs_is_handed_over() {
         let files = h.files(&m).await.unwrap();
         assert_eq!(m.facts.size_bytes, Some(files.len() as u64));
         // and nothing else can be asked for by its name
-        let py = ModelFile {
+        let other = ModelFile {
             path: "x.pkl".into(),
             size: 1,
             sha256: None,
         };
-        let r = h.read(&m, &py, 0).await;
+        let before = f.asked().len();
+        let r = h.read(&m, &other, 0).await;
         assert!(matches!(r, Err(SourceError::NotThere(_))));
+        assert_eq!(f.asked().len(), before, "the Hub is not even asked");
         let files: Vec<String> = files.into_iter().map(|f| f.path).collect();
         (files, m.facts.pickle, m.facts.own_code)
     };
@@ -648,7 +650,11 @@ async fn one_with_a_new_name_is_named_with_it_and_hides_no_other() {
     // what cannot be a name is not repeated
     f.set(|h| h.api_heads = vec![("location", "/api/models/<b>/x/revision/1".into())]);
     let l = hub(&f).list().await.unwrap();
-    assert!(!l.problems[0].why.contains("<b>"), "{:?}", l.problems);
+    assert!(
+        l.problems[0].why.contains("sends us on"),
+        "{:?}",
+        l.problems
+    );
 }
 
 #[tokio::test]
