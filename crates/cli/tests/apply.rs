@@ -25,6 +25,7 @@ struct Fake {
     shared: Log,
     fail_start: bool,
     fail_stop: Option<String>,
+    start_takes: std::time::Duration,
 }
 
 impl Fake {
@@ -64,6 +65,7 @@ impl ContainerRuntime for Fake {
         if self.fail_start {
             return Err(HostError::Other("no space left".into()));
         }
+        tokio::time::sleep(self.start_takes).await;
         let mut g = self.st.lock().unwrap();
         g.1.push(format!("start {}", spec.name));
         self.shared
@@ -334,6 +336,27 @@ async fn delete_happens_after_creates_are_ready() {
         "{:?}",
         f.calls()
     );
+}
+
+/// The first of several starts is older than the wait before the wait begins.
+#[tokio::test]
+async fn what_still_loads_when_the_wait_ends_is_left_running_and_named() {
+    let f = Arc::new(Fake {
+        start_takes: std::time::Duration::from_millis(600),
+        ..Fake::default()
+    });
+    let (code, out, err) = run(
+        "apply",
+        "transcribe-pages",
+        &["--wait-secs", "1", "--force-leases"],
+        &f,
+        false,
+    )
+    .await;
+    assert_eq!(code, 1, "{out}");
+    let c = f.calls();
+    assert!(!c.iter().any(|c| c.starts_with("stop")), "{c:?}");
+    assert!(err.contains("gave up after 1s waiting for"), "{err}");
 }
 
 fn moved() -> Vec<ManagedContainer> {

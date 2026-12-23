@@ -2,7 +2,7 @@ use std::os::unix::fs::symlink;
 use std::path::PathBuf;
 
 use archaic_deploy_catalogue::{Folder, ModelSource, SourceError};
-use archaic_deploy_core::{VersionAsk, digest_of};
+use archaic_deploy_core::{ModelFile, VersionAsk, digest_of};
 use futures_util::StreamExt;
 
 struct Tmp(PathBuf);
@@ -52,7 +52,8 @@ async fn a_folder_with_its_sums_is_a_model() {
     assert_eq!(f.len(), 2);
     // its sums are known without anybody reading it
     assert!(digest_of(&f).unwrap().starts_with("sha256:"));
-    let mut b = s.read(m, "model.pt", 1).await.unwrap();
+    let pt = f.iter().find(|f| f.path == "model.pt").unwrap();
+    let mut b = s.read(m, pt, 1).await.unwrap();
     assert_eq!(&b.next().await.unwrap().unwrap()[..], b"bc");
     assert!(b.next().await.is_none());
 }
@@ -96,7 +97,12 @@ async fn nothing_outside_the_folder_is_reached() {
     let s = Folder::new(&t.0).unwrap();
     let m = s.resolve("sep", &exact("7be21c0")).await.unwrap();
     for p in ["../../../etc/passwd", "/etc/passwd", "sub/../../x"] {
-        assert!(s.read(&m, p, 0).await.is_err(), "{p}");
+        let f = ModelFile {
+            path: p.into(),
+            size: 1,
+            sha256: None,
+        };
+        assert!(s.read(&m, &f, 0).await.is_err(), "{p}");
     }
     symlink("/etc", t.0.join("sep/etc")).unwrap();
     symlink("/etc", t.0.join("etc")).unwrap();
@@ -124,4 +130,40 @@ async fn a_folder_that_is_gone_is_an_error_not_an_empty_list() {
     std::fs::remove_dir_all(&t.0).unwrap();
     assert!(s.list().await.is_err());
     assert!(Folder::new(&t.0).is_err());
+}
+
+#[tokio::test]
+async fn a_folder_that_cannot_be_read_hides_no_other() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = tree("closed");
+    let closed = t.0.join("closed");
+    std::fs::create_dir(&closed).unwrap();
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_dir(&closed).is_ok() {
+        return; // as root nothing is closed
+    }
+    let l = Folder::new(&t.0).unwrap().list().await.unwrap();
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(l.models.len(), 1);
+    assert_eq!(l.problems[0].what, "closed");
+}
+
+#[tokio::test]
+async fn a_file_that_changes_while_it_is_read_is_an_error() {
+    let t = tree("changes");
+    let s = Folder::new(&t.0).unwrap();
+    let m = s.resolve("sep", &exact("7be21c0")).await.unwrap();
+    let f = s.files(&m).await.unwrap();
+    let pt = f.iter().find(|f| f.path == "model.pt").unwrap();
+    let at = t.0.join("sep/7be21c0/model.pt");
+    for now in ["ab", "abcd"] {
+        std::fs::write(&at, "abc").unwrap();
+        let mut b = s.read(&m, pt, 0).await.unwrap();
+        std::fs::write(&at, now).unwrap();
+        let mut end = Ok(());
+        while let Some(c) = b.next().await {
+            end = c.map(drop);
+        }
+        assert!(end.is_err(), "{now}");
+    }
 }

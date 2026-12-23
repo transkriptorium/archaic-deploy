@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
-use archaic_deploy_catalogue::{MAX_PART, Missing, Store, StoreError};
+use archaic_deploy_catalogue::{Folder, MAX_PART, Missing, ModelSource, Store, StoreError};
 use archaic_deploy_core::{ModelFile, digest_of};
 use bytes::Bytes;
 use futures_util::{Stream, stream};
@@ -232,6 +232,30 @@ async fn a_wrong_byte_is_refused_and_removed() {
             .unwrap()
             .whole
     );
+}
+
+/// A folder of models is listed by its sums as they stand; here is where a file is held against them.
+#[tokio::test]
+async fn a_file_that_is_not_what_its_folders_sums_say_does_not_get_in() {
+    let r = rig("folder", None);
+    let from = std::env::temp_dir().join(format!("archaic-store-{}-from", std::process::id()));
+    let v = from.join("sep/1");
+    std::fs::create_dir_all(&v).unwrap();
+    std::fs::write(v.join("SHA256SUMS"), format!("{}  m\n", sha(b"abc"))).unwrap();
+    std::fs::write(v.join("m"), "abX").unwrap();
+    let source = Folder::new(&from).unwrap();
+    let m = source.list().await.unwrap().models.remove(0);
+    let files = source.files(&m).await.unwrap();
+    let d = digest_of(&files).unwrap();
+    r.s.begin(&d, &files, &none(), NOW).await.unwrap();
+    let body = source.read(&m, &files[0], 0).await.unwrap();
+    let e = r.s.put(&d, "m", 0, body, NOW).await.unwrap_err();
+    assert!(e.to_string().contains("not what its sha256 says"), "{e}");
+    // and one that is
+    std::fs::write(v.join("m"), "abc").unwrap();
+    let body = source.read(&m, &files[0], 0).await.unwrap();
+    assert!(r.s.put(&d, "m", 0, body, NOW).await.unwrap().whole);
+    std::fs::remove_dir_all(&from).unwrap();
 }
 
 #[tokio::test]
