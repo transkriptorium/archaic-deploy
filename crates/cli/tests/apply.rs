@@ -1224,3 +1224,19 @@ async fn render_asks_the_machines_only_when_told_to() {
     assert_eq!(at(&out), own.placement.port.into_inner());
     assert!(f.calls().is_empty());
 }
+
+/// The server starts it again by itself: an apply beside it is not refused, and does not start it too.
+#[tokio::test]
+async fn a_dead_one_that_the_server_manages_is_left_to_it() {
+    let mut live = applied();
+    let new = live.remove(0).deployment;
+    let last = live.pop().unwrap();
+    let dead = last.deployment.to_string();
+    live.push(exited(last));
+    let f = Fake::with(live);
+    let (url, k) = serve(vec![vec![(dead, 0)]]).await;
+    let server = ["--server", url.as_str(), "--key-file", k.as_str()];
+    let (code, out, err) = apply(&server, &f).await;
+    assert_eq!(code, 0, "{out}{err}");
+    assert_eq!(f.calls(), [format!("start archaic-deploy-{new}")]);
+}
