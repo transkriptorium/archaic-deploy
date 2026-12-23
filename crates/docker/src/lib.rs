@@ -1,14 +1,14 @@
 //! Docker access for archaic-deploy.
 
 use std::collections::HashMap;
-use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use archaic_deploy_core::{
-    ContainerFigures, ContainerId, ContainerReading, ContainerRuntime, ContainerSpec,
-    ContainerState, DeploymentName, HostError, LABEL_DEPLOYMENT, LABEL_FLEET, ManagedContainer,
-    PublishedPort, ReadContainers,
+    CONTAINER_PORT, ContainerFigures, ContainerId, ContainerReading, ContainerRuntime,
+    ContainerSpec, ContainerState, DeploymentName, HostError, LABEL_DEPLOYMENT, LABEL_FLEET,
+    ManagedContainer, PublishedPort, ReadContainers,
 };
 use async_trait::async_trait;
 use bollard::{
@@ -32,11 +32,26 @@ pub struct DockerRuntime {
     /// A bridge network every started container joins, created on first use
     /// with inter-container traffic off.
     network: Option<String>,
-    network_ready: AtomicBool,
+    /// The networks that are there and as they must be.
+    ready: Mutex<Vec<String>>,
     auth: Option<DockerCredentials>,
 }
 
+/// What a container was made with.
+#[derive(Default)]
+struct Made {
+    /// The port it was to publish, and where.
+    published: Option<(u16, Option<IpAddr>)>,
+    /// On the network without a way out: where it answers, as nothing is published there.
+    address: Option<SocketAddr>,
+}
+
 const ICC: &str = "com.docker.network.bridge.enable_icc";
+
+/// Beside the usual network, for what must have no way out.
+fn closed_network(usual: &str) -> String {
+    format!("{usual}-closed")
+}
 
 fn host_err(e: Error) -> HostError {
     match e {
@@ -102,7 +117,7 @@ impl DockerRuntime {
         Self {
             docker,
             network: None,
-            network_ready: AtomicBool::new(false),
+            ready: Mutex::default(),
             auth: None,
         }
     }
@@ -131,9 +146,11 @@ impl DockerRuntime {
     }
 
     /// Creates the network if missing; refuses one that exists with
-    /// inter-container traffic on, since it would not isolate anything.
-    async fn ensure_network(&self, name: &str) -> Result<(), HostError> {
-        if self.network_ready.load(Ordering::Relaxed) {
+    /// inter-container traffic on, since it would not isolate anything, or one
+    /// that leads out and must not.
+    async fn ensure_network(&self, name: &str, internal: bool) -> Result<(), HostError> {
+        let ready = || self.ready.lock().unwrap_or_else(|e| e.into_inner());
+        if ready().iter().any(|n| n == name) {
             return Ok(());
         }
         let found = match self.docker.inspect_network(name, None).await {
@@ -142,6 +159,7 @@ impl DockerRuntime {
                     name: name.into(),
                     driver: Some("bridge".into()),
                     options: Some(HashMap::from([(ICC.to_string(), "false".to_string())])),
+                    internal: internal.then_some(true),
                     ..Default::default()
                 };
                 match self.docker.create_network(req).await {
@@ -161,6 +179,11 @@ impl DockerRuntime {
             r => Some(r.map_err(host_err)?),
         };
         if let Some(n) = found {
+            if internal && n.internal != Some(true) {
+                return Err(HostError::Refused(format!(
+                    "network {name} exists and leads out"
+                )));
+            }
             let icc_off = n
                 .options
                 .is_some_and(|o| o.get(ICC).is_some_and(|v| v == "false"));
@@ -170,20 +193,15 @@ impl DockerRuntime {
                 )));
             }
         }
-        self.network_ready.store(true, Ordering::Relaxed);
+        ready().push(name.into());
         Ok(())
     }
 
-    /// A container's state, and the port it was made to publish, whether it runs or not.
-    #[allow(clippy::type_complexity)]
-    async fn look(
-        &self,
-        id: &ContainerId,
-    ) -> Result<(ContainerState, Option<(u16, Option<IpAddr>)>), HostError> {
+    /// A container's state, and what it was made with, whether it runs or not.
+    async fn look(&self, id: &ContainerId) -> Result<(ContainerState, Made), HostError> {
         let r = match self.docker.inspect_container(&id.0, None).await {
-            Err(e) if is_404(&e) => return Ok((ContainerState::Missing, None)),
-            Err(e) => return Err(host_err(e)),
-            Ok(r) => r,
+            Err(e) if is_404(&e) => return Ok((ContainerState::Missing, Made::default())),
+            r => r.map_err(host_err)?,
         };
         let s = r.state.unwrap_or_default();
         let state = if s.running.unwrap_or(false) {
@@ -196,13 +214,23 @@ impl DockerRuntime {
                 code: s.exit_code.unwrap_or(0),
             }
         };
-        let bound = r.host_config.and_then(|h| h.port_bindings);
-        let port = bound.into_iter().flatten().find_map(|(_, b)| {
-            let b = b?.into_iter().next()?;
-            let ip = b.host_ip.as_deref().and_then(|s| s.parse().ok());
-            Some((b.host_port?.parse().ok()?, ip))
-        });
-        Ok((state, port))
+        let host = r.host_config.unwrap_or_default();
+        let mut bound = host.port_bindings.into_iter().flatten();
+        let mut made = Made {
+            published: bound.find_map(|(_, b)| {
+                let b = b?.into_iter().next()?;
+                let ip = b.host_ip.as_deref().and_then(|s| s.parse().ok());
+                Some((b.host_port?.parse().ok()?, ip))
+            }),
+            address: None,
+        };
+        let closed = self.network.as_deref().map(closed_network);
+        if closed.is_some() && host.network_mode == closed {
+            let nets = r.network_settings.and_then(|n| n.networks);
+            let ip = nets.and_then(|mut n| n.remove(&closed?)?.ip_address?.parse().ok());
+            made.address = ip.map(|ip| SocketAddr::new(ip, CONTAINER_PORT));
+        }
+        Ok((state, made))
     }
 
     async fn remove(&self, id: &str) -> Result<(), HostError> {
@@ -316,8 +344,20 @@ impl ReadContainers for DockerRuntime {
 #[async_trait]
 impl ContainerRuntime for DockerRuntime {
     async fn start(&self, spec: &ContainerSpec) -> Result<ContainerId, HostError> {
-        if let Some(n) = &self.network {
-            self.ensure_network(n).await?;
+        let walls = spec.closed.map(|c| c.walls());
+        let internal = walls.is_some_and(|w| !w.way_out);
+        let network = match &self.network {
+            Some(n) if internal => Some(closed_network(n)),
+            n => n.clone(),
+        };
+        if spec.closed.is_some() && (network.is_none() || spec.user().is_none()) {
+            return Err(HostError::Refused(format!(
+                "{} is closed, and this host has no network or port for it",
+                spec.name
+            )));
+        }
+        if let Some(n) = &network {
+            self.ensure_network(n, internal).await?;
         }
         match self.docker.inspect_container(&spec.name, None).await {
             Err(e) if is_404(&e) => {}
@@ -356,7 +396,10 @@ impl ContainerRuntime for DockerRuntime {
                 format!("{}:{}:{mode}", m.host_path, m.container_path)
             })
             .collect();
+        let user = spec.user();
+        let mib = |n: u32| i64::from(n) << 20;
         let body = ContainerCreateBody {
+            user: user.map(|u| format!("{u}:{u}")),
             image: Some(spec.image.clone()),
             exposed_ports: spec.publish.map(|(_, _, c)| vec![format!("{c}/tcp")]),
             cmd: Some(spec.args.clone()),
@@ -365,7 +408,7 @@ impl ContainerRuntime for DockerRuntime {
             host_config: Some(HostConfig {
                 binds: Some(binds),
                 port_bindings,
-                device_requests: (!spec.cpu_only).then(|| {
+                device_requests: (!spec.cpu_only && spec.closed.is_none()).then(|| {
                     vec![DeviceRequest {
                         device_ids: Some(vec![spec.gpu.to_string()]),
                         capabilities: Some(vec![vec!["gpu".to_string()]]),
@@ -377,7 +420,20 @@ impl ContainerRuntime for DockerRuntime {
                     name: Some(RestartPolicyNameEnum::NO),
                     maximum_retry_count: None,
                 }),
-                network_mode: self.network.clone(),
+                network_mode: network,
+                readonly_rootfs: walls.map(|_| true),
+                cap_drop: walls.map(|_| vec!["ALL".into()]),
+                security_opt: walls.map(|_| vec!["no-new-privileges".into()]),
+                memory: walls.map(|w| mib(w.memory_mib)),
+                memory_swap: walls.map(|w| mib(w.memory_mib)),
+                pids_limit: walls.map(|w| w.pids.into()),
+                nano_cpus: walls.map(|w| i64::from(w.cpus) * 1_000_000_000),
+                // a compiler runs programs it has made there
+                tmpfs: walls.and_then(|w| w.work_mib).zip(user).map(|(size, u)| {
+                    let how =
+                        format!("rw,exec,nosuid,nodev,size={size}m,mode=0700,uid={u},gid={u}");
+                    HashMap::from([("/work".to_string(), how)])
+                }),
                 ..Default::default()
             }),
             ..Default::default()
@@ -453,14 +509,14 @@ impl ContainerRuntime for DockerRuntime {
                 .map(|n| n.trim_start_matches('/').to_string())
                 .unwrap_or_default();
             let id = ContainerId(id);
-            let (state, made_with) = self.look(&id).await?;
+            let (state, made) = self.look(&id).await?;
             let published = c.ports.as_ref().and_then(|p| {
                 p.iter().find_map(|p| {
                     Some((p.public_port?, p.ip.as_deref().and_then(|s| s.parse().ok())))
                 })
             });
-            // the list names no port of a container that does not run
-            let published = published.or(made_with);
+            // the list names no port of a container that does not run, or has no way out
+            let published = published.or(made.published);
             out.push(ManagedContainer {
                 name,
                 id,
@@ -470,6 +526,7 @@ impl ContainerRuntime for DockerRuntime {
                 image: c.image.unwrap_or_default(),
                 port: published.map(|p| p.0),
                 port_ip: published.and_then(|p| p.1),
+                address: made.address,
             });
         }
         Ok(out)

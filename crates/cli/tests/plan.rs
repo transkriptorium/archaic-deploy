@@ -78,6 +78,7 @@ fn applied() -> Vec<ManagedContainer> {
                 image: spec.image,
                 port: Some(dep.placement.port.into_inner()),
                 port_ip: None,
+                address: None,
             }
         })
         .collect()
@@ -261,6 +262,7 @@ async fn foreign_container_is_listed() {
         image: "x".into(),
         port: Some(9999),
         port_ip: None,
+        address: None,
     });
     let (code, out, _) = plan(&[], Some(hosts(Fake(Ok(c), vec![])))).await;
     assert_eq!(code, 0);
@@ -317,6 +319,7 @@ async fn recipe_mode_keeps_a_running_deployment_on_its_card() {
                 image: spec.image,
                 port: Some(dep.placement.port.into_inner()),
                 port_ip: None,
+                address: None,
             }
         })
         .collect();

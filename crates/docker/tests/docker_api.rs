@@ -1,8 +1,8 @@
 use std::sync::{Arc, Mutex};
 
 use archaic_deploy_core::{
-    ContainerId, ContainerRuntime, ContainerSpec, ContainerState, LABEL_DEPLOYMENT, LABEL_FLEET,
-    Mount,
+    Closed, ContainerId, ContainerRuntime, ContainerSpec, ContainerState, LABEL_DEPLOYMENT,
+    LABEL_FLEET, Mount,
 };
 use archaic_deploy_docker::DockerRuntime;
 use axum::{
@@ -66,6 +66,7 @@ async fn serve() -> (DockerRuntime, Calls) {
                 (StatusCode::CONFLICT, axum::Json(json!({"message": "network with name racing already exists"}))).into_response()
             }
             ("GET", "/containers/archaic-deploy-fleetb/json") => axum::Json(json!({"Id": "fb", "Config": {"Labels": {"archaic-deploy.deployment": "fleetb", "archaic-deploy.fleet": "fleet-b"}}, "State": {"Running": true}})).into_response(),
+            ("GET", "/networks/leaky-closed") => axum::Json(json!({"Name": "leaky-closed", "Internal": false, "Options": {"com.docker.network.bridge.enable_icc": "false"}})).into_response(),
             ("GET", "/networks/open") => axum::Json(json!({"Name": "open", "Options": {}})).into_response(),
             ("POST", "/networks/create") => {
                 (StatusCode::CREATED, axum::Json(json!({"Id": "n1", "Warning": ""}))).into_response()
@@ -105,9 +106,13 @@ async fn serve() -> (DockerRuntime, Calls) {
                 axum::Json(json!({"Id": "dead", "State": {"Running": false, "ExitCode": 137}, "HostConfig": {"PortBindings": {"8000/tcp": [{"HostIp": "10.0.0.5", "HostPort": "8304"}]}}}))
                     .into_response()
             }
+            ("GET", "/containers/shut/json") => axum::Json(json!({"Id": "shut", "State": {"Running": true},
+                "HostConfig": {"NetworkMode": "nodes-closed", "PortBindings": {"8000/tcp": [{"HostIp": "127.0.0.1", "HostPort": "8300"}]}},
+                "NetworkSettings": {"Ports": {"8000/tcp": null}, "Networks": {"nodes-closed": {"IPAddress": "172.29.0.2"}}}})).into_response(),
             ("GET", "/containers/json") => axum::Json(json!([
                 {"Id": "run", "Image": "img:1", "Labels": {"archaic-deploy.deployment": "qwen", "archaic-deploy.spec-hash": "h1"}},
-                {"Id": "dead", "Labels": {"archaic-deploy.deployment": "pero"}}
+                {"Id": "dead", "Labels": {"archaic-deploy.deployment": "pero"}},
+                {"Id": "shut", "Labels": {"archaic-deploy.deployment": "closed"}, "Ports": [{"PrivatePort": 8000, "Type": "tcp"}]}
             ]))
             .into_response(),
             ("GET", "/containers/abc/logs") => {
@@ -159,6 +164,7 @@ fn spec() -> ContainerSpec {
                 read_only: false,
             },
         ],
+        closed: None,
     }
 }
 
@@ -243,7 +249,8 @@ async fn list_managed_reads_the_label() {
         got,
         [
             ("qwen".to_string(), ContainerState::Running),
-            ("pero".to_string(), ContainerState::Exited { code: 137 })
+            ("pero".to_string(), ContainerState::Exited { code: 137 }),
+            ("closed".to_string(), ContainerState::Running)
         ]
     );
     let q = calls.lock().unwrap()[0].1.clone();
@@ -516,5 +523,125 @@ async fn readings_tell_every_running_container_and_change_none() {
     assert!(
         !lists[0].1.contains("fleet") && lists[1].1.contains("archaic-deploy.fleet%3Dfleet-a"),
         "{lists:?}"
+    );
+}
+
+fn closed(closed: Closed) -> ContainerSpec {
+    ContainerSpec {
+        closed: Some(closed),
+        cpu_only: true,
+        mounts: vec![],
+        ..spec()
+    }
+}
+
+#[tokio::test]
+async fn a_closed_container_is_created_with_all_its_walls() {
+    let (rt, calls) = serve().await;
+    let rt = rt.with_network("nodes");
+    rt.start(&closed(Closed::Builder)).await.unwrap();
+    rt.start(&closed(Closed::Publisher)).await.unwrap();
+    let calls = calls.lock().unwrap();
+    let made: Vec<_> = calls
+        .iter()
+        .filter(|c| c.1.starts_with("/containers/create"))
+        .map(|c| &c.2)
+        .collect();
+    let hc = &made[0]["HostConfig"];
+    assert_eq!(made[0]["User"], "2000008300:2000008300");
+    assert_eq!(hc["ReadonlyRootfs"], true);
+    assert_eq!(hc["CapDrop"], json!(["ALL"]));
+    assert_eq!(hc["SecurityOpt"], json!(["no-new-privileges"]));
+    assert_eq!(hc["Memory"], 18432_i64 << 20);
+    assert_eq!(hc["MemorySwap"], hc["Memory"]);
+    assert_eq!(hc["PidsLimit"], 2048);
+    assert_eq!(hc["NanoCpus"], 4_000_000_000_i64);
+    assert_eq!(
+        hc["Tmpfs"],
+        json!({"/work": "rw,exec,nosuid,nodev,size=2048m,mode=0700,uid=2000008300,gid=2000008300"})
+    );
+    assert_eq!(hc["NetworkMode"], "nodes-closed");
+    assert!(hc["DeviceRequests"].is_null());
+
+    // the publisher pushes, so it is where the others are
+    let hc = &made[1]["HostConfig"];
+    assert_eq!(hc["NetworkMode"], "nodes");
+    assert_eq!(hc["ReadonlyRootfs"], true);
+    assert!(hc["Tmpfs"].is_null());
+
+    let nets: Vec<_> = calls
+        .iter()
+        .filter(|c| c.0 == "POST" && c.1.starts_with("/networks/create"))
+        .map(|c| (c.2["Name"].clone(), c.2["Internal"].clone()))
+        .collect();
+    assert_eq!(
+        nets,
+        [
+            (json!("nodes-closed"), json!(true)),
+            (json!("nodes"), Value::Null)
+        ]
+    );
+}
+
+#[tokio::test]
+async fn an_open_container_is_created_as_before() {
+    let (rt, calls) = serve().await;
+    rt.start(&spec()).await.unwrap();
+    let calls = calls.lock().unwrap();
+    let create = calls
+        .iter()
+        .find(|c| c.1.starts_with("/containers/create"))
+        .unwrap();
+    assert!(create.2["User"].is_null());
+    for k in [
+        "ReadonlyRootfs",
+        "CapDrop",
+        "SecurityOpt",
+        "Memory",
+        "MemorySwap",
+        "PidsLimit",
+        "NanoCpus",
+        "Tmpfs",
+    ] {
+        assert!(create.2["HostConfig"][k].is_null(), "{k}");
+    }
+}
+
+#[tokio::test]
+async fn a_closed_container_starts_nowhere_without_its_network() {
+    let (rt, calls) = serve().await;
+    // a host without networks of its own, as an agent
+    assert!(rt.start(&closed(Closed::Function)).await.is_err());
+    // one of that name leads out
+    let rt = rt.with_network("leaky");
+    let e = rt.start(&closed(Closed::Function)).await.unwrap_err();
+    assert!(e.to_string().contains("leaky-closed"), "{e}");
+    // no port, so no user of its own
+    let rt = rt.with_network("nodes");
+    let bare = ContainerSpec {
+        publish: None,
+        ..closed(Closed::Function)
+    };
+    assert!(rt.start(&bare).await.is_err());
+    let calls = calls.lock().unwrap();
+    assert!(!calls.iter().any(|c| c.1.starts_with("/containers/create")));
+}
+
+/// Docker publishes nothing on a network without a way out, so the list says the port it was made for and where it really is.
+#[tokio::test]
+async fn a_container_without_a_way_out_is_listed_with_its_address() {
+    let (rt, _) = serve().await;
+    let all = rt.with_network("nodes").list_managed().await.unwrap();
+    let c = all
+        .iter()
+        .find(|c| c.deployment.as_ref() == "closed")
+        .unwrap();
+    assert_eq!(c.port, Some(8300));
+    assert_eq!(c.port_ip, Some("127.0.0.1".parse().unwrap()));
+    assert_eq!(c.address, Some("172.29.0.2:8000".parse().unwrap()));
+    assert!(
+        all.iter()
+            .filter(|c| c.deployment.as_ref() != "closed")
+            .all(|c| c.address.is_none())
     );
 }

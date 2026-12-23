@@ -1,7 +1,8 @@
 //! `/svc/{deployment}/...`: the control reaches a service through the tunnel.
 //! The target is never taken from the request: it is `127.0.0.1` and the port
 //! of a Ready deployment of this node's Manager whose container carries this
-//! node's fleet label. Only the path and query are forwarded.
+//! node's fleet label, or that container's own address when it is on the
+//! network without a way out. Only the path and query are forwarded.
 
 use std::sync::Arc;
 
@@ -15,7 +16,7 @@ use http_body_util::Limited;
 use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
 
-use crate::owned::owned_containers;
+use crate::owned::{owned_containers, reached_at};
 use crate::routes::Fail;
 use crate::run::Ctx;
 
@@ -108,14 +109,10 @@ async fn forward(ctx: &Ctx, req: Request<Body>) -> Result<Response, Fail> {
     let mine = owned_containers(ctx.node.host().as_ref(), ctx.node.fleet())
         .await
         .map_err(|e| fail(StatusCode::BAD_GATEWAY, "host_unreachable", e.to_string()))?
-        .iter()
-        .any(|c| {
-            c.deployment == name
-                && c.state == ContainerState::Running
-                && c.port == port
-                && c.port_ip == Some(std::net::Ipv4Addr::LOCALHOST.into())
-        });
-    let Some(port) = port.filter(|_| st.state == State::Ready && mine) else {
+        .into_iter()
+        .find(|c| c.deployment == name && c.state == ContainerState::Running && c.port == port)
+        .and_then(|c| reached_at(&c));
+    let Some(to) = mine.filter(|_| st.state == State::Ready) else {
         return Err(fail(
             StatusCode::SERVICE_UNAVAILABLE,
             "not_ready",
@@ -138,7 +135,7 @@ async fn forward(ctx: &Ctx, req: Request<Body>) -> Result<Response, Fail> {
     strip_hop(&mut parts.headers);
     parts.headers.insert(
         HOST,
-        HeaderValue::from_str(&format!("127.0.0.1:{port}")).expect("host is ascii"),
+        HeaderValue::from_str(&to.to_string()).expect("host is ascii"),
     );
     let mut up = Request::builder()
         .method(parts.method)
@@ -148,9 +145,7 @@ async fn forward(ctx: &Ctx, req: Request<Body>) -> Result<Response, Fail> {
     *up.headers_mut() = parts.headers;
 
     let head = async {
-        let tcp = TcpStream::connect(("127.0.0.1", port))
-            .await
-            .map_err(|e| e.to_string())?;
+        let tcp = TcpStream::connect(to).await.map_err(|e| e.to_string())?;
         let (mut tx, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
             .await
             .map_err(|e| e.to_string())?;

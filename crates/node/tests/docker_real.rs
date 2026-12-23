@@ -7,9 +7,10 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-use archaic_deploy_agent::AgentPolicy;
+use archaic_deploy_agent::{AgentPolicy, HttpProbe};
 use archaic_deploy_core::{
-    Action, CombinedHost, Deployment, DeploymentName, HostName, PlanItem, StepOutcome, Timing,
+    Action, Closed, CombinedHost, ContainerRuntime, ContainerSpec, Deployment, DeploymentName,
+    HostName, LABEL_DEPLOYMENT, LABEL_FLEET, PlanItem, Probe, ServiceKind, StepOutcome, Timing,
 };
 use archaic_deploy_docker::DockerRuntime;
 use archaic_deploy_fleet::wire::{NodeApply, NodeEvent, Phase};
@@ -31,39 +32,50 @@ fn free_port() -> u16 {
         .port()
 }
 
-#[tokio::test]
-#[ignore = "needs a Docker daemon with registry:2 and busybox"]
-async fn images_really_are_pulled_by_digest() {
-    // A local registry holding one image that this daemon does not have.
+/// A local registry with one image, and that image by its digest: `(registry's container, registry, image)`.
+async fn pushed(name: &str, changes: &[&str], prepare: &[&str]) -> (String, String, String) {
     let reg = docker(&["run", "-d", "--rm", "-p", "127.0.0.1::5000", "registry:2"]);
     let port = docker(&["port", &reg, "5000"]);
     let registry = port
         .rsplit_once(':')
         .map(|(_, p)| format!("127.0.0.1:{p}"))
         .unwrap();
-    let tag = format!("{registry}/archaic/sleeper:t");
-    let made = docker(&["create", "busybox"]);
-    docker(&["commit", "--change", r#"ENTRYPOINT ["sleep"]"#, &made, &tag]);
+    let tag = format!("{registry}/archaic/{name}:t");
+    let made = docker(&[&["create", "busybox"], prepare].concat());
+    docker(&["start", "-a", &made]);
+    let mut commit = vec!["commit"];
+    for c in changes {
+        commit.extend(["--change", c]);
+    }
+    commit.extend([made.as_str(), tag.as_str()]);
+    docker(&commit);
     docker(&["rm", &made]);
-    let mut pushed = String::new();
+    let mut out = String::new();
     for _ in 0..50 {
-        let out = Command::new("docker")
+        let o = Command::new("docker")
             .args(["push", &tag])
             .output()
             .unwrap();
-        if out.status.success() {
-            pushed = String::from_utf8(out.stdout).unwrap();
+        if o.status.success() {
+            out = String::from_utf8(o.stdout).unwrap();
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let digest = pushed
+    let digest = out
         .split_whitespace()
         .find(|w| w.starts_with("sha256:"))
-        .expect("push names the digest")
-        .to_string();
+        .expect("push names the digest");
+    let image = format!("{registry}/archaic/{name}@{digest}");
     docker(&["rmi", &tag]);
-    let image = format!("{registry}/archaic/sleeper@{digest}");
+    (reg, registry, image)
+}
+
+#[tokio::test]
+#[ignore = "needs a Docker daemon with registry:2 and busybox"]
+async fn images_really_are_pulled_by_digest() {
+    // A local registry holding one image that this daemon does not have.
+    let (reg, registry, image) = pushed("sleeper", &[r#"ENTRYPOINT ["sleep"]"#], &["true"]).await;
     let cached = Command::new("docker")
         .args(["image", "inspect", &image])
         .output()
@@ -165,4 +177,107 @@ async fn images_really_are_pulled_by_digest() {
     let _ = std::fs::remove_dir_all(dir);
     assert_eq!(outcome, StepOutcome::Started);
     assert_eq!(running, "true");
+}
+
+/// What the kernel and Docker make of the walls, seen from inside.
+#[tokio::test]
+#[ignore = "needs a Docker daemon with registry:2 and busybox"]
+async fn a_closed_container_is_closed() {
+    let serve = r#"ENTRYPOINT ["sh", "-c", "exec httpd -f -p $0 -h /www"]"#;
+    let page = ["sh", "-c", r#"mkdir /www; echo '{"ok":true}' >/www/health"#];
+    let (reg, registry, image) = pushed("glue-probe-fn", &[serve], &page).await;
+    let network = format!("archaic-deploy-node-test-closed-{}", std::process::id());
+    let inside = format!("{network}-closed");
+    let rt = DockerRuntime::connect_local()
+        .unwrap()
+        .with_network(network);
+    let policy = AgentPolicy::for_node(&registry, vec![], vec![]).unwrap();
+    let host = PolicyHost::new(rt, policy, "fleet-test".into()).unwrap();
+    host.pull(&image).await.unwrap();
+    let spec = |n: &str| ContainerSpec {
+        name: format!("archaic-deploy-{n}"),
+        image: image.clone(),
+        args: vec!["8000".into()],
+        env: Default::default(),
+        labels: [(LABEL_DEPLOYMENT, n), (LABEL_FLEET, "fleet-test")]
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .into(),
+        publish: Some(([127, 0, 0, 1].into(), free_port(), 8000)),
+        gpu: 0,
+        cpu_only: true,
+        mounts: vec![],
+        closed: Some(Closed::Function),
+    };
+    let (one, two) = (spec("closed-test-1"), spec("closed-test-2"));
+    let mut ids = vec![];
+    for s in [&one, &two] {
+        ids.push(host.start(s).await.unwrap());
+    }
+    let all = host.list_managed().await.unwrap();
+    let at = |id| all.iter().find(|c| c.id == id).unwrap().clone();
+    let (a, b) = (at(ids[0].clone()), at(ids[1].clone()));
+    let mut answers = false;
+    for _ in 0..50 {
+        let url = format!("http://{}", a.address.unwrap()).parse().unwrap();
+        let seen = HttpProbe::new().probe(&url, ServiceKind::Kraken).await;
+        answers = seen.health.is_some_and(|h| h.ok);
+        if answers {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // a shell in the first one, as its user; true when the command says 0
+    let sh = |cmd: &str| {
+        let out = Command::new("docker")
+            .args(["exec", &one.name, "sh", "-c", cmd])
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).trim().to_string(),
+        )
+    };
+    let users: Vec<_> = [&one, &two]
+        .map(|s| docker(&["exec", &s.name, "id", "-u"]))
+        .into();
+    let caps = sh("grep CapEff /proc/self/status").1;
+    let privileges = sh("grep NoNewPrivs /proc/self/status").1;
+    let writes = ["/x", "/www/x", "/tmp/x"].map(|p| sh(&format!("touch {p}")).0);
+    let other = b.address.unwrap();
+    let ways = [
+        format!("nc -w 2 {} {} </dev/null", other.ip(), other.port()),
+        "nc -w 2 1.1.1.1 443 </dev/null".into(),
+        "nslookup example.com".into(),
+    ]
+    .map(|c| sh(&c).0);
+    let limits = sh("cd /sys/fs/cgroup; cat pids.max memory.max memory.swap.max cpu.max").1;
+    // the 256 are for the whole container, its server among them: this shell ends when it can start no more
+    let crowd = sh("i=0; while [ $i -lt 300 ]; do sleep 5 & i=$((i+1)); done").0;
+    let up = host.state(&ids[1]).await.unwrap();
+
+    for id in &ids {
+        host.stop(id).await.unwrap();
+    }
+    docker(&["rmi", &image]);
+    docker(&["stop", &reg]);
+    docker(&["network", "rm", &inside]);
+
+    assert!(answers, "the machine does not reach it at {:?}", a.address);
+    assert_eq!(a.port, one.publish.map(|p| p.1));
+    assert_eq!(users, [&one, &two].map(|s| s.user().unwrap().to_string()));
+    assert_ne!(users[0], users[1]);
+    assert!(caps.ends_with("0000000000000000"), "{caps}");
+    assert!(privileges.ends_with('1'), "{privileges}");
+    assert_eq!(writes, [false; 3], "it can write");
+    assert_eq!(
+        ways, [false; 3],
+        "the other container, an address outside, a name"
+    );
+    let memory = (2304_u64 << 20).to_string();
+    assert_eq!(
+        limits.lines().collect::<Vec<_>>(),
+        ["256", &memory, "0", "100000 100000"]
+    );
+    assert!(!crowd, "300 processes at once");
+    assert_eq!(up, archaic_deploy_core::ContainerState::Running);
 }

@@ -3,6 +3,7 @@ use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
 
+use crate::check_closed;
 use crate::types::*;
 
 #[derive(Debug, thiserror::Error)]
@@ -22,6 +23,8 @@ pub enum ConfigError {
     },
     #[error("deployment {deployment} is on agent host {host} and needs a non-loopback bind")]
     LoopbackOnAgent { deployment: String, host: String },
+    #[error("deployment {deployment}: {reason}")]
+    Closed { deployment: String, reason: String },
     #[error("host {host}: {reason}")]
     BadHost { host: String, reason: &'static str },
     #[error("deployments {first} and {second} share the name")]
@@ -112,6 +115,19 @@ pub fn validate_deployment(
     // The manager reaches a remote deployment at its bind address.
     if matches!(spec, HostSpec::Agent { .. }) && new.placement.bind.ip().is_loopback() {
         return Err(ConfigError::LoopbackOnAgent { deployment, host });
+    }
+    if let Settings::Service(s) = &new.settings {
+        let bad = |reason| ConfigError::Closed {
+            deployment: deployment.clone(),
+            reason,
+        };
+        check_closed(new.image.as_ref(), s.closed, &s.args, &s.env, &s.mounts).map_err(bad)?;
+        if s.closed.is_some() && s.gpu_memory_mib != 0 {
+            return Err(bad("a closed service gets no card".into()));
+        }
+        if s.closed.is_some() && matches!(spec, HostSpec::Agent { .. }) {
+            return Err(bad("a closed service runs only on a node".into()));
+        }
     }
     check_collisions(existing, new)
 }

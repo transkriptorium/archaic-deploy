@@ -49,6 +49,7 @@ fn running(d: &Deployment, fleet: &str) -> ManagedContainer {
         image: spec.image,
         port: Some(d.placement.port.into_inner()),
         port_ip: Some(std::net::Ipv4Addr::LOCALHOST.into()),
+        address: None,
     }
 }
 
@@ -106,6 +107,19 @@ async fn rig_with(
     tune: impl FnOnce(&mut RunCfg),
     edit: impl FnOnce(&mut ManagedContainer),
 ) -> Rig {
+    let probe = SwitchProbe::up();
+    probe.up.store(up, Ordering::SeqCst);
+    rig_probing(name, port, fleet, Arc::new(probe), tune, edit).await
+}
+
+async fn rig_probing(
+    name: &str,
+    port: u16,
+    fleet: &str,
+    probe: Arc<dyn archaic_deploy_core::Probe>,
+    tune: impl FnOnce(&mut RunCfg),
+    edit: impl FnOnce(&mut ManagedContainer),
+) -> Rig {
     let c = control().await;
     let dir = temp_dir(name);
     let me: Identity = paired_state(&dir, &c);
@@ -136,14 +150,7 @@ async fn rig_with(
         ..Timing::default()
     };
     tune(&mut cfg);
-    let probe = SwitchProbe::up();
-    probe.up.store(up, Ordering::SeqCst);
-    let node = tokio::spawn(run(
-        cfg,
-        host,
-        Arc::new(probe),
-        Arc::new(FakeClock::new(1_000)),
-    ));
+    let node = tokio::spawn(run(cfg, host, probe, Arc::new(FakeClock::new(1_000))));
     let conn = c.node_conn(&me, &Limits::default()).await;
     Rig { dir, node, conn }
 }
@@ -350,4 +357,29 @@ async fn svc_proxy_refuses_an_adopted_container_published_off_loopback() {
     );
     done(r);
     assert_eq!(hits.load(Ordering::SeqCst), 0);
+}
+
+/// On a network without a way out nothing is published: the node goes to the container itself, to see whether it is ready and for every call.
+#[tokio::test]
+async fn a_container_without_a_way_out_is_reached_at_its_own_address() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let there = backend(hits.clone()).await;
+    let nobody = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = nobody.local_addr().unwrap().port();
+    drop(nobody);
+    let r = rig_probing(
+        "proxy-shut",
+        port,
+        "fleet-a",
+        Arc::new(archaic_deploy_agent::HttpProbe::new()),
+        |_| {},
+        |c| c.address = Some(([127, 0, 0, 1], there).into()),
+    )
+    .await;
+    ready(&r).await;
+    let (status, seen) = fetch(&r, "/svc/kraken/run?x=1").await;
+    assert_eq!(status, StatusCode::OK, "{seen}");
+    assert!(seen.contains("/run?x=1"), "{seen}");
+    done(r);
+    assert!(hits.load(Ordering::SeqCst) > 1);
 }

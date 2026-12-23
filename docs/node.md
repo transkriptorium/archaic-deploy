@@ -50,6 +50,8 @@ The state directory is a host directory mounted at the same path. Run `pair`, `u
 
 The node's containers share the bridge `archaic-deploy-node` with container-to-container traffic off. That bridge still reaches the host, the LAN and metadata addresses, so block it with host firewall rules for the network's subnet (`docker network inspect archaic-deploy-node`), in `DOCKER-USER` for forwarded traffic and in `INPUT` for traffic to the host. Open the control's node port only to the node IPs.
 
+Closed services without a way out (below) are on a second bridge, `archaic-deploy-node-closed`, which Docker keeps from every other network. The host itself is on it, so refuse what comes from its subnet in `INPUT` too, except answers (`-m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT` first): the node connects to these containers, never they to the host.
+
 A writable mount is allowed only at `<rw root>/<deployment>` (`--allow-rw-root`); a catalogue entry with any other writable host path is refused when the plan is applied. Give each such service a read-only mount for shared data and one writable path named after the deployment. A catalogue mount `host_path` may contain `{deployment}`, which placement replaces with each replica's name, so one entry serves every replica:
 
 ```yaml
@@ -115,6 +117,29 @@ archaic-deploy-node run ... --model-root /srv/weights --weights-reserve-gb 100
 The folder must not lie inside another mount root or hold one. As a container the node needs it at the same path, writable: `-v /srv/weights:/srv/weights`. On the machine of the control the folder may be the control's own: what is there is not sent again, only looked at (each file and its size; a file changed later without changing its size is not noticed).
 
 Models in pickle formats (`.pt`, `.bin`, `.pkl`) run code when they are loaded, inside the service's container.
+
+## Closed services
+
+What runs code that people write, or handles it, is `closed` in the catalogue. The entry says which of four it is and brings nothing else that could open it:
+
+```yaml
+services:
+  myfunction:
+    image: "registry.example/archaic/glue-reading-vote@sha256:..."
+    gpu_memory_mib: 0
+    closed: function
+```
+
+| `closed` | memory, no swap | processes | processors | way out | may bring |
+|---|---|---|---|---|---|
+| `function` | 2304 MiB | 256 | 1 | no | nothing |
+| `image_function` | 4736 MiB | 256 | 2 | yes | `GLUE_IMAGES_FROM`, `GLUE_IMAGE_MAX_MIB` |
+| `builder` | 18432 MiB, 2048 of it for `/work` | 2048 | 4 | no | its key, a read-only file at `/run/secrets/receipt` |
+| `publisher` | 512 MiB | 128 | 1 | yes | arguments, read-only files in `/run/secrets/` |
+
+All have a read-only root, no capabilities, no new privileges, no card, and run as user 2000000000 plus their port, so no two on a machine are the same. A file they are to read must be readable for that user: keep it as 0444 in a folder only root can enter, below a read-only mount root. The builder's `/work` is in memory and goes with the container.
+
+The node has these numbers itself and checks every start. An image called `glue-...` without `closed`, or with that of another, does not start. An agent starts no closed service.
 
 ## What a node tells about its machine
 

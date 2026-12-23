@@ -3,7 +3,7 @@ use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Deployment, Mount, ServiceKind, Settings};
+use crate::{Closed, Deployment, Mount, ServiceKind, Settings};
 
 pub const LABEL_DEPLOYMENT: &str = "archaic-deploy.deployment";
 pub const LABEL_FLEET: &str = "archaic-deploy.fleet";
@@ -27,6 +27,16 @@ pub struct ContainerSpec {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cpu_only: bool,
     pub mounts: Vec<Mount>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed: Option<Closed>,
+}
+
+impl ContainerSpec {
+    /// The user a closed container runs as.
+    pub fn user(&self) -> Option<u32> {
+        let (_, port, _) = self.publish?;
+        self.closed.map(|_| Closed::user(port))
+    }
 }
 
 /// sha256 hex of the spec without its labels: what decides whether a container must be replaced.
@@ -91,6 +101,10 @@ pub fn container_spec(
             (a, s.env.clone(), s.mounts.clone())
         }
     };
+    let closed = match &d.settings {
+        Settings::Service(s) => s.closed,
+        Settings::Vllm(_) => None,
+    };
     let mut spec = ContainerSpec {
         name: format!("archaic-deploy-{}", d.name),
         image: d.image.to_string(),
@@ -103,8 +117,9 @@ pub fn container_spec(
             CONTAINER_PORT,
         )),
         gpu: d.placement.gpu,
-        cpu_only: d.placement.cpu_only,
+        cpu_only: d.placement.cpu_only || closed.is_some(),
         mounts,
+        closed,
     };
     let hash = spec_hash(&spec)?;
     spec.labels.insert(LABEL_SPEC_HASH.to_string(), hash);
