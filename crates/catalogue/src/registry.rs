@@ -17,8 +17,9 @@ use url::Url;
 const AT_ONCE: usize = 8;
 /// The most that is read of one answer: manifests and configs are some KiB.
 const MAX_ANSWER: usize = 4 << 20;
-/// The most pages of tags read of one repository, at up to 1000 a page.
+/// The most pages of tags, and tags, that a repository may have.
 const MAX_PAGES: usize = 100;
+const MAX_LISTED: usize = 20_000;
 const MANIFESTS: &str = "application/vnd.oci.image.manifest.v1+json, application/vnd.oci.image.index.v1+json, \
     application/vnd.docker.distribution.manifest.v2+json, application/vnd.docker.distribution.manifest.list.v2+json";
 
@@ -55,7 +56,8 @@ pub struct RegistryCfg {
     pub repositories: Vec<String>,
     /// Besides the registry itself, who may be sent its account for a token. https only.
     pub token_origins: Vec<Url>,
-    /// The most tags read of one repository.
+    /// The most tags read of one repository: versions first, the highest first, then the others by name. A registry does not
+    /// say how old a tag is.
     pub max_tags: usize,
     /// How long one whole reading may take.
     pub timeout: Duration,
@@ -95,6 +97,10 @@ pub struct Image {
     pub tags: Vec<String>,
     /// Of what the tag names, also when that is an index of several machines' images: what a deployment is pinned by.
     pub digest: String,
+    /// Of the one image the description was read from: the tag's own, or the index's for `platform`.
+    pub image_digest: String,
+    /// `linux/amd64`, with its variant if the index names one.
+    pub platform: String,
     /// As the image says it, RFC 3339.
     pub created: Option<String>,
     /// To be fetched, compressed.
@@ -105,7 +111,7 @@ pub struct Image {
 /// Something of the registry that could not be read; the rest of the reading stands.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Problem {
-    /// A repository or `repository:tag`.
+    /// A repository, `repository:tag`, or the registry's host.
     pub what: String,
     pub why: String,
 }
@@ -122,6 +128,8 @@ struct Known {
     created: Option<String>,
     size_bytes: u64,
     described: Described,
+    image_digest: String,
+    platform: String,
 }
 
 #[derive(Clone)]
@@ -138,18 +146,24 @@ enum No {
     Gone(String),
     /// It would have the account sent to a host the settings do not trust.
     Realm,
+    /// It keeps its content on another host.
+    Elsewhere,
     /// An answer that cannot be used.
     Wrong(String),
 }
 
 impl No {
-    /// It is the registry that fails, not one image of it: a list without the rest would pass for the whole one.
+    /// The registry would answer nothing more to any question.
     fn whole(&self) -> bool {
-        match self {
-            No::Status(s) => s.is_server_error() || *s == StatusCode::TOO_MANY_REQUESTS,
-            No::Gone(_) | No::Realm => true,
-            No::Wrong(_) => false,
-        }
+        matches!(self, No::Realm | No::Status(StatusCode::TOO_MANY_REQUESTS))
+    }
+
+    /// It need not be the image that is wrong: when nothing at all can be read, it is the registry or the account.
+    fn trouble(&self) -> bool {
+        self.whole()
+            || self.refused()
+            || matches!(self, No::Gone(_))
+            || matches!(self, No::Status(s) if s.is_server_error())
     }
 
     fn refused(&self) -> bool {
@@ -163,12 +177,12 @@ impl No {
         match self {
             no if no.refused() => "the account may not read it".into(),
             No::Status(StatusCode::NOT_FOUND) => "not there".into(),
-            No::Status(s) if s.is_redirection() => {
-                "the registry sends us to another host for it".into()
-            }
             No::Status(s) => format!("the registry answers {}", s.as_u16()),
             No::Realm => {
                 "it wants its account sent to another host, which the settings do not trust".into()
+            }
+            No::Elsewhere => {
+                "it keeps its content on another host, which is not followed: no image says what it is".into()
             }
             No::Gone(w) | No::Wrong(w) => clean(w, 200),
         }
@@ -188,12 +202,29 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The official form: parts of lower case letters and digits, between them `.`, `_`, `__` or dashes.
 fn is_repository(r: &str) -> bool {
-    r.split('/').all(|p| {
-        p.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
-            && p.bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
-    })
+    let own = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
+    let between = |s: &str| matches!(s, "" | "." | "_" | "__") || s.bytes().all(|b| b == b'-');
+    r.len() <= 255
+        && r.split('/')
+            .all(|p| p.starts_with(own) && p.ends_with(own) && p.split(own).all(between))
+}
+
+/// The official form. A tag becomes part of an address, so nothing else is ever asked for.
+fn is_tag(t: &str) -> bool {
+    (1..=128).contains(&t.len())
+        && !t.starts_with(['.', '-'])
+        && t.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+/// `v0.11.0-rc1` as its numbers and whether it is a release; `None` for a tag that is no version.
+fn version(tag: &str) -> Option<(Vec<u64>, bool)> {
+    let t = tag.strip_prefix('v').unwrap_or(tag);
+    let (numbers, rest) = t.split_at(t.find(['-', '_']).unwrap_or(t.len()));
+    let numbers: Result<Vec<u64>, _> = numbers.split('.').map(str::parse).collect();
+    Some((numbers.ok()?, rest.is_empty()))
 }
 
 fn is_digest(d: &str) -> bool {
@@ -211,6 +242,22 @@ fn digest_of(b: &[u8]) -> String {
 
 fn json<T: serde::de::DeserializeOwned>(b: &[u8]) -> Result<T, No> {
     serde_json::from_slice(b).map_err(|e| No::Wrong(format!("not what was expected: {e}")))
+}
+
+fn gone(e: reqwest::Error) -> No {
+    No::Gone(e.without_url().to_string())
+}
+
+/// The whole body, or none of one beyond `MAX_ANSWER`.
+async fn body(mut r: reqwest::Response) -> Result<Vec<u8>, No> {
+    let mut all = Vec::new();
+    while let Some(c) = r.chunk().await.map_err(gone)? {
+        if all.len() + c.len() > MAX_ANSWER {
+            return Err(No::Wrong("too big to be read".into()));
+        }
+        all.extend_from_slice(&c);
+    }
+    Ok(all)
 }
 
 /// `realm="..."` and the like in a `WWW-Authenticate: Bearer` header.
@@ -248,12 +295,12 @@ impl Registry {
         if cfg.token_origins.iter().any(|u| u.scheme() != "https") {
             return Err(no("`token_origins` are https addresses"));
         }
-        // shortcut: no redirect is followed, so a registry that keeps its blobs elsewhere (S3) shows a problem per image;
+        // shortcut: no redirect is followed, so of a registry that keeps its blobs elsewhere (S3) nothing is described;
         // add a list of hosts for it when one of ours does
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(10))
             .build()
             .map_err(|e| no(&e.to_string()))?;
         Ok(Self {
@@ -272,9 +319,13 @@ impl Registry {
             .unwrap_or(Err(RegistryError::Silent))
     }
 
+    /// How many digests are known.
+    pub fn remembered(&self) -> usize {
+        lock(&self.known).len()
+    }
+
     /// One answer, at most `MAX_ANSWER` of it. The account or a token goes with it once the registry asks for one.
     async fn ask(&self, m: Method, repo: &str, url: Url) -> Result<(HeaderMap, Vec<u8>), No> {
-        let gone = |e: reqwest::Error| No::Gone(e.without_url().to_string());
         for again in [true, false] {
             let mut r = self
                 .http
@@ -286,7 +337,7 @@ impl Registry {
                 (Some(Way::Password), Some(a)) => r.basic_auth(&a.user, Some(&a.password)),
                 _ => r,
             };
-            let mut r = r.send().await.map_err(gone)?;
+            let r = r.send().await.map_err(gone)?;
             if r.status() == StatusCode::UNAUTHORIZED && again {
                 let asks = r.headers().get(WWW_AUTHENTICATE);
                 let asks = asks.and_then(|v| v.to_str().ok()).unwrap_or_default();
@@ -300,17 +351,11 @@ impl Registry {
                 lock(&self.ways).insert(repo.into(), way);
                 continue;
             }
-            if !r.status().is_success() {
-                return Err(No::Status(r.status()));
-            }
-            let mut body = Vec::new();
-            while let Some(c) = r.chunk().await.map_err(gone)? {
-                if body.len() + c.len() > MAX_ANSWER {
-                    return Err(No::Wrong("too big to be read".into()));
-                }
-                body.extend_from_slice(&c);
-            }
-            return Ok((r.headers().clone(), body));
+            return match r.status() {
+                s if s.is_redirection() => Err(No::Elsewhere),
+                s if !s.is_success() => Err(No::Status(s)),
+                _ => Ok((r.headers().clone(), body(r).await?)),
+            };
         }
         unreachable!("the second round always returns")
     }
@@ -337,12 +382,13 @@ impl Registry {
         if let Some(a) = &self.cfg.account {
             r = r.basic_auth(&a.user, Some(&a.password));
         }
-        let gone = |e: reqwest::Error| No::Gone(e.without_url().to_string());
         let r = r.send().await.map_err(gone)?;
         if !r.status().is_success() {
             return Err(No::Status(r.status()));
         }
-        let t: Token = r.json().await.map_err(gone)?;
+        // no image is wrong when this is: without a token nothing can be read
+        let t = body(r).await.and_then(|b| json::<Token>(&b));
+        let t = t.map_err(|e| No::Gone(e.why()))?;
         let t = t.token.or(t.access_token);
         t.ok_or_else(|| No::Gone("the registry's token answer holds none".into()))
     }
@@ -352,22 +398,29 @@ impl Registry {
         url.map_err(|e| No::Wrong(e.to_string()))
     }
 
-    async fn tags(&self, repo: &str) -> Result<Vec<String>, No> {
+    /// The tags in the order they are read, and how many entries are no tags.
+    async fn tags(&self, repo: &str) -> Result<(Vec<String>, usize), No> {
         #[derive(Deserialize)]
         struct Tags {
             tags: Option<Vec<String>>,
         }
-        let mut all = Vec::new();
+        let (mut all, mut listed) = (Vec::new(), 0);
         let mut url = self.at(repo, "tags/list?n=1000")?;
         for _ in 0..MAX_PAGES {
             let (head, body) = self.ask(Method::GET, repo, url.clone()).await?;
-            all.extend(json::<Tags>(&body)?.tags.unwrap_or_default());
+            let tags = json::<Tags>(&body)?.tags.unwrap_or_default();
+            listed += tags.len();
+            if listed > MAX_LISTED {
+                return Err(No::Wrong(format!("more than {MAX_LISTED} tags")));
+            }
+            all.extend(tags.into_iter().filter(|t| is_tag(t)));
             let next = head.get(LINK).and_then(|v| v.to_str().ok());
             let next = next.and_then(|l| l.split_once('<')?.1.split('>').next());
             let Some(next) = next.and_then(|n| url.join(n).ok()) else {
-                all.sort();
+                let odd = listed - all.len();
+                all.sort_by_cached_key(|t| (std::cmp::Reverse(version(t)), t.clone()));
                 all.dedup();
-                return Ok(all);
+                return Ok((all, odd));
             };
             if next.origin() != self.base.origin() {
                 return Err(No::Wrong("its next page is on another host".into()));
@@ -397,8 +450,7 @@ impl Registry {
             config: Option<Part>,
             #[serde(default)]
             layers: Vec<Part>,
-            #[serde(default)]
-            manifests: Vec<Part>,
+            manifests: Option<Vec<Part>>,
         }
         #[derive(Deserialize)]
         struct Part {
@@ -410,9 +462,12 @@ impl Registry {
         struct Platform {
             os: String,
             architecture: String,
+            variant: Option<String>,
         }
         #[derive(Deserialize)]
         struct Config {
+            #[serde(flatten)]
+            platform: Platform,
             created: Option<String>,
             config: Option<Inner>,
         }
@@ -434,21 +489,50 @@ impl Registry {
         }
         // by the digest from here on: the tag may move meanwhile
         let mut m: Manifest = json(&self.content(repo, "manifests", &digest).await?)?;
-        let ours = |p: &&Part| {
-            let p = p.platform.as_ref();
-            p.is_some_and(|p| p.os == "linux" && p.architecture == "amd64")
-        };
-        if let Some(p) = m.manifests.iter().find(ours) {
-            m = json(&self.content(repo, "manifests", &p.digest).await?)?;
+        const NONE: &str = "no image for linux/amd64";
+        const MIXED: &str = "its manifest is an image and an index at once, or neither";
+        let ours = |p: &Platform| p.os == "linux" && p.architecture == "amd64";
+        let mut image_digest = digest.clone();
+        let mut variant = None;
+        if let Some(entries) = m.manifests.take() {
+            if m.config.is_some() {
+                return Err(No::Wrong(MIXED.into()));
+            }
+            // what a build adds about itself stands there too, for the platform `unknown`
+            let of = |p: &Part| {
+                p.platform
+                    .as_ref()
+                    .filter(|p| ours(p))
+                    .map(|p| p.variant.clone())
+            };
+            let mut fit: Vec<_> = entries.iter().filter_map(|p| Some((of(p)?, p))).collect();
+            fit.sort_by(|a, b| a.0.cmp(&b.0));
+            let (v, p) = match &fit[..] {
+                [] => return Err(No::Wrong(NONE.into())),
+                [a, b, ..] if a.0 == b.0 => {
+                    return Err(No::Wrong("two images for the same linux/amd64".into()));
+                }
+                [(v, p), ..] => (v, p),
+            };
+            (image_digest, variant) = (p.digest.clone(), v.clone());
+            m = json(&self.content(repo, "manifests", &image_digest).await?)?;
         }
-        let config = m
-            .config
-            .ok_or_else(|| No::Wrong("no image for linux/amd64".into()))?;
+        let (Some(config), None) = (m.config, &m.manifests) else {
+            return Err(No::Wrong(MIXED.into()));
+        };
         let c: Config = json(&self.content(repo, "blobs", &config.digest).await?)?;
+        // an index can say another platform than the image itself
+        if !ours(&c.platform) {
+            return Err(No::Wrong(NONE.into()));
+        }
         let parts = m.layers.iter().chain([&config]);
         let k = Known {
             created: c.created.map(|c| clean(&c, 40)),
             size_bytes: parts.fold(0, |n, p| n.saturating_add(p.size)),
+            platform: variant.map_or("linux/amd64".into(), |v| {
+                format!("linux/amd64/{}", clean(&v, 20))
+            }),
+            image_digest,
             described: describe_labels(&c.config.unwrap_or_default().labels.unwrap_or_default()),
         };
         lock(&self.known).insert(digest.clone(), k.clone());
@@ -458,29 +542,33 @@ impl Registry {
     async fn read_all(&self) -> Result<Listing, RegistryError> {
         let mut problems = Vec::new();
         let mut asks = Vec::new();
-        let mut closed = 0;
+        let mut trouble = None;
+        let mut elsewhere = false;
         let max = self.cfg.max_tags;
         for repo in &self.cfg.repositories {
-            let tags = match self.tags(repo).await {
+            let mut say = |why| {
+                let what = repo.clone();
+                problems.push(Problem { what, why });
+            };
+            let (tags, odd) = match self.tags(repo).await {
                 Ok(t) => t,
                 Err(e) if e.whole() => return Err(e.into()),
                 Err(e) => {
-                    closed += usize::from(e.refused());
-                    let (what, why) = (repo.clone(), e.why());
-                    problems.push(Problem { what, why });
+                    say(e.why());
+                    if e.trouble() {
+                        trouble.get_or_insert(e);
+                    }
                     continue;
                 }
             };
+            if odd > 0 {
+                say(format!("{odd} names in its list are no tags"));
+            }
             if tags.len() > max {
-                problems.push(Problem {
-                    what: repo.clone(),
-                    why: format!("{} of {} tags are not read", tags.len() - max, tags.len()),
-                });
+                let left = tags.len() - max;
+                say(format!("{left} of {} tags are not read", tags.len()));
             }
             asks.extend(tags.into_iter().take(max).map(|t| (repo, t)));
-        }
-        if closed == self.cfg.repositories.len() {
-            return Err(RegistryError::Refused);
         }
         let read: Vec<_> = stream::iter(asks)
             .map(|(repo, tag)| async move {
@@ -503,26 +591,36 @@ impl Registry {
                         created: k.created,
                         size_bytes: k.size_bytes,
                         described: k.described,
+                        image_digest: k.image_digest,
+                        platform: k.platform,
                     };
                     let i = images.entry((repo, digest.clone())).or_insert_with(new);
                     i.tags.push(tag);
                 }
-                Err(e) => problems.push(Problem {
-                    what: format!("{repo}:{tag}"),
-                    why: e.why(),
-                }),
+                Err(No::Elsewhere) if std::mem::replace(&mut elsewhere, true) => {}
+                Err(e) => {
+                    let what = match e {
+                        No::Elsewhere => self.cfg.host.clone(),
+                        _ => format!("{repo}:{tag}"),
+                    };
+                    problems.push(Problem { what, why: e.why() });
+                    if e.trouble() {
+                        trouble.get_or_insert(e);
+                    }
+                }
             }
+        }
+        if let (true, Some(e)) = (images.is_empty(), trouble) {
+            return Err(e.into());
         }
         let mut images: Vec<_> = images.into_values().collect();
         images.sort_by(|a, b| {
             (&a.repository, &b.created, &a.tags).cmp(&(&b.repository, &a.created, &b.tags))
         });
         problems.sort_by(|a, b| a.what.cmp(&b.what));
-        if problems.is_empty() {
-            // what no tag names any more
-            let seen: HashSet<&str> = images.iter().map(|i| i.digest.as_str()).collect();
-            lock(&self.known).retain(|d, _| seen.contains(d.as_str()));
-        }
+        // what no tag read now names; one that failed just now is read again next time
+        let seen: HashSet<&str> = images.iter().map(|i| i.digest.as_str()).collect();
+        lock(&self.known).retain(|d, _| seen.contains(d.as_str()));
         Ok(Listing { images, problems })
     }
 }

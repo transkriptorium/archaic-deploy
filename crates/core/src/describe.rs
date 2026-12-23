@@ -127,14 +127,17 @@ pub enum SettingType {
     Bool,
 }
 
-/// `s` as it may be shown: on one line, without control characters and the marks that turn the writing direction, at
-/// most `max` characters. Pages still escape it.
+/// `s` as it may be shown: on one line, without control characters, marks that turn the writing direction and
+/// characters that show nothing, at most `max` characters. Pages still escape it.
 pub fn clean(s: &str, max: usize) -> String {
-    let turns = |c: char| matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    let hidden = |c: char| {
+        matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{e0000}'..='\u{e0fff}')
+    };
     let shown = s
         .chars()
         .map(|c| if c.is_whitespace() { ' ' } else { c })
-        .filter(|c| !c.is_control() && !turns(*c));
+        .filter(|c| !c.is_control() && !hidden(*c));
     shown.collect::<String>().trim().chars().take(max).collect()
 }
 
@@ -264,12 +267,17 @@ impl ServiceDescription {
 }
 
 fn parse<T: serde::de::DeserializeOwned>(label: &str) -> Result<T, DescribeError> {
-    serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(label)).map_err(|e| {
+    let mut text = serde_json::Deserializer::from_str(label);
+    let read = serde_path_to_error::deserialize(&mut text).map_err(|e| {
         let at = e.path().to_string();
         let field = if at == "." { "description".into() } else { at };
-        // the error can quote the label
-        bad(field, clean(&e.inner().to_string(), 200))
-    })
+        // both can quote the label
+        bad(clean(&field, 100), clean(&e.inner().to_string(), 200))
+    })?;
+    match text.end() {
+        Ok(()) => Ok(read),
+        Err(_) => Err(bad("description", "something follows its last bracket")),
+    }
 }
 
 /// What an image says about itself.

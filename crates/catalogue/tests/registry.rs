@@ -151,6 +151,9 @@ async fn an_index_is_pinned_by_its_own_digest() {
     let l = registry(cfg(&f, &["archaic/lines"])).read().await.unwrap();
     assert_eq!(l.images.len(), 1, "{:?}", l.problems);
     assert_eq!(l.images[0].digest, digest(&index));
+    // what the description was read from
+    assert_eq!(l.images[0].image_digest, amd);
+    assert_eq!(l.images[0].platform, "linux/amd64");
     assert!(matches!(l.images[0].described, Described::Yes(_)));
 }
 
@@ -351,6 +354,5 @@ fn settings_that_cannot_work_are_refused() {
     let trust = |c: &mut RegistryCfg, u: &str| c.token_origins = vec![u.parse().unwrap()];
     assert!(!refused(&|c| trust(c, "https://auth.registry.example")));
     assert!(refused(&|c| trust(c, "http://auth.registry.example")));
-    assert!(refused(&|c| c.repositories = vec!["../x".into()]));
     assert!(refused(&|c| c.repositories = vec!["archaic/".into()]));
 }

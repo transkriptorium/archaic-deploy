@@ -42,9 +42,13 @@ pub fn free_port() -> u16 {
 
 /// The config and the manifest of an image with these labels, and its one layer.
 pub fn image(labels: &[(&str, &str)]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    image_for("amd64", labels)
+}
+
+pub fn image_for(arch: &str, labels: &[(&str, &str)]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     let layer = vec![7u8; 1000];
     let labels: BTreeMap<_, _> = labels.iter().copied().collect();
-    let config = json!({"architecture": "amd64", "os": "linux", "created": "2026-12-01T10:00:00Z",
+    let config = json!({"architecture": arch, "os": "linux", "created": "2026-12-01T10:00:00Z",
         "config": {"Labels": labels}, "rootfs": {"type": "layers", "diff_ids": [digest(&layer)]}});
     let config = serde_json::to_vec(&config).unwrap();
     let manifest = json!({"schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json",
@@ -73,6 +77,10 @@ pub struct Shelf {
     pub spoil_blobs: bool,
     /// Repositories this account may not read.
     pub closed: Vec<String>,
+    /// Tags whose manifest is answered with this status.
+    pub sick_tags: BTreeMap<String, u16>,
+    /// So many bytes more in the token's answer.
+    pub fat_token: usize,
     /// 0 is as it should be.
     pub manifest_status: u16,
     pub hang: bool,
@@ -108,6 +116,22 @@ impl Fake {
         let (config, manifest, _) = image(labels);
         self.set(|s| drop(s.content.insert(digest(&config), config)));
         self.manifest(repo, tag, manifest)
+    }
+    pub fn tag(&self, repo: &str, tag: &str, digest: &str) {
+        self.set(|s| {
+            let r = s.tags.entry(repo.into()).or_default();
+            r.insert(tag.into(), digest.into());
+        });
+    }
+    /// An image for this machine, under no tag.
+    pub fn untagged(&self, arch: &str, labels: &[(&str, &str)]) -> String {
+        let (config, manifest, _) = image_for(arch, labels);
+        let d = digest(&manifest);
+        self.set(|s| {
+            s.content.insert(digest(&config), config);
+            s.content.insert(d.clone(), manifest);
+        });
+        d
     }
     pub fn manifest(&self, repo: &str, tag: &str, m: Vec<u8>) -> String {
         let d = digest(&m);
@@ -162,7 +186,7 @@ async fn answer(State(shelf): State<Arc<Mutex<Shelf>>>, req: Request) -> Respons
         return say(200, {
             let t = format!("abc{}", s.token);
             // many send it under both names
-            json!({"token": t, "access_token": t}).to_string()
+            json!({"token": t, "access_token": t, "more": "x".repeat(s.fat_token)}).to_string()
         });
     }
     let given = req.headers().get(header::AUTHORIZATION);
@@ -194,6 +218,10 @@ async fn answer(State(shelf): State<Arc<Mutex<Shelf>>>, req: Request) -> Respons
     let closed = |r: &String| rest.starts_with(&format!("{r}/"));
     if s.closed.iter().any(closed) {
         return say(401, none);
+    }
+    let sick = rest.split_once("/manifests/").map(|(_, t)| t);
+    if let Some(status) = sick.and_then(|t| s.sick_tags.get(t)) {
+        return say(*status, "");
     }
     if s.manifest_status != 0 && rest.contains("/manifests/") {
         return say(s.manifest_status, "");

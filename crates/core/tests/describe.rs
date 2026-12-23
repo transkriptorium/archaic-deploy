@@ -106,6 +106,26 @@ fn a_field_of_tomorrow_is_ignored() {
 }
 
 #[test]
+fn what_follows_the_description_is_refused() {
+    let l = whole().to_string();
+    assert!(ServiceDescription::from_label(&format!("{l}\n")).is_ok());
+    for more in ["x", "{}", "\u{0}"] {
+        assert!(
+            ServiceDescription::from_label(&format!("{l}{more}")).is_err(),
+            "{more:?}"
+        );
+    }
+}
+
+#[test]
+fn a_field_quoted_from_the_label_is_cleaned_too() {
+    let mut d = whole();
+    d["inputs"] = json!({"a\u{202e}b": 7});
+    let e = read(&d).unwrap_err();
+    assert!(!e.contains('\u{202e}'), "{e:?}");
+}
+
+#[test]
 fn too_long_a_label_is_not_read() {
     let mut d = whole();
     d["more"] = json!("x".repeat(17 << 10));
@@ -115,6 +135,11 @@ fn too_long_a_label_is_not_read() {
 #[test]
 fn text_is_cut_and_stripped_of_control_and_direction_marks() {
     assert_eq!(clean("a\u{202e}b\u{0}c\nd\u{2066}\u{200f}", 500), "abc d");
+    // what shows nothing can make two names look the same
+    assert_eq!(
+        clean("li\u{200b}n\u{200d}e\u{feff}s\u{2060}\u{ad}\u{e0041}", 500),
+        "lines"
+    );
     assert_eq!(clean("  Líneas ñ  ", 500), "Líneas ñ");
     assert_eq!(clean(&"é".repeat(600), 500).chars().count(), 500);
     let mut d = whole();
