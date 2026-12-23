@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `apply` leaves what still loads when its wait ends, and names it, as documented. A second clock could end the wait first, most of all when several containers started one after the other, and then stopped them.
+
 ## 0.4.0
 
 - New: `GET /node/v1/figures` on a node: what the machine and this fleet's containers use, read every 10 s. The heartbeat is as before, so nodes and controls of either version work together. `archaic-deploy-node run --tell-all-containers` tells the machine's other containers too.
