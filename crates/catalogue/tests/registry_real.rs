@@ -6,7 +6,7 @@ mod support;
 use std::process::Command;
 use std::time::Duration;
 
-use archaic_deploy_catalogue::{Account, RegistryCfg, RegistryError};
+use archaic_deploy_catalogue::{Account, Has, RegistryCfg, RegistryError};
 use archaic_deploy_core::Described;
 use support::{All, LABEL, description, digest, image, registry};
 
@@ -113,6 +113,14 @@ async fn a_real_registry_is_read() {
     assert_eq!(l.images[0].tags, ["0.2.0", "latest"]);
     assert!(matches!(&l.images[0].described, Described::Yes(_)));
     assert_eq!(l.images[1].described, Described::No);
+    // its own words for what is not there, a tag and a whole repository
+    let r = registry(cfg(&r, &["archaic/lines", "archaic/none"]));
+    let of = |repo: &str, tag: &str| (format!("archaic/{repo}"), tag.to_owned());
+    let have = r
+        .have(&[of("lines", "latest"), of("lines", "9"), of("none", "1")])
+        .await;
+    let there = Has::There(l.images[0].digest.clone());
+    assert_eq!(have, [there, Has::Gone, Has::Gone]);
 }
 
 #[tokio::test]

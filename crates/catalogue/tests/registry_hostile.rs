@@ -2,7 +2,9 @@
 
 mod support;
 
-use archaic_deploy_catalogue::{Image, Kind, Reading, RegistryCfg, RegistryError};
+use std::time::Duration;
+
+use archaic_deploy_catalogue::{Has, Image, Kind, Reading, RegistryCfg, RegistryError};
 use serde_json::{Value, json};
 use support::{All, Fake, LABEL, description, digest, image, registry};
 
@@ -334,7 +336,7 @@ async fn only_what_is_clearly_so_is_gone() {
     f.manifest("archaic/lines", "2", index(vec![]));
     assert_eq!(of(None).await, Kind::Gone, "read whole, and nothing for us");
     for (status, kind) in [
-        (404, Kind::Gone),
+        (404, Kind::Unread),
         (401, Kind::Unread),
         (403, Kind::Unread),
         (408, Kind::Unread),
@@ -355,22 +357,56 @@ async fn only_what_is_clearly_so_is_gone() {
     assert_eq!(of(None).await, Kind::Unread);
 }
 
-/// For one that an earlier reading had and the last one does not mention.
+/// For those that an earlier reading had and the last one does not mention.
 #[tokio::test]
-async fn a_tag_can_be_asked_for_by_its_name() {
+async fn tags_can_be_asked_for_by_their_names() {
     let f = Fake::start().await;
-    f.image("archaic/lines", "1", &[]);
-    f.image("archaic/lines", "2", &[]);
+    let d = f.image("archaic/lines", "1", &[]);
     let r = registry(cfg(&f));
-    assert_eq!(r.has("archaic/lines", "1").await, Some(true));
-    assert_eq!(r.has("archaic/lines", "3").await, Some(false));
-    f.set(|s| s.sick_tags.extend([("2".to_owned(), 503)]));
-    assert_eq!(r.has("archaic/lines", "2").await, None);
+    let have = async |all: &[(&str, &str)]| {
+        let own = |(a, b): &(&str, &str)| (a.to_string(), b.to_string());
+        let all: Vec<_> = all.iter().map(own).collect();
+        r.have(&all).await
+    };
+    let l = "archaic/lines";
+    let there = Has::There(d);
+    assert_eq!(
+        have(&[(l, "1"), (l, "3")]).await,
+        [there.clone(), Has::Gone]
+    );
     // only what the settings name is ever asked for, and no name is a path
     let before = f.asked("");
-    assert_eq!(r.has("archaic/other", "1").await, None);
-    assert_eq!(r.has("archaic/lines", "../x").await, None);
+    let odd = have(&[("archaic/other", "1"), (l, "../x")]).await;
+    assert_eq!(odd, [Has::Unknown, Has::Unknown]);
     assert_eq!(f.asked(""), before);
+    // something in front of it that knows only 404
+    f.set(|s| s.all = Some((404, "404 page not found")));
+    assert_eq!(have(&[(l, "1")]).await, [Has::Unknown]);
+    let e = registry(cfg(&f)).read().await;
+    let Err(RegistryError::Nothing(p)) = &e else {
+        panic!("{e:?}")
+    };
+    assert!(p.iter().all(|p| p.kind == Kind::Unread), "{p:?}");
+}
+
+/// Five hundred tags are not asked for one by one when nobody answers.
+#[tokio::test]
+async fn the_first_unclear_answer_ends_the_asking_and_so_does_the_time() {
+    let f = Fake::start().await;
+    f.image("archaic/lines", "1", &[]);
+    let many: Vec<_> = (0..500)
+        .map(|n| ("archaic/lines".to_owned(), format!("{n}")))
+        .collect();
+    let mut c = cfg(&f);
+    c.timeout = Duration::from_millis(300);
+    let r = registry(c);
+    f.set(|s| s.all = Some((503, "")));
+    assert_eq!(r.have(&many).await, vec![Has::Unknown; 500]);
+    assert!(f.asked("") <= 8, "{}", f.asked(""));
+    f.set(|s| (s.all, s.hang) = (None, true));
+    let begun = std::time::Instant::now();
+    assert_eq!(r.have(&many).await, vec![Has::Unknown; 500]);
+    assert!(begun.elapsed() < Duration::from_secs(2));
 }
 
 #[tokio::test]

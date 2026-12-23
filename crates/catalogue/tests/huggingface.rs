@@ -139,6 +139,12 @@ async fn answer(State(hub): State<Arc<Mutex<Hub>>>, req: Request) -> Response<Bo
         }
         return r;
     }
+    if path.starts_with("/api/models/") {
+        let mut r = say(404, r#"{"error":"Repository not found"}"#);
+        r.headers_mut()
+            .insert("x-error-code", "RepoNotFound".parse().unwrap());
+        return r;
+    }
     let at = format!("/{NAME}/resolve/{COMMIT}/");
     let file = path.strip_prefix(&at).or(path.strip_prefix("/cdn/"));
     let Some(b) = file.and_then(|f| h.files.get(f)) else {
@@ -736,8 +742,11 @@ async fn a_list_of_files_that_is_cut_makes_no_model_gone() {
     f.set(|h| h.next = Some(next));
     let l = hub(&f).list().await.unwrap();
     assert_eq!(l.problems[0].kind, Kind::Unread, "{:?}", l.problems);
-    // and one that is not there says so
+    // a 404 of something in between is no word about the model, and the Hub's own is
     f.set(|h| (h.next, h.api_status) = (None, 404));
+    let l = hub(&f).list().await.unwrap();
+    assert_eq!(l.problems[0].kind, Kind::Unread);
+    f.set(|h| h.api_heads = vec![("x-error-code", "RepoNotFound".into())]);
     let l = hub(&f).list().await.unwrap();
     assert_eq!(l.problems[0].kind, Kind::Gone);
 }

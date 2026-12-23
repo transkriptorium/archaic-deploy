@@ -372,7 +372,15 @@ impl HuggingFace {
                     "not there, or not open to this account".into(),
                 ));
             }
-            StatusCode::NOT_FOUND => return Err(SourceError::NotThere("this commit".into())),
+            StatusCode::NOT_FOUND => {
+                // the Hub says what is missing; a bare 404 can come from something in front of it
+                let own = r.headers().get("x-error-code");
+                let own = own.is_some_and(|c| c == "RepoNotFound" || c == "RevisionNotFound");
+                return Err(match own {
+                    true => SourceError::NotThere("this commit".into()),
+                    false => SourceError::Unsure("the answer is 404, and not the Hub's own".into()),
+                });
+            }
             s => return other(format!("the Hub answers {}", s.as_u16())),
         }
         let head = r.headers().clone();

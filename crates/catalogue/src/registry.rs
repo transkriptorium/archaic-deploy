@@ -6,7 +6,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use archaic_deploy_core::{Described, clean, describe_labels};
-use futures_util::{StreamExt, TryStreamExt, stream};
+use futures_util::{StreamExt, TryStreamExt, future::join_all, stream};
 use reqwest::header::{ACCEPT, HeaderMap, LINK, WWW_AUTHENTICATE};
 use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -97,12 +97,23 @@ pub struct Listing {
 }
 
 /// Of one that is `Partly` read something is missing, and not everything that is missing stands in `problems`. What an earlier
-/// reading had is over only when a problem of its name is `Kind::Gone`, or when `Registry::has` says so.
+/// reading had is over only when a problem of its name is `Kind::Gone`, or when `Registry::have` says so.
 #[derive(Debug, Clone, PartialEq)]
 #[must_use]
 pub enum Reading {
     Whole(Listing),
     Partly(Listing),
+}
+
+/// What `Registry::have` finds for one tag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Has {
+    /// It names this digest now.
+    There(String),
+    /// The registry says that it is not there.
+    Gone,
+    /// It gives no clear answer, or was not asked.
+    Unknown,
 }
 
 #[derive(Clone)]
@@ -124,6 +135,8 @@ enum Way {
 #[derive(Debug)]
 enum No {
     Status(StatusCode),
+    /// The registry says so in its own words. A bare 404 can come from something in front of it.
+    NotThere,
     /// No answer, or not all of it.
     Gone(String),
     /// It would have the account sent to a host the settings do not trust.
@@ -152,7 +165,7 @@ impl No {
 
     fn kind(&self) -> Kind {
         match self {
-            No::Unfit(_) | No::Status(StatusCode::NOT_FOUND) => Kind::Gone,
+            No::Unfit(_) | No::NotThere => Kind::Gone,
             _ => Kind::Unread,
         }
     }
@@ -167,7 +180,7 @@ impl No {
     fn why(&self) -> String {
         match self {
             no if no.refused() => "the account may not read it".into(),
-            No::Status(StatusCode::NOT_FOUND) => "not there".into(),
+            No::NotThere => "not there".into(),
             No::Status(s) => format!("the registry answers {}", s.as_u16()),
             No::Realm => {
                 "it wants its account sent to another host, which the settings do not trust".into()
@@ -187,6 +200,20 @@ impl From<No> for RegistryError {
             false => Self::Other(n.why()),
         }
     }
+}
+
+/// Whether the registry itself says that there is no such thing, and not a page of something in front of it.
+fn unknown(body: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct Says {
+        errors: Vec<One>,
+    }
+    #[derive(Deserialize)]
+    struct One {
+        code: String,
+    }
+    let own = |e: &One| matches!(e.code.as_str(), "MANIFEST_UNKNOWN" | "NAME_UNKNOWN");
+    serde_json::from_slice::<Says>(body).is_ok_and(|s| s.errors.iter().any(own))
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -313,17 +340,50 @@ impl Registry {
             .unwrap_or(Err(RegistryError::Silent))
     }
 
-    /// Whether this tag is there now; `None` when the registry gives no clear answer. For one that an earlier reading had and the
-    /// last one does not mention.
-    pub async fn has(&self, repository: &str, tag: &str) -> Option<bool> {
-        if !self.cfg.repositories.iter().any(|r| r == repository) || !is_tag(tag) {
-            return None;
+    /// Whether these tags, each with its repository, are there now: for those that an earlier reading had and the last one does
+    /// not mention. All of it takes at most the time of one reading, and the first answer that is not clear ends it: the
+    /// registry would hardly give a better one for the next. One answer for each, in their order.
+    pub async fn have(&self, tags: &[(String, String)]) -> Vec<Has> {
+        let mut all = Vec::with_capacity(tags.len());
+        let ask = async {
+            for some in tags.chunks(AT_ONCE) {
+                let ones = some.iter().map(|(repo, tag)| self.has(repo, tag));
+                all.extend(join_all(ones).await);
+                if all.contains(&Has::Unknown) {
+                    break;
+                }
+            }
+        };
+        // what had no answer in time has none
+        let _ = tokio::time::timeout(self.cfg.timeout, ask).await;
+        all.resize(tags.len(), Has::Unknown);
+        all
+    }
+
+    async fn has(&self, repo: &str, tag: &str) -> Has {
+        if !self.cfg.repositories.iter().any(|r| r == repo) || !is_tag(tag) {
+            return Has::Unknown;
         }
-        let url = self.at(repository, &format!("manifests/{tag}")).ok()?;
-        match self.ask(Method::HEAD, repository, url).await {
-            Ok(_) => Some(true),
-            Err(No::Status(StatusCode::NOT_FOUND)) => Some(false),
-            Err(_) => None,
+        let digest = async {
+            let (head, _) = self.manifest(repo, tag).await?;
+            let d = head.get("docker-content-digest");
+            let d = d.and_then(|v| v.to_str().ok()).filter(|d| is_digest(d));
+            d.map(str::to_owned)
+                .ok_or_else(|| No::Wrong("no digest".into()))
+        };
+        match digest.await {
+            Ok(d) => Has::There(d),
+            Err(No::NotThere) => Has::Gone,
+            Err(_) => Has::Unknown,
+        }
+    }
+
+    /// What a tag names. A HEAD has no words for why there is nothing, so then it is asked once more.
+    async fn manifest(&self, repo: &str, tag: &str) -> Result<(HeaderMap, Vec<u8>), No> {
+        let url = self.at(repo, &format!("manifests/{tag}"))?;
+        match self.ask(Method::HEAD, repo, url.clone()).await {
+            Err(No::Status(StatusCode::NOT_FOUND)) => self.ask(Method::GET, repo, url).await,
+            r => r,
         }
     }
 
@@ -360,6 +420,13 @@ impl Registry {
                 continue;
             }
             return match r.status() {
+                StatusCode::NOT_FOUND => {
+                    let b = http::body(r).await?;
+                    Err(match unknown(&b) {
+                        true => No::NotThere,
+                        false => No::Status(StatusCode::NOT_FOUND),
+                    })
+                }
                 s if s.is_redirection() => Err(No::Elsewhere),
                 s if !s.is_success() => Err(No::Status(s)),
                 _ => Ok((r.headers().clone(), http::body(r).await?)),
@@ -451,7 +518,7 @@ impl Registry {
         let url = self.at(repo, &format!("{kind}/{digest}"))?;
         // it is the content that is not there, and not the tag
         let r = self.ask(Method::GET, repo, url).await.map_err(|e| match e {
-            No::Status(StatusCode::NOT_FOUND) => No::Wrong("its content is not there".into()),
+            No::NotThere => No::Wrong("its content is not there".into()),
             e => e,
         });
         let (_, body) = r?;
@@ -495,8 +562,7 @@ impl Registry {
             labels: Option<BTreeMap<String, String>>,
         }
 
-        let url = self.at(repo, &format!("manifests/{tag}"))?;
-        let (head, _) = self.ask(Method::HEAD, repo, url).await?;
+        let (head, _) = self.manifest(repo, tag).await?;
         let digest = head
             .get("docker-content-digest")
             .and_then(|v| v.to_str().ok())
