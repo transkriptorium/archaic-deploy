@@ -487,8 +487,8 @@ async fn start_dead(
     o: &ApplyOpts,
     deletes: &[&PlanItem],
     sink: &Sink,
-) -> BTreeSet<DeploymentName> {
-    let mut again = BTreeSet::new();
+) -> BTreeMap<DeploymentName, Option<String>> {
+    let mut again = BTreeMap::new();
     for it in plan.items.iter().filter(|i| i.action == Action::Keep) {
         let Some(d) = file.deployments.iter().find(|d| d.name == it.name) else {
             continue;
@@ -506,12 +506,13 @@ async fn start_dead(
         let own = |c: &&ManagedContainer| {
             c.deployment == d.name && c.labels.get(LABEL_FLEET) == Some(&plan.fleet)
         };
-        let Some(code) = now.iter().find(own).and_then(|c| match c.state {
-            ContainerState::Exited { code } => Some(code),
+        let Some((id, code)) = now.iter().find(own).and_then(|c| match c.state {
+            ContainerState::Exited { code } => Some((&c.id, code)),
             _ => None,
         }) else {
             continue;
         };
+        let mut failed = None;
         let mut why = format!("its container exited with code {code} and is started again");
         let r: Result<(), String> = async {
             let spec = container_spec(d, Some(&plan.fleet)).map_err(|e| e.to_string())?;
@@ -526,15 +527,28 @@ async fn start_dead(
         let state = match r {
             Ok(()) => State::Starting,
             Err(e) => {
-                // another apply may have been first: then it is there and counts like any other
-                let now = host.list_managed().await.unwrap_or_default();
-                let runs = |c: &ManagedContainer| c.state == ContainerState::Running;
-                match now.iter().find(own).is_some_and(runs) {
-                    true => State::Starting,
-                    false => {
-                        why += &format!("; that failed: {e}");
-                        State::Failed
+                // another container of its name: another apply made it, and may be starting it this moment
+                let mut theirs = false;
+                for _ in 0..5 {
+                    let now = host.list_managed().await.unwrap_or_default();
+                    let c = now.iter().find(own);
+                    theirs = c.is_some_and(|c| c.state == ContainerState::Running);
+                    if theirs || c.is_none_or(|c| c.id == *id) {
+                        break;
                     }
+                    tokio::time::sleep(o.poll).await;
+                }
+                if theirs {
+                    why = format!(
+                        "its container exited with code {code}, and another apply started it again"
+                    );
+                    State::Starting
+                } else {
+                    why = format!(
+                        "its container exited with code {code} and could not be started again: {e}"
+                    );
+                    failed = Some(e);
+                    State::Failed
                 }
             }
         };
@@ -544,7 +558,7 @@ async fn start_dead(
             &d.placement.host,
             StepOutcome::Progress { state, why },
         ));
-        again.insert(d.name.clone());
+        again.insert(d.name.clone(), failed);
     }
     again
 }
@@ -635,7 +649,17 @@ pub async fn apply_items(
             ));
         }
     }
-    let started_again = start_dead(plan, file, hosts, o, &deletes, sink).await;
+    let tried = start_dead(plan, file, hosts, o, &deletes, sink).await;
+    let started_again: BTreeSet<DeploymentName> = tried.keys().cloned().collect();
+    // the real reason, behind how its old container ended
+    let and_why = |mut e: String| {
+        for (n, w) in tried.iter().filter(|(n, _)| !o.proceed_without.contains(n)) {
+            if let Some(w) = w {
+                e += &format!("; {n} could not be started again: {w}");
+            }
+        }
+        e
+    };
     // A move to another host starts beside the old container; everything else shares the old
     // container's name, so the old one must go first.
     let cross = |i: &&PlanItem| {
@@ -810,7 +834,7 @@ pub async fn apply_items(
             file, &past, &replaced, &lost, hosts, &*ask, o.poll, deadline, sink,
         )
         .await
-        .map_err(|e| format!("nothing more was stopped: kept and not ready: {e}"))?;
+        .map_err(|e| and_why(format!("nothing more was stopped: kept and not ready: {e}")))?;
     }
     stop_items(&deleted, plan, live, hosts, &mut stopped, sink).await?;
     if !started_again.is_empty() {
@@ -829,7 +853,7 @@ pub async fn apply_items(
             sink,
         )
         .await
-        .map_err(|e| format!("started again and not ready: {e}"))?;
+        .map_err(|e| and_why(format!("started again and not ready: {e}")))?;
     }
     Ok(ApplySummary {
         skipped,
