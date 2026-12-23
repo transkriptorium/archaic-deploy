@@ -8,6 +8,7 @@
 
 ### Models
 
+- New: `HuggingFace`, a source for models of the Hub that the settings name by their commit. `Said` has the variant `Files`.
 - New: models behind one interface, `ModelSource` (list, resolve a version or an alias, files, read from an offset), for MLflow and for a folder with `SHA256SUMS`. `fits` says whether a service can serve a model and names each reason; a fact that nobody states is a reason. `digest_of` pins a model by all its files. `OurFacts` adds facts from a file of ours where the model has no tag.
 
 ## 0.4.0

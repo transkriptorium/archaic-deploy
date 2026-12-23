@@ -25,6 +25,22 @@ impl std::fmt::Debug for Account {
     }
 }
 
+/// What stands for an account in a header, never shown.
+#[derive(Clone)]
+pub struct Token(pub(crate) String);
+
+impl Token {
+    pub fn new(t: impl Into<String>) -> Self {
+        Self(t.into())
+    }
+}
+
+impl std::fmt::Debug for Token {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Token(..)")
+    }
+}
+
 /// Why there is no whole answer.
 pub(crate) enum Cut {
     TooBig,

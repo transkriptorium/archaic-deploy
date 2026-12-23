@@ -23,6 +23,8 @@ pub enum Said {
     File,
     /// The model's card.
     Card,
+    /// The names of its files.
+    Files,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

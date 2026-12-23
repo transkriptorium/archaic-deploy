@@ -12,13 +12,13 @@ use archaic_deploy_core::{
 use async_trait::async_trait;
 use futures_util::{StreamExt, stream};
 use reqwest::StatusCode;
-use reqwest::header::{CONTENT_RANGE, RANGE};
+use reqwest::header::RANGE;
 use serde::Deserialize;
 use serde_json::Value;
 use url::Url;
 
 use crate::{
-    Account, ByteStream, ModelListing, ModelSource, Problem, SourceError, http, source::exactly,
+    Account, ByteStream, ModelListing, ModelSource, Problem, SourceError, http, source::rest_of,
 };
 
 /// Versions whose run and files are looked at at once.
@@ -678,9 +678,7 @@ impl ModelSource for Mlflow {
     async fn read(&self, m: &ModelVersion, f: &ModelFile, from: u64) -> R<ByteStream> {
         let path = f.path.as_str();
         check_model_path(path)?;
-        let changed = || SourceError::Other(format!("{path} is not as it was listed: it changed"));
-        let want = f.size.checked_sub(from).ok_or_else(changed)?;
-        if want == 0 && from > 0 {
+        if from > 0 && from == f.size {
             // no server gives a part that is empty
             return Ok(Box::pin(stream::empty()));
         }
@@ -711,27 +709,6 @@ impl ModelSource for Mlflow {
                 })
             })
             .await?;
-        // a server may send the whole file all the same
-        let part = r.status() == StatusCode::PARTIAL_CONTENT;
-        let says = match part {
-            true => {
-                let range = r.headers().get(CONTENT_RANGE).and_then(|v| v.to_str().ok());
-                let all = format!("bytes {from}-{}/", f.size.saturating_sub(1));
-                let of = range.and_then(|r| r.strip_prefix(&all));
-                of.is_some_and(|total| total == "*" || total == f.size.to_string())
-            }
-            false => r.content_length().is_none_or(|n| n == f.size),
-        };
-        if !says {
-            return Err(changed());
-        }
-        let body = stream::try_unfold(r, |mut r| async move {
-            let c = r
-                .chunk()
-                .await
-                .map_err(|e| SourceError::Other(http::text(e)))?;
-            Ok(c.map(|c| (c, r)))
-        });
-        Ok(exactly(Box::pin(body), if part { 0 } else { from }, want))
+        rest_of(r, f, from)
     }
 }

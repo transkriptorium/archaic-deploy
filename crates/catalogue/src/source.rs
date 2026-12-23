@@ -6,9 +6,10 @@ use archaic_deploy_core::{ModelError, ModelFile, ModelVersion, VersionAsk};
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt, stream};
+use reqwest::header::CONTENT_RANGE;
 use serde::{Deserialize, Serialize};
 
-use crate::Problem;
+use crate::{Problem, http};
 
 /// No text of it holds an account.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -87,4 +88,34 @@ pub(crate) fn exactly(from: ByteStream, skip: u64, want: u64) -> ByteStream {
             }
         },
     ))
+}
+
+/// The rest of `f` from this byte on, out of the answer to a question for just that, checked against how long it was listed.
+pub(crate) fn rest_of(
+    r: reqwest::Response,
+    f: &ModelFile,
+    from: u64,
+) -> Result<ByteStream, SourceError> {
+    let changed = || SourceError::Other(format!("{} is not as it was listed: it changed", f.path));
+    let want = f.size.checked_sub(from).ok_or_else(changed)?;
+    // a server may send the whole file all the same
+    let part = r.status() == reqwest::StatusCode::PARTIAL_CONTENT;
+    let says = match part {
+        true => {
+            let range = r.headers().get(CONTENT_RANGE).and_then(|v| v.to_str().ok());
+            let all = format!("bytes {from}-{}/", f.size.saturating_sub(1));
+            let of = range.and_then(|r| r.strip_prefix(&all));
+            of.is_some_and(|total| total == "*" || total == f.size.to_string())
+        }
+        false => r.content_length().is_none_or(|n| n == f.size),
+    };
+    if !says {
+        return Err(changed());
+    }
+    let body = stream::try_unfold(r, |mut r| async move {
+        let c = r.chunk().await;
+        let c = c.map_err(|e| SourceError::Other(http::text(e)))?;
+        Ok(c.map(|c| (c, r)))
+    });
+    Ok(exactly(Box::pin(body), if part { 0 } else { from }, want))
 }
