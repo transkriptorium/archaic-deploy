@@ -141,6 +141,16 @@ services:
 
 All have a read-only root, no capabilities, no new privileges, no card, and run as user 2000000000 plus their port, so no two on a machine are the same. A file they are to read must be readable for that user: keep it as 0444 in a folder only root can enter, below a read-only mount root. The builder's `/work` is in memory and goes with the container.
 
+An entry for a glue function also says which one it is, and is called after it:
+
+```yaml
+  glue-reading-vote-0-2-0:
+    image: "registry.example/archaic/glue-reading-vote@sha256:..."
+    gpu_memory_mib: 0
+    closed: function
+    function: {name: reading_vote, version: 0.2.0, fingerprint: "sha256:...", inputs: {page: pool}, outputs: {page: pool}}
+```
+
 The node has these numbers itself and checks every start. An image called `glue-...` without `closed`, or with that of another, does not start. An agent starts no closed service.
 
 ## What a node tells about its machine
