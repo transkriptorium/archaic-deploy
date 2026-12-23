@@ -6,6 +6,7 @@ use nutype::nutype;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+use crate::Closed;
 use crate::config::ConfigError;
 
 fn valid_name(s: &str) -> bool {
@@ -171,6 +172,9 @@ pub struct ServiceSettings {
     pub mounts: Vec<Mount>,
     #[serde(default)]
     pub model: Option<ModelId>,
+    /// For what runs or handles code that people write; its walls are the deployer's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed: Option<Closed>,
 }
 
 /// Which variant applies follows from `Deployment::service`; `from_yaml` checks they agree.

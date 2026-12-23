@@ -6,9 +6,9 @@ use std::sync::Arc;
 
 use archaic_deploy_agent::AgentPolicy;
 use archaic_deploy_core::{
-    ContainerId, ContainerRuntime, ContainerSpec, ContainerState, DeploymentName, DeploymentsFile,
-    Host, HostError, HostName, HostSpec, LABEL_DEPLOYMENT, LABEL_FLEET, Manager, Mount, Observed,
-    Probe, ServiceKind, Timing,
+    Closed, ContainerId, ContainerRuntime, ContainerSpec, ContainerState, DeploymentName,
+    DeploymentsFile, Host, HostError, HostName, HostSpec, LABEL_DEPLOYMENT, LABEL_FLEET, Manager,
+    Mount, Observed, Probe, ServiceKind, Timing,
 };
 use archaic_deploy_fleet::wire::NodeApply;
 use archaic_deploy_node::PolicyHost;
@@ -73,6 +73,7 @@ fn good() -> ContainerSpec {
                 scratch: false,
             },
         ],
+        closed: None,
     }
 }
 
@@ -483,4 +484,58 @@ async fn a_scratch_folder_is_made_for_one_container_and_goes_with_it() {
     assert!(!own.exists());
     // the deployment's own folder, and what else lies in it, is nobody's to remove
     assert!(other.is_dir());
+}
+
+/// The control sends the spec, and could be wrong or taken over: the walls are checked again where the container starts.
+#[tokio::test]
+async fn a_glue_image_starts_only_behind_its_walls() {
+    let glue = || ContainerSpec {
+        image: format!("reg.test/archaic/glue-reading-vote@sha256:{DIGEST}"),
+        args: vec!["8000".into()],
+        cpu_only: true,
+        mounts: vec![],
+        closed: Some(Closed::Function),
+        ..good()
+    };
+    let (host, fake) = guarded();
+    host.start(&glue()).await.unwrap();
+    assert_eq!(fake.calls.lock().unwrap().len(), 1);
+
+    let (host, fake) = guarded();
+    let cases: Vec<(&str, Bend)> = vec![
+        ("no walls", Box::new(|s| s.closed = None)),
+        (
+            "those of the builder",
+            Box::new(|s| s.closed = Some(Closed::Builder)),
+        ),
+        (
+            "a way out it needs not",
+            Box::new(|s| s.closed = Some(Closed::Publisher)),
+        ),
+        ("a card", Box::new(|s| s.cpu_only = false)),
+        ("no port, so no user", Box::new(|s| s.publish = None)),
+        ("an argument", Box::new(|s| s.args.push("--x".into()))),
+        (
+            "another port inside",
+            Box::new(|s| s.args = vec!["22".into()]),
+        ),
+        (
+            "a variable",
+            Box::new(|s| drop(s.env.insert("LD_PRELOAD".into(), "x".into()))),
+        ),
+        (
+            "a mount",
+            Box::new(|s| s.mounts = vec![good().mounts.remove(0)]),
+        ),
+        (
+            "walls for another image",
+            Box::new(|s| s.image = good().image),
+        ),
+    ];
+    for (what, bend) in cases {
+        let mut s = glue();
+        bend(&mut s);
+        assert!(host.start(&s).await.is_err(), "{what}");
+    }
+    assert!(fake.calls.lock().unwrap().is_empty(), "nothing started");
 }

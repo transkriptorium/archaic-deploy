@@ -300,6 +300,7 @@ fn settings(w: &Wanted, total: u64) -> Result<Settings, PlaceError> {
             env: s.env.clone(),
             mounts: expand(w, &s.mounts),
             model: None,
+            closed: s.closed,
         }),
     })
 }

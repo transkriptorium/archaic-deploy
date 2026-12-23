@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use serde::Deserialize;
 
 use crate::{
-    DEPLOYMENT_PLACEHOLDER, GpuFraction, ImageRef, MaxModelLen, ModelId, Mount, ServiceKind,
+    Closed, DEPLOYMENT_PLACEHOLDER, GpuFraction, ImageRef, MaxModelLen, ModelId, Mount, ServiceKind,
 };
 
 /// The registry host the public catalogue carries; a private overlay sets the real one.
@@ -75,6 +75,9 @@ pub struct ServiceEntry {
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub args: Vec<String>,
+    /// See `ServiceSettings::closed`.
+    #[serde(default)]
+    pub closed: Option<Closed>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]

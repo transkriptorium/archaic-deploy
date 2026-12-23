@@ -3,7 +3,7 @@ use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Deployment, ManagedContainer, Mount, ServiceKind, Settings};
+use crate::{Closed, Deployment, ManagedContainer, Mount, ServiceKind, Settings};
 
 pub const LABEL_DEPLOYMENT: &str = "archaic-deploy.deployment";
 pub const LABEL_FLEET: &str = "archaic-deploy.fleet";
@@ -60,6 +60,16 @@ pub struct ContainerSpec {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cpu_only: bool,
     pub mounts: Vec<Mount>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed: Option<Closed>,
+}
+
+impl ContainerSpec {
+    /// The user a closed container runs as.
+    pub fn user(&self) -> Option<u32> {
+        let (_, port, _) = self.publish?;
+        self.closed.map(|_| Closed::user(port))
+    }
 }
 
 /// How the containers of a deployment are called, before the digits of what runs in them.
@@ -133,6 +143,10 @@ pub fn container_spec(
             (a, s.env.clone(), s.mounts.clone())
         }
     };
+    let closed = match &d.settings {
+        Settings::Service(s) => s.closed,
+        Settings::Vllm(_) => None,
+    };
     let mut spec = ContainerSpec {
         name: plain_name(d.name.as_ref()),
         image: d.image.to_string(),
@@ -145,8 +159,9 @@ pub fn container_spec(
             CONTAINER_PORT,
         )),
         gpu: d.placement.gpu,
-        cpu_only: d.placement.cpu_only,
+        cpu_only: d.placement.cpu_only || closed.is_some(),
         mounts,
+        closed,
     };
     let hash = spec_hash(&spec)?;
     // what runs, wherever its port is: the same content has the same name, and another one can run beside it

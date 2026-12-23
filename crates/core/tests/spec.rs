@@ -175,6 +175,7 @@ fn hash_golden_vector() {
         gpu: 1,
         cpu_only: false,
         mounts: vec![base_mount()],
+        closed: None,
     };
     assert_eq!(
         hash(&s),
@@ -283,6 +284,7 @@ fn of_two_containers_a_deployments_own_is_the_one_with_its_content() {
             image: String::new(),
             port: None,
             port_ip: None,
+            address: None,
         }
     };
     let hash = hash_of(&d).unwrap();

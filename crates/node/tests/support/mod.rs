@@ -154,6 +154,7 @@ pub fn container(id: &str, fleet: Option<&str>) -> ManagedContainer {
         image: String::new(),
         port: None,
         port_ip: None,
+        address: None,
     }
 }
 

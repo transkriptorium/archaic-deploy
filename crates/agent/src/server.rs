@@ -5,8 +5,8 @@ use std::{
 };
 
 use archaic_deploy_core::{
-    BindAddr, ContainerId, ContainerSpec, DeploymentName, Host, HostError, LABEL_DEPLOYMENT,
-    LABEL_FLEET, LABEL_SPEC_HASH, Port, deployment_in, is_digits,
+    BindAddr, CONTAINER_PORT, ContainerId, ContainerSpec, DeploymentName, Host, HostError,
+    LABEL_DEPLOYMENT, LABEL_FLEET, LABEL_SPEC_HASH, Port, check_closed, deployment_in, is_digits,
 };
 use axum::{
     Json, Router,
@@ -300,6 +300,26 @@ impl AgentPolicy {
         }
     }
 
+    /// The plan was checked for this when it was read; whoever sends a spec could be another.
+    fn check_walls(&self, spec: &ContainerSpec) -> Result<(), String> {
+        let (port, args) = match (spec.closed, &spec.args[..]) {
+            (Some(_), [port, args @ ..]) => (Some(port), args),
+            (_, args) => (None, args),
+        };
+        check_closed(&spec.image, spec.closed, args, &spec.env, &spec.mounts)?;
+        if spec.closed.is_none() {
+            return Ok(());
+        }
+        let port_ok = port.is_some_and(|p| *p == CONTAINER_PORT.to_string())
+            && spec.publish.is_some_and(|(_, _, c)| c == CONTAINER_PORT);
+        match (self.node, spec.cpu_only, port_ok) {
+            (false, ..) => Err(format!("{} is closed and starts only on a node", spec.name)),
+            (_, false, _) => Err(format!("{} is closed and gets no card", spec.name)),
+            (.., false) => Err(format!("{} is closed and has not its port", spec.name)),
+            _ => Ok(()),
+        }
+    }
+
     /// The spec to run: the same, with every mount path replaced by the real path that was checked.
     /// A refused spec leaves no writable directory it made behind.
     pub fn check(&self, spec: &ContainerSpec) -> Result<ContainerSpec, String> {
@@ -350,6 +370,7 @@ impl AgentPolicy {
         if let Some(l) = other.next().filter(|_| self.node) {
             return Err(format!("label {l} is not allowed"));
         }
+        self.check_walls(&spec)?;
         if let Some((ip, host_port, _)) = spec.publish {
             if BindAddr::new(ip).is_err() || (self.node && ip != std::net::Ipv4Addr::LOCALHOST) {
                 return Err(format!("publishing on {ip} is not allowed"));
