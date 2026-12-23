@@ -427,6 +427,7 @@ pub async fn wait_standing(
     sink: &Sink,
 ) -> R<()> {
     let mut told: BTreeMap<DeploymentName, State> = BTreeMap::new();
+    let mut were_dead: BTreeSet<DeploymentName> = BTreeSet::new();
     loop {
         let mut all = standing(file, leave, hosts, probe).await;
         all.retain(|s| {
@@ -454,10 +455,14 @@ pub async fn wait_standing(
         }
         // one that serves something else than declared will not change its mind
         let dead = |s: &Standing| s.container.is_some() && !s.runs();
+        let now_dead = all.iter().filter(|s| dead(s));
+        let now_dead: BTreeSet<_> = now_dead.map(|s| s.deployment.name.clone()).collect();
         let mut never = false;
         for s in &mut all {
             never |= s.state == State::Failed;
-            if let Some(more) = lost(&s.deployment.name).filter(|_| dead(s)) {
+            if let Some(more) = lost(&s.deployment.name)
+                .filter(|_| dead(s) && were_dead.contains(&s.deployment.name))
+            {
                 never = true;
                 s.why = s.why.take().map(|w| format!("{w}, {more}"));
             }
@@ -466,6 +471,8 @@ pub async fn wait_standing(
             let names = all.iter().map(|s| not_ready(&s.deployment.name, Some(s)));
             return Err(names.collect::<Vec<_>>().join(", "));
         }
+        // twice in a row: somebody may be replacing it this moment
+        were_dead = now_dead;
         tokio::time::sleep(poll).await;
     }
 }
@@ -499,28 +506,36 @@ async fn start_dead(
         let own = |c: &&ManagedContainer| {
             c.deployment == d.name && c.labels.get(LABEL_FLEET) == Some(&plan.fleet)
         };
-        let Some((id, code)) = now.iter().find(own).and_then(|c| match c.state {
-            ContainerState::Exited { code } => Some((&c.id, code)),
+        let Some(code) = now.iter().find(own).and_then(|c| match c.state {
+            ContainerState::Exited { code } => Some(code),
             _ => None,
         }) else {
             continue;
         };
-        // its container is replaced, and with it goes what it said
-        let said = host.logs(id, 5).await.unwrap_or_default().join(" | ");
-        let said: String = said.chars().take(600).collect();
         let mut why = format!("its container exited with code {code} and is started again");
-        if !said.is_empty() {
-            why += &format!("; it said last: {said}");
+        let r: Result<(), String> = async {
+            let spec = container_spec(d, Some(&plan.fleet)).map_err(|e| e.to_string())?;
+            why += &format!("; if it exits again, `docker logs {}` says why", spec.name);
+            // the same look at the card as before any other start
+            let gpus = host.gpus().await.map_err(|e| e.to_string())?;
+            check_fit(d, &gpus).map_err(|e| e.to_string())?;
+            host.start(&spec).await.map_err(|e| e.to_string())?;
+            Ok(())
         }
-        let r = match container_spec(d, Some(&plan.fleet)) {
-            Ok(spec) => host.start(&spec).await.map(drop).map_err(|e| e.to_string()),
-            Err(e) => Err(e.to_string()),
-        };
+        .await;
         let state = match r {
             Ok(()) => State::Starting,
             Err(e) => {
-                why += &format!("; that failed: {e}");
-                State::Failed
+                // another apply may have been first: then it is there and counts like any other
+                let now = host.list_managed().await.unwrap_or_default();
+                let runs = |c: &ManagedContainer| c.state == ContainerState::Running;
+                match now.iter().find(own).is_some_and(runs) {
+                    true => State::Starting,
+                    false => {
+                        why += &format!("; that failed: {e}");
+                        State::Failed
+                    }
+                }
             }
         };
         let why = Some(why);
@@ -612,7 +627,7 @@ pub async fn apply_items(
         if let Some(f) = plan.foreign.iter().find(|f| {
             f.deployment == it.name
                 || cname.as_deref().is_some_and(|n| n == f.name)
-                || (f.host == to.host && f.port == Some(to.port.into_inner()))
+                || f.holds(&to.host, to.port)
         }) {
             return Err(format!(
                 "refused: {} on {}:{} collides with foreign container {} ({}); nothing was changed",

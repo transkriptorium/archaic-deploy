@@ -503,3 +503,28 @@ async fn a_moves_target_is_asked_more_than_once() {
     assert!(res.is_ok(), "{:?}", res.err());
     assert_eq!(source.calls(), ["stop src"]);
 }
+
+/// Another apply that replaces a container removes it first and makes the new one: for a moment it does not run.
+#[tokio::test]
+async fn a_container_that_is_being_replaced_is_not_given_up() {
+    let r = rig();
+    let d = r.p.deployments[0].clone();
+    r.host.run_outside("c", &d);
+    r.host.set_container_label("c", LABEL_FLEET, F);
+    r.host
+        .set_container_state("c", ContainerState::Exited { code: -1 });
+    let h = r.host.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        h.set_container_state("c", ContainerState::Running);
+    });
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let one = |n: &DeploymentName| *n != d.name;
+    let lost = |_: &DeploymentName| Some("and nobody starts it again");
+    let until = tokio::time::Instant::now() + Duration::from_secs(5);
+    let poll = Duration::from_millis(60);
+    let none = Default::default();
+    let ask = &*r.probe;
+    let w = wait_standing(&r.file, &one, &none, &lost, &r.hosts, ask, poll, until, &tx).await;
+    assert_eq!(w, Ok(()));
+}

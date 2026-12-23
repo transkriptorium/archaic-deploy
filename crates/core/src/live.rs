@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     ContainerId, ContainerState, DeploymentName, HostName, LABEL_FLEET, LABEL_SPEC_HASH,
-    ManagedContainer,
+    ManagedContainer, Port,
 };
 
 /// A labelled container as read from a host.
@@ -21,6 +21,13 @@ pub struct Live {
 }
 
 impl Live {
+    /// Whether it has this port of the host now. One that does not run has only the wish for it.
+    pub fn holds(&self, host: &HostName, port: Port) -> bool {
+        self.state == ContainerState::Running
+            && self.host == *host
+            && self.port == Some(port.into_inner())
+    }
+
     pub fn from_managed(host: HostName, m: &ManagedContainer) -> Live {
         Live {
             name: m.name.clone(),

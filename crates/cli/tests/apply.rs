@@ -27,6 +27,10 @@ struct Fake {
     fail_stop: Option<String>,
     start_takes: std::time::Duration,
     said: Vec<String>,
+    /// MiB of the card that something else takes.
+    taken: u64,
+    /// Another apply starts it first, and Docker refuses the name.
+    beaten: bool,
 }
 
 impl Fake {
@@ -65,6 +69,13 @@ impl ContainerRuntime for Fake {
     async fn start(&self, spec: &ContainerSpec) -> Result<ContainerId, HostError> {
         if self.fail_start {
             return Err(HostError::Other("no space left".into()));
+        }
+        if self.beaten {
+            let mut g = self.st.lock().unwrap();
+            let id = format!("c-{}", spec.labels[LABEL_DEPLOYMENT]);
+            let c = g.0.iter_mut().find(|c| c.id.0 == id).unwrap();
+            c.state = ContainerState::Running;
+            return Err(HostError::Other("the name is already in use".into()));
         }
         tokio::time::sleep(self.start_takes).await;
         let mut g = self.st.lock().unwrap();
@@ -136,7 +147,7 @@ impl GpuSource for Fake {
         Ok(vec![GpuInfo {
             index: 0,
             total_mib: 49152,
-            free_mib: 49152,
+            free_mib: 49152 - self.taken,
             holders: vec![],
         }])
     }
@@ -449,16 +460,17 @@ async fn a_kept_one_with_a_dead_container_is_started_again() {
     live.push(exited(last));
     let f = Arc::new(Fake {
         st: Mutex::new((live, vec![])),
-        said: vec!["loading".into(), "out of memory".into()],
+        said: vec!["API_TOKEN=abc123".into()],
         ..Fake::default()
     });
     // no lease count is known and none is needed: the plan has nothing to change
     let (code, out, err) = apply(&[], &f).await;
     assert_eq!(code, 0, "{out}{err}");
     assert_eq!(f.calls(), [format!("start archaic-deploy-{name}")]);
-    // its log goes with its container, so the end of it is told
     assert!(out.contains("exited with code 128"), "{out}");
-    assert!(out.contains("loading | out of memory"), "{out}");
+    // a log can hold secrets and this output goes to other logs: only the way to it is told
+    let way = format!("`docker logs archaic-deploy-{name}`");
+    assert!(out.contains(&way) && !out.contains("abc123"), "{out}");
     let (code, out, _) = apply(&[], &f).await;
     assert_eq!((code, f.calls().len()), (0, 1), "{out}");
 }
@@ -1239,4 +1251,59 @@ async fn a_dead_one_that_the_server_manages_is_left_to_it() {
     let (code, out, err) = apply(&server, &f).await;
     assert_eq!(code, 0, "{out}{err}");
     assert_eq!(f.calls(), [format!("start archaic-deploy-{new}")]);
+}
+
+/// What `applied` has, its last one dead, on a host that is otherwise as `f` says.
+fn with_a_dead_one(f: Fake) -> (Arc<Fake>, String) {
+    let mut live = applied();
+    let last = live.pop().unwrap();
+    let name = last.deployment.to_string();
+    live.push(exited(last));
+    let st = Mutex::new((live, vec![]));
+    (Arc::new(Fake { st, ..f }), name)
+}
+
+/// It would take the memory of what works there.
+#[tokio::test]
+async fn a_dead_one_is_not_started_on_a_card_that_is_full() {
+    let (f, name) = with_a_dead_one(Fake {
+        taken: 49_000,
+        ..Fake::default()
+    });
+    let (code, out, err) = apply(&[], &f).await;
+    assert_eq!(code, 1, "{out}{err}");
+    assert!(f.calls().is_empty(), "{:?}", f.calls());
+    assert!(out.contains(&format!("{name}: failed")), "{out}");
+}
+
+#[tokio::test]
+async fn a_dead_one_that_another_apply_started_first_is_fine() {
+    let (f, _) = with_a_dead_one(Fake {
+        beaten: true,
+        ..Fake::default()
+    });
+    let (code, out, err) = apply(&[], &f).await;
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(!out.contains("failed"), "{out}");
+}
+
+/// It has no port while it does not run, whatever its settings say.
+#[tokio::test]
+async fn a_stopped_foreign_container_blocks_no_port() {
+    let mut live = applied();
+    let new = live.remove(0);
+    let mut other = stray("other-0", "other");
+    other.port = new.port;
+    live.push(exited(other.clone()));
+    let f = Fake::with(live.clone());
+    let (code, out, err) = apply(&[], &f).await;
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(!out.contains("conflicts with"), "{out}");
+    // one that runs does
+    live.pop();
+    live.push(other);
+    let f = Fake::with(live);
+    let (code, _, err) = apply(&[], &f).await;
+    assert_eq!(code, 1);
+    assert!(err.contains("collides with foreign"), "{err}");
 }

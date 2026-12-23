@@ -267,6 +267,10 @@ fn whether_a_container_runs_changes_no_plan() {
     live[0].state = ContainerState::Exited { code: 128 };
     let now = plan(&p, &live);
     assert_eq!(actions(&now), [Action::Keep]);
-    assert!(now.warnings.is_empty(), "{:?}", now.warnings);
+    let said = &now.warnings[..];
+    assert!(
+        matches!(said, [w] if w.contains("does not run")),
+        "{said:?}"
+    );
     check_fresh(&before, &now).unwrap();
 }
