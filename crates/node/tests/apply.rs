@@ -974,3 +974,23 @@ async fn an_update_replaces_the_container_once_and_adopts_the_new_one() {
     assert_eq!(kept.deployments, [new]);
     done(r);
 }
+
+/// A control that has not heard yet that a container is gone sends the order to stop it once more. Meanwhile one of the same name
+/// may run here again: the order is for the container and not for the name.
+#[tokio::test]
+async fn a_stop_for_a_container_that_is_gone_touches_no_other_of_its_name() {
+    let fake = FakeHost::default();
+    fake.add(running(&dep("pero", 8300, false), "c-again", "fleet-a"));
+    let (r, c, me) = rig("apply-gone", fake, true, |_| {}).await;
+    let (conn, _evs) = connect(c.as_ref().unwrap(), &me).await;
+    let stop = apply(
+        Phase::Stop,
+        vec![item("pero", Action::Delete, Some("c-gone"))],
+        vec![],
+    );
+    let refused = StatusCode::UNPROCESSABLE_ENTITY;
+    assert_eq!(put_desired(&conn, &stop).await, refused);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(r.fake.calls().is_empty(), "{:?}", r.fake.calls());
+    done(r);
+}
