@@ -8,6 +8,4 @@ pub mod wire;
 
 pub use client::{AgentClient, HttpProbe};
 pub use figures::Sampler;
-pub use server::{
-    AgentPolicy, bearer, figures_router, listen, read_key_file, read_only_router, router, serve,
-};
+pub use server::{AgentPolicy, bearer, read_key_file, router, serve};

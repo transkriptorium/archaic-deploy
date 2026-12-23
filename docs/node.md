@@ -40,6 +40,8 @@ The node drives the host's Docker daemon through its socket, so every path it na
 - Use the host network (`--network host`). Services publish on the host's `127.0.0.1`, and the node reaches them there for readiness and `/svc`.
 - Give it the GPUs (`--gpus all`) so the NVIDIA container toolkit mounts the driver library. Without it the node reports no cards. On a CPU-only host drop `--gpus all`: it fails where the NVIDIA runtime is not installed.
 
+- For the figures below: `--pid host`, because the driver and Docker number processes as the machine does; without it the card memory of each container is not known. And the machine's `/etc/os-release` at `/host/os-release`, read-only; without it the operating system is not known. Everything else works without the two.
+
 The image runs as root because it drives the Docker socket, which is root-equivalent anyway.
 
 The state directory is a host directory mounted at the same path. Run `pair`, `unpair` and `rotate` with the same mounts (`rotate` can also run through `docker exec` in the running node container).
@@ -73,12 +75,13 @@ Wants=network-online.target
 [Service]
 # A container left by a crash that skipped --rm would make docker run fail.
 ExecStartPre=-/usr/bin/docker rm -f archaic-deploy-node
-ExecStart=/usr/bin/docker run --rm --name archaic-deploy-node --network host --gpus all \
+ExecStart=/usr/bin/docker run --rm --name archaic-deploy-node --network host --pid host --gpus all \
   -v /var/run/docker.sock:/var/run/docker.sock \
   -v /var/lib/archaic-deploy-node:/var/lib/archaic-deploy-node \
   -v /etc/archaic-deploy-node:/etc/archaic-deploy-node:ro \
   -v /srv/models:/srv/models:ro \
   -v /srv/work:/srv/work \
+  -v /etc/os-release:/host/os-release:ro \
   reg.test/archaic/deploy-node@sha256:<digest> run --allow-registry reg.test \
   --allow-mount-root /srv/models --allow-rw-root /srv/work \
   --registry-auth-file /etc/archaic-deploy-node/registry-auth
@@ -94,9 +97,13 @@ WantedBy=multi-user.target
 
 `docker run` without `-d` exits with the node's exit code, so `RestartPreventExitStatus=3` sees it. A node run from the binary takes the same unit with `ExecStart=/usr/local/bin/archaic-deploy-node run ...` and no `ExecStop`.
 
-## What a node tells
+## What a node tells about its machine
 
-The heartbeat names this fleet's containers only. `GET /node/v1/figures`, which only the paired control can ask, tells more: the machine's operating system, processor, RAM, disks and cards, and for every running container of the machine its name, published ports, RAM, processor and card memory, so that people can see what the machine is busy with. See "Figures" in the README.
+`GET /node/v1/figures`, which only the paired control can ask, tells what is read every 10 s: the operating system, kernel, uptime, processor (model, cores, use), RAM, the disks of the mount roots, each NVIDIA card (name, use, memory, temperature), and for each running container of this fleet its name, published ports, start, RAM, processor and card memory. What can't be read is `null`, never 0. `cards: []` means that the machine has no card.
+
+Other containers of the machine are not told. A control whose recipes also use services on this machine that the fleet does not run can only show what they use with `--tell-all-containers`; it then learns the names, ports and use of every container there.
+
+It is apart from the heartbeat, because a control of 0.3.1 or before refuses a heartbeat with a field it does not know.
 
 ## Unpair
 

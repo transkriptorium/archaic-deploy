@@ -1,64 +1,110 @@
-//! What this machine and its containers use, read in the background: whoever asks gets the last reading at once.
-//! The agent, the node and a program that only wants to know its own machine share it.
+//! What this machine and its containers use, read in the background: whoever asks gets the last reading at once. The node
+//! and the control share it. A part that hangs (a driver, a dead network disk) is not asked again while it does, is not
+//! known meanwhile, and holds up no other.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use archaic_deploy_core::{
-    CardFigures, ContainerFigures, ContainerReading, DiskFigures, Figures, HostError,
-    ReadContainers,
+    ContainerFigures, ContainerReading, DiskFigures, Figures, HostError, ReadContainers,
 };
 use sysinfo::System;
+use tokio::task::JoinHandle;
 
 use crate::nvml::{CardReading, Nvml, ReadCards};
 
 const MIB: u64 = 1024 * 1024;
 const EVERY: Duration = Duration::from_secs(10);
-/// The longest the containers may take to be read.
-const CONTAINERS_WAIT: Duration = Duration::from_secs(8);
+/// The longest a part of the machine may take to be read.
+const PART_WAIT: Duration = Duration::from_secs(3);
+/// The longest the containers may take together.
+const CONTAINERS_WAIT: Duration = Duration::from_secs(20);
+/// A reading older than this is none.
+const STALE: Duration = Duration::from_secs(60);
+/// How long a driver that could not be loaded is left alone.
+const DRIVER_AGAIN: Duration = Duration::from_secs(60);
 /// In a container, where the machine's own `/etc/os-release` may be mounted (read-only).
 const HOST_OS_RELEASE: &str = "/host/os-release";
+/// The machine's own process numbers: the first namespace of every Linux has this number.
+const HOST_PIDS: &str = "pid:[4026531836]";
 
-/// What two readings are compared by.
+/// Something that is read on a thread of its own, once at a time.
+struct Part<T>(tokio::sync::Mutex<Option<JoinHandle<T>>>);
+
+impl<T> Default for Part<T> {
+    fn default() -> Self {
+        Self(Default::default())
+    }
+}
+
+impl<T: Send + 'static> Part<T> {
+    /// `None` when it takes too long or died, and as long as an earlier reading still hangs.
+    async fn read(&self, f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+        let mut running = self.0.lock().await;
+        // what a late one brings is old
+        if running.as_ref().is_some_and(|h| !h.is_finished()) {
+            return None;
+        }
+        let mut now = tokio::task::spawn_blocking(f);
+        match tokio::time::timeout(PART_WAIT, &mut now).await {
+            Ok(done) => {
+                *running = None;
+                done.ok()
+            }
+            Err(_) => {
+                *running = Some(now);
+                None
+            }
+        }
+    }
+}
+
+/// The driver, loaded when it can be.
 #[derive(Default)]
-struct Last {
-    sys: Option<System>,
-    /// By container, its processor time and the machine's.
-    cpu: HashMap<String, (u64, u64)>,
+struct Driver {
+    cards: Option<Arc<dyn ReadCards>>,
+    tried: Option<Instant>,
 }
 
 pub struct Sampler {
     roots: Vec<PathBuf>,
-    cards: Option<Arc<dyn ReadCards>>,
+    fleet: Option<String>,
     containers: Option<Arc<dyn ReadContainers>>,
-    last: Arc<Mutex<Last>>,
-    latest: Mutex<Option<Figures>>,
+    /// Whether processes are numbered here as the driver and Docker number them.
+    host_pids: bool,
+    driver: Arc<Mutex<Driver>>,
+    sys: Arc<Mutex<Option<System>>>,
+    /// By container, its processor time and the machine's at the last reading.
+    cpu: Mutex<HashMap<String, (u64, u64)>>,
+    own: Part<Figures>,
+    disks: Part<Vec<DiskFigures>>,
+    cards: Part<Option<Vec<CardReading>>>,
+    latest: Mutex<Option<(Instant, Figures)>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// For each root, the disk with the longest matching mount point; a root under no known mount is left out.
-pub fn disks(roots: &[PathBuf]) -> Vec<DiskFigures> {
-    let Ok(disks) = sysinfo::Disks::new_with_refreshed_list() else {
-        return vec![];
-    };
+/// For each root, the disk with the longest matching mount point. Of one that is not there nothing is known.
+fn disks(roots: &[PathBuf]) -> Vec<DiskFigures> {
+    let disks = sysinfo::Disks::new_with_refreshed_list().ok();
     let of = |root: &PathBuf| {
-        let real = root.canonicalize().unwrap_or_else(|_| root.clone());
-        let disk = disks
-            .iter()
-            .filter(|d| real.starts_with(d.mount_point()))
-            .max_by_key(|d| d.mount_point().components().count())?;
-        Some(DiskFigures {
+        let mut f = DiskFigures {
             root: root.display().to_string(),
-            total_mib: disk.total_space() / MIB,
-            free_mib: disk.available_space() / MIB,
-        })
+            ..Default::default()
+        };
+        if let (Ok(real), Some(disks)) = (root.canonicalize(), &disks) {
+            let holds = disks.iter().filter(|d| real.starts_with(d.mount_point()));
+            let disk = holds.max_by_key(|d| d.mount_point().components().count());
+            f.total_mib = disk.map(|d| d.total_space() / MIB);
+            f.free_mib = disk.map(|d| d.available_space() / MIB);
+        }
+        f
     };
-    roots.iter().filter_map(of).collect()
+    roots.iter().map(of).collect()
 }
 
 /// `PRETTY_NAME` of an os-release file.
@@ -109,27 +155,23 @@ fn card_mib(held: Option<&[(u32, Option<u64>)]>, pids: Option<&[u32]>) -> Option
 }
 
 /// The machine's own part; blocks for a moment.
-fn machine(last: &mut Last, roots: &[PathBuf]) -> Figures {
-    if last.sys.is_none() {
+fn machine(sys: &mut Option<System>) -> Figures {
+    if sys.is_none() {
         // use is a difference between two looks: the first one is made here
-        last.sys = System::new().ok();
-        if let Some(s) = &mut last.sys {
+        *sys = System::new().ok();
+        if let Some(s) = sys {
             s.refresh_cpu_usage();
             std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
         }
     }
     let known = |mib: u64| (mib > 0).then_some(mib);
     let mut f = Figures {
-        at: SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs()),
         os: os(),
         kernel: System::kernel_version().ok(),
         uptime_secs: System::uptime().ok(),
-        disks: disks(roots),
         ..Default::default()
     };
-    if let Some(s) = &mut last.sys {
+    if let Some(s) = sys {
         s.refresh_cpu_usage();
         s.refresh_memory();
         let cpus = s.cpus();
@@ -144,37 +186,63 @@ fn machine(last: &mut Last, roots: &[PathBuf]) -> Figures {
     f
 }
 
+/// The cards, `None` when they can't be told.
+fn cards(driver: &Mutex<Driver>) -> Option<Vec<CardReading>> {
+    let loaded = {
+        let mut d = lock(driver);
+        let again = d.tried.is_none_or(|t| t.elapsed() >= DRIVER_AGAIN);
+        if d.cards.is_none() && again {
+            d.tried = Some(Instant::now());
+            d.cards = Nvml::new().ok().map(|n| Arc::new(n) as _);
+        }
+        d.cards.clone()
+    };
+    match loaded {
+        Some(c) => c.cards().ok(),
+        // no driver to ask: no card, or one that can't be read
+        None => (has_nvidia() == Some(false)).then(Vec::new),
+    }
+}
+
 impl Sampler {
     /// `roots`: the folders whose disks it tells.
     pub fn new(roots: Vec<PathBuf>) -> Self {
-        let nvml = Nvml::new().ok();
+        let pids = std::fs::read_link("/proc/self/ns/pid");
         Self {
             roots,
-            cards: nvml.map(|n| Arc::new(n) as _),
+            fleet: None,
             containers: None,
-            last: Default::default(),
+            host_pids: pids.is_ok_and(|p| p.as_os_str() == HOST_PIDS),
+            driver: Default::default(),
+            sys: Default::default(),
+            cpu: Default::default(),
+            own: Default::default(),
+            disks: Default::default(),
+            cards: Default::default(),
             latest: Default::default(),
         }
     }
 
-    pub fn with_containers(self, c: Arc<dyn ReadContainers>) -> Self {
+    /// Also tells of the containers of `fleet`, or of all there are.
+    pub fn with_containers(self, c: Arc<dyn ReadContainers>, fleet: Option<String>) -> Self {
         Self {
             containers: Some(c),
+            fleet,
             ..self
         }
     }
 
-    /// Other cards than the driver's (tests).
-    pub fn with_cards(self, c: Arc<dyn ReadCards>) -> Self {
-        Self {
-            cards: Some(c),
-            ..self
-        }
+    /// Other cards than the driver's, numbering processes as the containers do or not (tests).
+    pub fn with_cards(self, c: Arc<dyn ReadCards>, host_pids: bool) -> Self {
+        lock(&self.driver).cards = Some(c);
+        Self { host_pids, ..self }
     }
 
-    /// The last reading; `None` before the first.
+    /// The last reading; `None` before the first, and of one that is over a minute old.
     pub fn latest(&self) -> Option<Figures> {
-        lock(&self.latest).clone()
+        let g = lock(&self.latest);
+        let (at, f) = g.as_ref()?;
+        (at.elapsed() < STALE).then(|| f.clone())
     }
 
     /// Reads every 10 s for the life of the process.
@@ -185,46 +253,59 @@ impl Sampler {
         }
     }
 
+    /// One reading. It ends in time whatever hangs.
     pub async fn sample(&self) {
-        let (last, roots) = (self.last.clone(), self.roots.clone());
-        let own = tokio::task::spawn_blocking(move || machine(&mut lock(&last), &roots)).await;
+        let (sys, driver, roots) = (self.sys.clone(), self.driver.clone(), self.roots.clone());
+        let (own, disks, read) = tokio::join!(
+            self.own.read(move || machine(&mut lock(&sys))),
+            self.disks.read(move || disks(&roots)),
+            self.cards.read(move || cards(&driver)),
+        );
         let mut f = own.unwrap_or_default();
-        let read: Option<Vec<CardReading>> = match self.cards.clone() {
-            Some(c) => {
-                let read = tokio::task::spawn_blocking(move || c.cards()).await;
-                read.ok().and_then(Result::ok)
-            }
-            // no driver to ask: no card, or one that can't be read
-            None => (has_nvidia() == Some(false)).then(Vec::new),
-        };
+        f.disks = disks.unwrap_or_else(|| {
+            let root = |r: &PathBuf| r.display().to_string();
+            let unknown = |r| DiskFigures {
+                root: root(r),
+                ..Default::default()
+            };
+            self.roots.iter().map(unknown).collect()
+        });
+        let read = read.flatten();
+        // all cards' processes, when every card tells them and their numbers mean something here
         let held: Option<Vec<_>> = read
             .as_ref()
-            .map(|r| r.iter().flat_map(|(_, h)| h.iter().copied()).collect());
-        f.cards = read.map(|r| r.into_iter().map(|(c, _)| c).collect::<Vec<CardFigures>>());
+            .filter(|r| self.host_pids && !r.is_empty())
+            .and_then(|r| r.iter().map(|(_, h)| h.clone()).collect::<Option<Vec<_>>>())
+            .map(|h| h.concat());
+        f.cards = read.map(|r| r.into_iter().map(|(c, _)| c).collect());
         if let Some(c) = &self.containers {
             let pids = held.as_ref().is_some_and(|h| !h.is_empty());
             let late = |_| Err(HostError::Unreachable("no answer in time".into()));
-            let read = tokio::time::timeout(CONTAINERS_WAIT, c.readings(pids)).await;
+            let read = c.readings(self.fleet.as_deref(), pids);
+            let read = tokio::time::timeout(CONTAINERS_WAIT, read).await;
             let read = read.unwrap_or_else(late).ok();
-            f.containers = read.map(|r| self.containers(r, held.as_deref()));
+            f.containers = read.map(|r| self.told(r, held.as_deref()));
         }
-        *lock(&self.latest) = Some(f);
+        f.at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        *lock(&self.latest) = Some((Instant::now(), f));
     }
 
-    fn containers(
+    fn told(
         &self,
         read: Vec<ContainerReading>,
         held: Option<&[(u32, Option<u64>)]>,
     ) -> Vec<ContainerFigures> {
-        let mut last = lock(&self.last);
-        let then = std::mem::take(&mut last.cpu);
+        let mut last = lock(&self.cpu);
+        let then = std::mem::take(&mut *last);
         let mut all: Vec<_> = read
             .into_iter()
             .map(|r| {
                 let mut f = r.figures;
                 if let Some(now) = r.cpu {
                     f.cpu_percent = cpu_percent(then.get(&r.id), now);
-                    last.cpu.insert(r.id, now);
+                    last.insert(r.id, now);
                 }
                 f.card_mib = match held {
                     // nothing on any card, and there is nothing to match

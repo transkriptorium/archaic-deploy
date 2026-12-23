@@ -3,6 +3,7 @@
 use archaic_deploy_core::{CardFigures, GpuHolder, GpuInfo, GpuSource, HostError};
 use async_trait::async_trait;
 use nvml_wrapper::enums::device::UsedGpuMemory;
+use nvml_wrapper::struct_wrappers::device::ProcessInfo;
 
 const MIB: u64 = 1024 * 1024;
 
@@ -67,7 +68,7 @@ impl NvmlApi for Nvml {
 }
 
 /// A card and the memory each process holds of it; `None` where the driver does not say.
-pub type CardReading = (CardFigures, Vec<(u32, Option<u64>)>);
+pub type CardReading = (CardFigures, Option<Vec<(u32, Option<u64>)>>);
 
 /// Reads the cards for people to look at. One figure the driver refuses leaves the others.
 pub trait ReadCards: Send + Sync {
@@ -87,7 +88,7 @@ impl ReadCards for Nvml {
                         index,
                         ..Default::default()
                     },
-                    vec![],
+                    None,
                 );
             };
             let mem = dev.memory_info().ok();
@@ -101,12 +102,12 @@ impl ReadCards for Nvml {
                     .temperature(nvml_wrapper::enum_wrappers::device::TemperatureSensor::Gpu)
                     .ok(),
             };
-            let held = dev.running_compute_processes().unwrap_or_default();
-            let held = held.into_iter().map(|p| match p.used_gpu_memory {
+            let one = |p: ProcessInfo| match p.used_gpu_memory {
                 UsedGpuMemory::Used(b) => (p.pid, Some(b / MIB)),
                 UsedGpuMemory::Unavailable => (p.pid, None),
-            });
-            (card, held.collect())
+            };
+            let held = dev.running_compute_processes().ok();
+            (card, held.map(|h| h.into_iter().map(one).collect()))
         };
         Ok((0..count).map(read).collect())
     }

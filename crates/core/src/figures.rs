@@ -1,6 +1,8 @@
 //! What a machine and its containers use, for people to look at: nothing is decided from it. What can't be read is
 //! `None`, never 0. Unlike the bodies of the tunnel these take fields they don't know, so either side may be newer.
 
+use std::net::IpAddr;
+
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
@@ -33,8 +35,9 @@ pub struct Figures {
 #[serde(default)]
 pub struct DiskFigures {
     pub root: String,
-    pub total_mib: u64,
-    pub free_mib: u64,
+    /// Both `None` when the folder is not there.
+    pub total_mib: Option<u64>,
+    pub free_mib: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,14 +57,24 @@ pub struct ContainerFigures {
     pub name: String,
     /// The deployment its label names.
     pub deployment: Option<String>,
-    /// The machine's ports that lead to it.
-    pub ports: Vec<u16>,
+    /// The machine's ports that lead to it. None of a container on the machine's own network: it publishes none.
+    pub ports: Vec<PublishedPort>,
     pub started_at: Option<u64>,
     pub ram_mib: Option<u64>,
     /// Of all the machine's cores together, 0 to 100.
     pub cpu_percent: Option<f32>,
-    /// The cards' memory its processes hold.
+    /// The cards' memory its processes hold. `None` too when there is no card, or when one part can't be told.
     pub card_mib: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PublishedPort {
+    /// The machine's address; `0.0.0.0` or `::` for all of them.
+    pub ip: Option<IpAddr>,
+    pub port: u16,
+    /// `tcp`, `udp` or `sctp`.
+    pub protocol: String,
 }
 
 /// A running container as its runtime reads it; `cpu` needs two readings to say anything.
@@ -75,9 +88,14 @@ pub struct ContainerReading {
     pub pids: Option<Vec<u32>>,
 }
 
-/// Reads every running container; never changes one.
+/// Reads running containers; never changes one.
 #[async_trait]
 pub trait ReadContainers: Send + Sync {
-    /// `pids`: also its processes.
-    async fn readings(&self, pids: bool) -> Result<Vec<ContainerReading>, HostError>;
+    /// Of `fleet` only, or all of the machine. `pids`: also their processes. One that does not answer in time has its name
+    /// and no figures.
+    async fn readings(
+        &self,
+        fleet: Option<&str>,
+        pids: bool,
+    ) -> Result<Vec<ContainerReading>, HostError>;
 }

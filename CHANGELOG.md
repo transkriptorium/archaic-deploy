@@ -1,10 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.4.0
 
-- New: `GET /v1/figures` on the agent and `GET /node/v1/figures` on a node: what the machine and its running containers use, read every 10 s. The heartbeat is as before.
-- New: `archaic-deploy-agent --read-only` serves only that, and `--disk` names the folders whose disks it tells.
-- New: `archaic_deploy_agent::Sampler`, for a program that wants to know its own machine, and `AgentClient::figures`.
+- New: `GET /node/v1/figures` on a node: what the machine and this fleet's containers use, read every 10 s. The heartbeat is as before, so nodes and controls of either version work together. `archaic-deploy-node run --tell-all-containers` tells the machine's other containers too.
+- New: `archaic_deploy_agent::Sampler`, the same for a program that wants to know its own machine.
+- `RunCfg` has the new public fields `containers` and `tell_all_containers`, so code that builds it field by field needs them.
 
 ## 0.3.1
 

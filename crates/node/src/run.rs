@@ -58,6 +58,8 @@ pub struct RunCfg {
     pub timing: Timing,
     /// Reads the containers for `GET /node/v1/figures`; without it their figures are not known.
     pub containers: Option<Arc<dyn ReadContainers>>,
+    /// Tell the control of the machine's other containers too, not only of this fleet's.
+    pub tell_all_containers: bool,
     /// How often the Manager reconciles, control or not.
     pub tick: Duration,
     /// How often an apply polls for ready.
@@ -81,6 +83,7 @@ impl RunCfg {
             allow_registries: vec![],
             mount_roots: vec![],
             containers: None,
+            tell_all_containers: false,
             tick: Duration::from_secs(timing.tick_secs),
             timing,
             poll: Duration::from_secs(2),
@@ -319,7 +322,8 @@ pub async fn run<H: Host + 'static>(
     let mut me = Arc::new(me);
     let mut figures = Sampler::new(cfg.mount_roots.clone());
     if let Some(c) = cfg.containers {
-        figures = figures.with_containers(c);
+        let only = (!cfg.tell_all_containers).then(|| control.fleet.to_string());
+        figures = figures.with_containers(c, only);
     }
     let figures = Arc::new(figures);
     let ctx = Arc::new(Ctx {

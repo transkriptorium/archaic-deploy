@@ -2,11 +2,12 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use archaic_deploy_core::{
     ContainerFigures, ContainerId, ContainerReading, ContainerRuntime, ContainerSpec,
     ContainerState, DeploymentName, HostError, LABEL_DEPLOYMENT, LABEL_FLEET, ManagedContainer,
-    ReadContainers,
+    PublishedPort, ReadContainers,
 };
 use async_trait::async_trait;
 use bollard::{
@@ -48,6 +49,19 @@ fn host_err(e: Error) -> HostError {
         | Error::HttpClientError { .. } => HostError::Unreachable(e.to_string()),
         e => HostError::Other(e.to_string()),
     }
+}
+
+/// The longest one container, or their list, may take to be read.
+const ONE_WAIT: Duration = Duration::from_secs(3);
+/// Containers read at once.
+const AT_ONCE: usize = 8;
+
+fn published(p: &bollard::models::PortSummary) -> Option<PublishedPort> {
+    Some(PublishedPort {
+        ip: p.ip.as_deref().and_then(|ip| ip.parse().ok()),
+        port: p.public_port?,
+        protocol: p.typ.map(|t| t.to_string()).unwrap_or_default(),
+    })
 }
 
 /// Unix seconds of Docker's UTC time, `2026-01-31T12:00:00.123Z`; its "never" is before 1970.
@@ -184,15 +198,9 @@ impl DockerRuntime {
                 .map(|n| n.trim_start_matches('/').to_string())
                 .unwrap_or_default(),
             deployment: c.labels.and_then(|mut l| l.remove(LABEL_DEPLOYMENT)),
-            ports: c
-                .ports
-                .iter()
-                .flatten()
-                .filter_map(|p| p.public_port)
-                .collect(),
+            ports: c.ports.iter().flatten().filter_map(published).collect(),
             ..Default::default()
         };
-        // one port on IPv4 and IPv6 is listed twice
         figures.ports.sort_unstable();
         figures.ports.dedup();
         let once = StatsOptionsBuilder::new()
@@ -216,15 +224,23 @@ impl DockerRuntime {
             let c = self.docker.inspect_container(&id, None).await.ok()?;
             unix(&c.state?.started_at?)
         };
-        let (stats, pids, started_at) = tokio::join!(stats, top, started);
+        let parts = async { tokio::join!(stats, top, started) };
+        let Ok((stats, pids, started_at)) = tokio::time::timeout(ONE_WAIT, parts).await else {
+            return Some(ContainerReading {
+                id,
+                figures,
+                ..Default::default()
+            });
+        };
         figures.started_at = started_at;
         let mut cpu = None;
         if let Some(s) = stats {
             figures.ram_mib = s.memory_stats.and_then(|m| {
                 // files the kernel keeps and can drop are not the program's; as `docker stats` counts
                 let kept = m.stats.as_ref().and_then(|s| {
-                    s.get("inactive_file")
-                        .or_else(|| s.get("total_inactive_file"))
+                    // cgroup v1 has both, and the first then leaves out the containers inside
+                    s.get("total_inactive_file")
+                        .or_else(|| s.get("inactive_file"))
                 });
                 Some(m.usage?.saturating_sub(kept.copied().unwrap_or(0)) / (1024 * 1024))
             });
@@ -243,16 +259,25 @@ impl DockerRuntime {
 
 #[async_trait]
 impl ReadContainers for DockerRuntime {
-    async fn readings(&self, pids: bool) -> Result<Vec<ContainerReading>, HostError> {
+    async fn readings(
+        &self,
+        fleet: Option<&str>,
+        pids: bool,
+    ) -> Result<Vec<ContainerReading>, HostError> {
         // running ones only
-        let listed = self
-            .docker
-            .list_containers(None::<bollard::query_parameters::ListContainersOptions>)
+        let mut opts = ListContainersOptionsBuilder::new();
+        if let Some(f) = fleet {
+            let label = vec![format!("{LABEL_FLEET}={f}")];
+            opts = opts.filters(&HashMap::from([("label".to_string(), label)]));
+        }
+        let listed = self.docker.list_containers(Some(opts.build()));
+        let listed = tokio::time::timeout(ONE_WAIT, listed)
             .await
+            .map_err(|_| HostError::Unreachable("docker did not list in time".into()))?
             .map_err(host_err)?;
         let all = listed.into_iter().map(|c| self.reading(c, pids));
-        let read = futures_util::future::join_all(all).await;
-        Ok(read.into_iter().flatten().collect())
+        let read = futures_util::stream::iter(all).buffered(AT_ONCE);
+        Ok(read.filter_map(std::future::ready).collect().await)
     }
 }
 

@@ -26,14 +26,32 @@ fn events_req() -> Request<Body> {
     Request::get("/node/v1/events").body(Body::empty()).unwrap()
 }
 
+/// One container, called as whatever was asked for.
+struct Asked;
+
+#[async_trait::async_trait]
+impl archaic_deploy_core::ReadContainers for Asked {
+    async fn readings(
+        &self,
+        fleet: Option<&str>,
+        _: bool,
+    ) -> Result<Vec<archaic_deploy_core::ContainerReading>, archaic_deploy_core::HostError> {
+        let mut r = archaic_deploy_core::ContainerReading::default();
+        r.figures.name = fleet.unwrap_or("all").into();
+        Ok(vec![r])
+    }
+}
+
 /// The figures have an answer of their own: a control of before them refuses a heartbeat with a field it does not know.
 #[tokio::test]
 async fn the_control_asks_for_the_figures_and_the_heartbeat_stays_as_it_was() {
     let c = control().await;
     let dir = temp_dir("figures");
     let me = paired_state(&dir, &c);
+    let mut own = cfg(&dir, vec!["/".into()]);
+    own.containers = Some(Arc::new(Asked));
     let node = tokio::spawn(run(
-        cfg(&dir, vec!["/".into()]),
+        own,
         policy_host(),
         Arc::new(support::fake::SwitchProbe::up()),
         Arc::new(FixedClock(1_000)),
@@ -53,7 +71,8 @@ async fn the_control_asks_for_the_figures_and_the_heartbeat_stays_as_it_was() {
     };
     assert!(f.ram_total_mib.unwrap() > 0);
     assert_eq!(f.disks[0].root, "/");
-    assert_eq!(f.containers, None, "nothing reads containers here");
+    // only this fleet's are asked for unless the operator says so
+    assert_eq!(f.containers.unwrap()[0].name, "fleet-a");
     let res = conn.send(events_req()).await.unwrap();
     let mut evs = Box::pin(sse_events(res.into_body(), 1 << 20));
     let Some(Ok(NodeEvent::Heartbeat(hb))) = evs.next().await else {

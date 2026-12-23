@@ -51,6 +51,10 @@ enum Cmd {
         registry_auth_file: Option<PathBuf>,
         #[arg(long, default_value_t = 5)]
         heartbeat_secs: u64,
+        /// Also tell the control what the machine's other containers use: their names, ports, RAM, processor and card
+        /// memory. Without it only this fleet's are told.
+        #[arg(long)]
+        tell_all_containers: bool,
         /// How long one image pull may take (GPU images are large).
         #[arg(long, default_value_t = 1800)]
         pull_timeout_secs: u64,
@@ -93,6 +97,7 @@ async fn go(a: Args) -> Result<(), String> {
             rw_roots,
             registry_auth_file,
             heartbeat_secs,
+            tell_all_containers,
             pull_timeout_secs,
         } => {
             let state = NodeState::load(&state_dir)?;
@@ -125,6 +130,7 @@ async fn go(a: Args) -> Result<(), String> {
             cfg.containers = Some(Arc::new(
                 DockerRuntime::connect_local().map_err(|e| e.to_string())?,
             ));
+            cfg.tell_all_containers = tell_all_containers;
             cfg.allow_registries = vec![registry];
             cfg.mount_roots = mount_roots.into_iter().chain(rw_roots).collect();
             run(cfg, host, Arc::new(HttpProbe::new()), Arc::new(SystemClock)).await;
