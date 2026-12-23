@@ -149,7 +149,7 @@ async fn deploy_reaches_ready_in_three_reconciles() {
 async fn wrong_model_fails_fast_and_stops_the_container() {
     let r = rig();
     r.mgr.deploy(dep("qwen", 8300, "here")).await.unwrap();
-    r.host.set_logs(&["loading", "OOM while loading"]);
+    r.host.set_logs(&["loading", "API_TOKEN=abc123"]);
     r.probe.set(
         URL,
         Observed {
@@ -161,10 +161,10 @@ async fn wrong_model_fails_fast_and_stops_the_container() {
     let st = r.mgr.status(&n("qwen")).unwrap();
     assert_eq!(st.state, State::Failed);
     let why = st.last_failure.unwrap();
-    assert!(
-        why.contains("other/model") && why.contains("OOM while loading"),
-        "{why}"
-    );
+    // a log can hold secrets, and a reason goes into answers and records: only the way to the log is told
+    let way = "its log is gone with it; `docker logs -f archaic-deploy-qwen` shows it during the next start";
+    assert!(why.contains("other/model") && why.contains(way), "{why}");
+    assert!(!why.contains("abc123"), "{why}");
     assert!(r.host.calls().contains(&"stop c-qwen".to_string()));
     // A mismatch is never retried by a later pass.
     r.mgr.reconcile().await;
@@ -227,12 +227,14 @@ async fn a_container_someone_removed_stays_away() {
 async fn exited_container_reason_has_the_exit_code() {
     let r = rig();
     r.mgr.deploy(dep("qwen", 8300, "here")).await.unwrap();
-    r.host.set_logs(&["Traceback"]);
+    r.host.set_logs(&["API_TOKEN=abc123"]);
     r.host
         .set_container_state("c-qwen", ContainerState::Exited { code: 137 });
     r.mgr.reconcile().await;
     let why = r.mgr.status(&n("qwen")).unwrap().last_failure.unwrap();
-    assert!(why.contains("137") && why.contains("Traceback"), "{why}");
+    let way = "`docker logs archaic-deploy-qwen` shows its log";
+    assert!(why.contains("137") && why.contains(way), "{why}");
+    assert!(!why.contains("abc123"), "{why}");
 }
 
 #[tokio::test]

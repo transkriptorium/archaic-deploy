@@ -20,7 +20,7 @@ type Log = Arc<Mutex<Vec<String>>>;
 /// A host that keeps what it started, with the published port, and logs every call.
 #[derive(Default)]
 struct Fake {
-    st: Mutex<(Vec<ManagedContainer>, Vec<String>)>,
+    st: Arc<Mutex<St>>,
     tag: String,
     shared: Log,
     fail_start: bool,
@@ -29,20 +29,26 @@ struct Fake {
     said: Vec<String>,
     /// MiB of the card that something else takes.
     taken: u64,
-    /// Another apply starts it first, and Docker refuses the name.
+    /// Another apply made it first, so Docker refuses the name; it runs a moment later.
     beaten: bool,
+}
+
+type St = (Vec<ManagedContainer>, Vec<String>);
+
+fn made(s: St) -> Arc<Mutex<St>> {
+    Arc::new(Mutex::new(s))
 }
 
 impl Fake {
     fn with(c: Vec<ManagedContainer>) -> Arc<Fake> {
         Arc::new(Fake {
-            st: Mutex::new((c, vec![])),
+            st: made((c, vec![])),
             ..Fake::default()
         })
     }
     fn tagged(c: Vec<ManagedContainer>, tag: &str, shared: &Log) -> Arc<Fake> {
         Arc::new(Fake {
-            st: Mutex::new((c, vec![])),
+            st: made((c, vec![])),
             tag: tag.into(),
             shared: shared.clone(),
             ..Fake::default()
@@ -50,7 +56,7 @@ impl Fake {
     }
     fn failing(c: Vec<ManagedContainer>, start: bool, stop: Option<&str>) -> Arc<Fake> {
         Arc::new(Fake {
-            st: Mutex::new((c, vec![])),
+            st: made((c, vec![])),
             fail_start: start,
             fail_stop: stop.map(String::from),
             ..Fake::default()
@@ -71,10 +77,24 @@ impl ContainerRuntime for Fake {
             return Err(HostError::Other("no space left".into()));
         }
         if self.beaten {
-            let mut g = self.st.lock().unwrap();
             let id = format!("c-{}", spec.labels[LABEL_DEPLOYMENT]);
-            let c = g.0.iter_mut().find(|c| c.id.0 == id).unwrap();
-            c.state = ContainerState::Running;
+            let st = self.st.clone();
+            for c in st.lock().unwrap().0.iter_mut().filter(|c| c.id.0 == id) {
+                c.id.0 = "theirs".into();
+                c.state = ContainerState::Exited { code: -1 };
+            }
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                for c in st
+                    .lock()
+                    .unwrap()
+                    .0
+                    .iter_mut()
+                    .filter(|c| c.id.0 == "theirs")
+                {
+                    c.state = ContainerState::Running;
+                }
+            });
             return Err(HostError::Other("the name is already in use".into()));
         }
         tokio::time::sleep(self.start_takes).await;
@@ -459,7 +479,7 @@ async fn a_kept_one_with_a_dead_container_is_started_again() {
     let name = last.deployment.to_string();
     live.push(exited(last));
     let f = Arc::new(Fake {
-        st: Mutex::new((live, vec![])),
+        st: made((live, vec![])),
         said: vec!["API_TOKEN=abc123".into()],
         ..Fake::default()
     });
@@ -1259,7 +1279,7 @@ fn with_a_dead_one(f: Fake) -> (Arc<Fake>, String) {
     let last = live.pop().unwrap();
     let name = last.deployment.to_string();
     live.push(exited(last));
-    let st = Mutex::new((live, vec![]));
+    let st = made((live, vec![]));
     (Arc::new(Fake { st, ..f }), name)
 }
 
@@ -1274,6 +1294,9 @@ async fn a_dead_one_is_not_started_on_a_card_that_is_full() {
     assert_eq!(code, 1, "{out}{err}");
     assert!(f.calls().is_empty(), "{:?}", f.calls());
     assert!(out.contains(&format!("{name}: failed")), "{out}");
+    // the last word is why it was not started, and not how its old container ended
+    let last = err.trim().lines().last().unwrap();
+    assert!(last.contains("MiB"), "{out}{err}");
 }
 
 #[tokio::test]
@@ -1284,7 +1307,12 @@ async fn a_dead_one_that_another_apply_started_first_is_fine() {
     });
     let (code, out, err) = apply(&[], &f).await;
     assert_eq!(code, 0, "{out}{err}");
+    assert!(
+        !format!("{out}{err}").contains("already in use"),
+        "{out}{err}"
+    );
     assert!(!out.contains("failed"), "{out}");
+    assert!(out.contains("another apply"), "{out}");
 }
 
 /// It has no port while it does not run, whatever its settings say.
