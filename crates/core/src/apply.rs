@@ -380,7 +380,7 @@ pub async fn standing<'a>(
                 (State::Pending, Some(why))
             }
             (Some(ContainerState::Running), _) => {
-                let seen = probe.probe(&d.placement.url(), d.service).await;
+                let seen = probe.probe(&d.placement.url(), d.service.clone()).await;
                 match evaluate(&Expect::of(d), &seen) {
                     Readiness::Ready => (State::Ready, None),
                     Readiness::Loading => (State::Loading, None),

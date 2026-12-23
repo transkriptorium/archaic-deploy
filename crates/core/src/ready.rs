@@ -35,7 +35,7 @@ impl Expect {
             Settings::Service(s) => (s.model.clone(), None),
         };
         Self {
-            kind: d.service,
+            kind: d.service.clone(),
             model,
             min_context,
         }

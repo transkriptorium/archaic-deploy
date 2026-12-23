@@ -109,7 +109,7 @@ pub fn validate_deployment(
     if matches!(new.settings, Settings::Vllm(_)) != (new.service == ServiceKind::Vllm) {
         return Err(ConfigError::SettingsMismatch {
             deployment,
-            service: new.service,
+            service: new.service.clone(),
         });
     }
     // The manager reaches a remote deployment at its bind address.

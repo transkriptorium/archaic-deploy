@@ -154,7 +154,7 @@ impl Entry {
     fn status(&self) -> Status {
         Status {
             name: self.d.name.clone(),
-            service: self.d.service,
+            service: self.d.service.clone(),
             state: self.state,
             url: Some(self.url()),
             started_at: self.started_at,
@@ -737,8 +737,10 @@ impl Manager {
             if let Some(c) = runs {
                 // the one that failed is taken back only when it answers as declared
                 if had.as_ref() == Some(&c.id)
-                    && evaluate(&Expect::of(d), &self.probe.probe(url, d.service).await)
-                        != Readiness::Ready
+                    && evaluate(
+                        &Expect::of(d),
+                        &self.probe.probe(url, d.service.clone()).await,
+                    ) != Readiness::Ready
                 {
                     continue;
                 }
@@ -931,7 +933,7 @@ impl Manager {
             }
             let now = self.clock.now();
             let timed_out = now.saturating_sub(since) > self.timing.start_timeout_secs;
-            let seen = self.probe.probe(&url, d.service).await;
+            let seen = self.probe.probe(&url, d.service.clone()).await;
             match evaluate(&Expect::of(&d), &seen) {
                 Readiness::Mismatch(m) => {
                     self.fail(name, host, &cid, Event::Mismatch(m.clone()), m, true)

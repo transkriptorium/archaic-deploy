@@ -77,14 +77,14 @@ pub struct Wanted {
 
 /// `<service>-<slug>-<n>` for vLLM, `<service>-<n>` otherwise; at most 63 chars.
 pub fn deployment_name(
-    service: ServiceKind,
+    service: &ServiceKind,
     model: Option<&ModelId>,
     replica: u32,
 ) -> Result<DeploymentName, DeriveError> {
-    let svc = key_of(service);
+    let svc = service.as_str();
     let tail = format!("-{replica}");
     let name = match model {
-        Some(m) if service == ServiceKind::Vllm => {
+        Some(m) if *service == ServiceKind::Vllm => {
             let mut slug = String::new();
             for c in m.as_ref().to_lowercase().chars() {
                 match c {
@@ -105,34 +105,18 @@ pub fn deployment_name(
     Ok(DeploymentName::try_new(name).expect("lowercase alphanumerics and dashes, at most 63"))
 }
 
-/// The lowercase key a recipe uses for a service; the inverse of `kind_of`.
-fn key_of(service: ServiceKind) -> &'static str {
-    match service {
-        ServiceKind::Vllm => "vllm",
-        ServiceKind::Pero => "pero",
-        ServiceKind::Layout => "layout",
-        ServiceKind::Tatr => "tatr",
-        ServiceKind::Kraken => "kraken",
-        ServiceKind::Gridsep => "gridsep",
-    }
-}
-
-fn kind_of(s: &str) -> Result<ServiceKind, DeriveError> {
-    match s {
-        "pero" => Ok(ServiceKind::Pero),
-        "layout" => Ok(ServiceKind::Layout),
-        "tatr" => Ok(ServiceKind::Tatr),
-        "kraken" => Ok(ServiceKind::Kraken),
-        "gridsep" => Ok(ServiceKind::Gridsep),
-        _ => Err(DeriveError::UnknownService(s.into())),
-    }
-}
-
 pub fn derive(
     reqs: &[RecipeReqs],
     cat: &Catalogue,
     fleet: &FleetFile,
 ) -> Result<Vec<Wanted>, DeriveError> {
+    // a slip in a name of the hosts file would otherwise only show in where things run
+    let named = fleet.pins.iter().map(|p| &p.service);
+    for s in named.chain(fleet.policies.iter().map(|p| &p.service)) {
+        if matches!(s, ServiceKind::Named(_)) && !cat.services.contains_key(s) {
+            return Err(DeriveError::UnknownService(s.to_string()));
+        }
+    }
     // (service, model) -> (largest min_context, recipes needing it)
     type Need<'a> = (Option<u64>, BTreeSet<&'a str>);
     let mut needs: BTreeMap<(ServiceKind, Option<ModelId>), Need> = BTreeMap::new();
@@ -146,7 +130,11 @@ pub fn derive(
         }
         for s in r.services.keys() {
             needs
-                .entry((kind_of(s)?, None))
+                .entry((
+                    s.parse()
+                        .map_err(|_| DeriveError::UnknownService(s.clone()))?,
+                    None,
+                ))
                 .or_default()
                 .1
                 .insert(&r.recipe);
@@ -166,14 +154,14 @@ pub fn derive(
                 let e = cat
                     .services
                     .get(&service)
-                    .ok_or_else(|| DeriveError::UnknownService(key_of(service).into()))?;
+                    .ok_or_else(|| DeriveError::UnknownService(service.to_string()))?;
                 (WantedEntry::Service(e.clone()), e.replicas, e.image.clone())
             }
         };
         if Catalogue::is_placeholder(&image) {
             let name = model
                 .as_ref()
-                .map_or_else(|| key_of(service).to_string(), |m| m.to_string());
+                .map_or_else(|| service.to_string(), |m| m.to_string());
             return Err(DeriveError::PlaceholderImage(name));
         }
         let live = recipes
@@ -200,8 +188,8 @@ pub fn derive(
         }
         for replica in 0..replicas {
             out.push(Wanted {
-                name: deployment_name(service, model.as_ref(), replica)?,
-                service,
+                name: deployment_name(&service, model.as_ref(), replica)?,
+                service: service.clone(),
                 model: model.clone(),
                 replica,
                 image: image.clone(),

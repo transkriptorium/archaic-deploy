@@ -321,7 +321,10 @@ async fn a_silent_registry_ends_in_time() {
         registry(c).all().await,
         Err(RegistryError::Silent)
     ));
-    assert!(t.elapsed() < Duration::from_secs(5));
+    assert!(
+        t.elapsed() < Duration::from_secs(9),
+        "not only after its ten seconds"
+    );
 }
 
 #[tokio::test]

@@ -306,7 +306,7 @@ pub fn current_from_live(wanted: &[Wanted], fleet: &FleetFile, live: &[Live]) ->
             let found = slots.into_iter().find_map(|(gpu, total, cpu_only)| {
                 let d = Deployment {
                     name: w.name.clone(),
-                    service: w.service,
+                    service: w.service.clone(),
                     image: w.image.clone(),
                     settings: settings(w, total).ok()?,
                     placement: Placement {
@@ -584,7 +584,7 @@ pub fn place_beside(
         }
         let d = Deployment {
             name: w.name.clone(),
-            service: w.service,
+            service: w.service.clone(),
             image: w.image.clone(),
             settings: settings(w, card.total)?,
             placement: Placement {

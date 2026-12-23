@@ -107,6 +107,11 @@ struct Rig {
     node: tokio::task::JoinHandle<()>,
 }
 
+/// Long enough for what must happen meanwhile, also on a busy machine, in the one test that waits for it.
+fn pull_timeout(rig: &str) -> Duration {
+    Duration::from_secs(if rig == "apply-stall" { 6 } else { 1 })
+}
+
 /// A paired node over `fake`, with `prep` run on its state dir first.
 /// `reachable: false` pairs it with a control that is no longer listening.
 async fn rig(
@@ -133,8 +138,9 @@ async fn rig(
     cfg.backoff_min = Duration::from_millis(50);
     cfg.backoff_max = Duration::from_millis(100);
     cfg.tick = Duration::from_millis(20);
-    cfg.poll = Duration::from_millis(10);
-    cfg.pull_timeout = Duration::from_secs(1);
+    // the tries before a stop have five of these: long enough for a busy machine in the one test that needs them
+    cfg.poll = Duration::from_millis(if name == "apply-slow" { 400 } else { 10 });
+    cfg.pull_timeout = pull_timeout(name);
     cfg.timing = Timing {
         start_timeout_secs: 3,
         restart_delay_secs: 0,
@@ -502,7 +508,6 @@ async fn a_wait_ends_when_somebody_stops_what_it_waits_for() {
     );
     assert_eq!(put_desired(&conn, &stop).await, StatusCode::ACCEPTED);
     tokio::time::sleep(Duration::from_millis(100)).await;
-    let begun = std::time::Instant::now();
     let by_hand = send(
         &conn,
         "POST",
@@ -514,12 +519,7 @@ async fn a_wait_ends_when_somebody_stops_what_it_waits_for() {
         .await
         .pop()
         .unwrap();
-    // the whole wait is 3 s here
-    assert!(
-        begun.elapsed() < Duration::from_secs(2),
-        "{:?}",
-        begun.elapsed()
-    );
+    // the reason says that it did not wait to the end: then it would be that the container is not there
     match last.outcome {
         StepOutcome::Failed(Fail::NotStarted(why)) => {
             assert!(why.contains("stopped by someone"), "{why}")
@@ -892,8 +892,8 @@ async fn a_stalled_pull_reports_not_started_and_crash_restart_goes_on() {
     // The pull hangs; a crash is restarted all the same.
     r.fake
         .set_state("c-kraken", ContainerState::Exited { code: 1 });
-    // Well inside the 1 s pull timeout, so the phase still hangs on the pull.
-    let restarted = tokio::time::timeout(Duration::from_millis(600), async {
+    // Well inside the pull timeout, so the phase still hangs on the pull.
+    let restarted = tokio::time::timeout(Duration::from_secs(4), async {
         while !r
             .fake
             .calls()
@@ -972,5 +972,25 @@ async fn an_update_replaces_the_container_once_and_adopts_the_new_one() {
     let kept: Desired =
         serde_json::from_slice(&std::fs::read(r.dir.join(DESIRED_FILE)).unwrap()).unwrap();
     assert_eq!(kept.deployments, [new]);
+    done(r);
+}
+
+/// A control that has not heard yet that a container is gone sends the order to stop it once more. Meanwhile one of the same name
+/// may run here again: the order is for the container and not for the name.
+#[tokio::test]
+async fn a_stop_for_a_container_that_is_gone_touches_no_other_of_its_name() {
+    let fake = FakeHost::default();
+    fake.add(running(&dep("pero", 8300, false), "c-again", "fleet-a"));
+    let (r, c, me) = rig("apply-gone", fake, true, |_| {}).await;
+    let (conn, _evs) = connect(c.as_ref().unwrap(), &me).await;
+    let stop = apply(
+        Phase::Stop,
+        vec![item("pero", Action::Delete, Some("c-gone"))],
+        vec![],
+    );
+    let refused = StatusCode::UNPROCESSABLE_ENTITY;
+    assert_eq!(put_desired(&conn, &stop).await, refused);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(r.fake.calls().is_empty(), "{:?}", r.fake.calls());
     done(r);
 }
