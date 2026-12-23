@@ -420,7 +420,8 @@ pub async fn apply_items(
             ..file.clone()
         };
         let timing = Timing {
-            start_timeout_secs: o.wait.as_secs(),
+            // `wait_ready` alone ends the wait: a second clock would now and then stop what still loads
+            start_timeout_secs: u64::MAX,
             ..Timing::default()
         };
         let m = Arc::new(Manager::new(
