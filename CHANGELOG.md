@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `apply` leaves what still loads when its wait ends, and names it, as documented. A second clock could end the wait first, most of all when several containers started one after the other, and then stopped them.
 - New: a service's image can say what it is, in one label, `archaic-deploy.service` (`ServiceDescription`, `describe_labels`): name and version, ports, health address, memory with and without a card, which models it serves and how it is told which one, its settings. Nothing deploys by it yet.
 - New crate `archaic-deploy-catalogue`: `Registry::read` lists the images of the repositories named in its settings with tags, digest, age, size and what each says about itself. It reads only, with an account that may pull. No new outside package.
 - New: models behind one interface, `ModelSource` (list, resolve a version or an alias, files, read from an offset), for MLflow and for a folder with `SHA256SUMS`. `fits` says whether a service can serve a model and names each reason; a fact that nobody states is a reason. `digest_of` pins a model by all its files. `OurFacts` adds facts from a file of ours where the model has no tag.
