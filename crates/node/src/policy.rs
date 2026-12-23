@@ -118,7 +118,11 @@ impl<H: ContainerRuntime> ContainerRuntime for PolicyHost<H> {
     // (the gateway, say), so it never reaches the runtime: gone is stopped.
     async fn stop(&self, id: &ContainerId) -> Result<(), HostError> {
         if self.owned(id).await? {
+            let all = self.inner.list_managed().await?;
             self.inner.stop(id).await?;
+            if let Some(c) = all.iter().find(|c| c.id == *id) {
+                self.policy.clear_scratch(&c.name, c.deployment.as_ref());
+            }
         }
         Ok(())
     }

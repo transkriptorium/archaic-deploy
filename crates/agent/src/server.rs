@@ -6,7 +6,7 @@ use std::{
 
 use archaic_deploy_core::{
     BindAddr, ContainerId, ContainerSpec, DeploymentName, Host, HostError, LABEL_DEPLOYMENT,
-    LABEL_FLEET, LABEL_SPEC_HASH, Port, deployment_in,
+    LABEL_FLEET, LABEL_SPEC_HASH, Port, deployment_in, is_digits,
 };
 use axum::{
     Json, Router,
@@ -232,11 +232,20 @@ impl AgentPolicy {
     /// Makes `<rw root>/<dep>` when `p` names it and it is missing; refuses a
     /// symlink or a non-directory there.
     fn own_rw_dir(&self, p: &FsPath, dep: &str, made: &mut Vec<PathBuf>) -> Result<(), String> {
-        if !self.rw_roots.iter().any(|root| p == root.join(dep)) {
+        // `<rw root>/<deployment>`, or a scratch folder of one container in it
+        let Some(own) = self.rw_roots.iter().map(|r| r.join(dep)).find(|own| {
+            p == own
+                || p.parent() == Some(own)
+                    && p.file_name()
+                        .is_some_and(|n| is_digits(&n.to_string_lossy()))
+        }) else {
             return Err(format!(
                 "writable mount {} is not <rw root>/{dep}",
                 p.display()
             ));
+        };
+        if p != own {
+            self.own_rw_dir(&own, dep, made)?;
         }
         match std::fs::create_dir(p) {
             Ok(()) => made.push(p.into()),
@@ -248,6 +257,24 @@ impl AgentPolicy {
         match std::fs::symlink_metadata(p) {
             Ok(md) if md.is_dir() => Ok(()),
             _ => Err(format!("{} is not a plain directory", p.display())),
+        }
+    }
+
+    /// Removes the scratch folders of a container that is gone: `<rw root>/<deployment>/<digits>`, which only a scratch mount
+    /// makes. A folder of the deployment itself is never touched.
+    pub fn clear_scratch(&self, container: &str, dep: &str) {
+        let digits = container.rsplit('-').next().unwrap_or_default();
+        if deployment_in(container, dep).is_none() || !is_digits(digits) {
+            return;
+        }
+        for root in &self.rw_roots {
+            let at = root.join(dep).join(digits);
+            // no link is followed
+            if std::fs::symlink_metadata(&at).is_ok_and(|m| m.is_dir())
+                && let Err(e) = std::fs::remove_dir_all(&at)
+            {
+                eprintln!("{}: {e}", at.display());
+            }
         }
     }
 
@@ -353,7 +380,10 @@ impl AgentPolicy {
                 } else if m.read_only {
                     self.mount_roots.iter().any(|root| r.starts_with(root))
                 } else {
-                    self.rw_roots.iter().any(|root| r == root.join(&dep))
+                    self.rw_roots.iter().any(|root| {
+                        let own = root.join(&dep);
+                        r == own || r.parent() == Some(&own)
+                    })
                 }
             };
             // On a node no component may be a symlink: what was checked is what Docker resolves.

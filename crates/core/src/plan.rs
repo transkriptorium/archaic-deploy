@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     ContainerId, ContainerState, Deployment, DeploymentName, GpuInfo, HostName, Live, Placed,
-    Placement, PolicyKind, Settings, container_spec, requested_mib, spec_hash,
+    Placement, PolicyKind, Settings, hash_of, requested_mib,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -165,7 +165,7 @@ fn interruptions(
         });
         it.interrupts = if from.port == to.port {
             Some(Interrupts::PinnedPort)
-        } else if mounts.iter().any(|m| !m.read_only) {
+        } else if mounts.iter().any(|m| !m.read_only && !m.scratch) {
             Some(Interrupts::SharedFolder)
         } else if missing > 0 {
             Some(Interrupts::NoRoom {
@@ -190,10 +190,7 @@ pub fn make_plan(
     deps.sort_by(|a, b| a.name.cmp(&b.name));
     let mut want = Vec::new();
     for d in &deps {
-        want.push((
-            d.name.to_string(),
-            spec_hash(&container_spec(d, Some(fleet))?)?,
-        ));
+        want.push((d.name.to_string(), hash_of(d)?));
     }
     let mut taken = vec![false; live.len()];
     let mut items = Vec::new();
@@ -245,8 +242,7 @@ pub fn make_plan(
                 let same = || {
                     let mut d = (*d).clone();
                     d.placement.port = from.port;
-                    let s = container_spec(&d, None).and_then(|s| spec_hash(&s));
-                    s.ok().is_some_and(|h| l.spec_hash.as_ref() == Some(&h))
+                    hash_of(&d).is_ok_and(|h| l.spec_hash.as_ref() == Some(&h))
                 };
                 let moved = from.host != d.placement.host
                     || from.port != d.placement.port && (l.spec_hash.is_none() || same());

@@ -178,6 +178,7 @@ fn dep(name: &str, port: u16, host_path: String) -> Deployment {
         host_path,
         container_path: "/models/current".into(),
         read_only: true,
+        scratch: false,
     });
     assert_eq!(d.name, DeploymentName::try_new(name).unwrap());
     assert_eq!(d.placement.host, HostName::try_new("node1").unwrap());

@@ -15,6 +15,8 @@ const HOSTS: &str = concat!(
     "/../../examples/fleet-hosts.yaml"
 );
 
+const SCRATCH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/scratch.yaml");
+
 type Log = Arc<Mutex<Vec<String>>>;
 
 /// A host that keeps what it started, with the published port, and logs every call.
@@ -99,14 +101,18 @@ impl ContainerRuntime for Fake {
         }
         tokio::time::sleep(self.start_takes).await;
         let mut g = self.st.lock().unwrap();
-        g.1.push(format!("start {}", spec.name));
+        let dep = spec.labels[LABEL_DEPLOYMENT].clone();
+        // without the digits of its content: most tests are not about them
+        g.1.push(format!("start archaic-deploy-{dep}"));
         self.shared
             .lock()
             .unwrap()
-            .push(format!("{} start {}", self.tag, spec.name));
-        let dep = spec.labels[LABEL_DEPLOYMENT].clone();
-        let id = ContainerId(format!("c-{dep}"));
-        g.0.retain(|c| c.id != id);
+            .push(format!("{} start archaic-deploy-{dep}", self.tag));
+        g.0.retain(|c| c.name != spec.name);
+        let mut id = ContainerId(format!("c-{dep}"));
+        if g.0.iter().any(|c| c.id == id) {
+            id.0 += "-new";
+        }
         // as Docker: made, and not started while another container has the port
         let port = spec.publish.map(|p| p.1);
         let held =
@@ -489,7 +495,7 @@ async fn a_kept_one_with_a_dead_container_is_started_again() {
     assert_eq!(f.calls(), [format!("start archaic-deploy-{name}")]);
     assert!(out.contains("exited with code 128"), "{out}");
     // a log can hold secrets and this output goes to other logs: only the way to it is told
-    let way = format!("`docker logs archaic-deploy-{name}`");
+    let way = format!("`docker logs archaic-deploy-{name}-");
     assert!(out.contains(&way) && !out.contains("abc123"), "{out}");
     let (code, out, _) = apply(&[], &f).await;
     assert_eq!((code, f.calls().len()), (0, 1), "{out}");
@@ -713,7 +719,9 @@ async fn an_apply_that_stops_nothing_does_not_wait_for_what_it_keeps() {
 
 fn moved() -> Vec<ManagedContainer> {
     let mut live = applied();
-    live[0].port = Some(9999);
+    let mut d = derived().remove(0);
+    d.placement.port = Port::try_new(9999).unwrap();
+    live[0] = mc(&d, Some("example"), true);
     live
 }
 
@@ -849,7 +857,13 @@ async fn on_demand_creates_are_left_and_on_demand_replacements_restart() {
     let (code, out, _) = run(
         "apply",
         "only-qwen",
-        &["--force-leases", "--wait-secs", "5"],
+        &[
+            "--force-leases",
+            "--wait-secs",
+            "5",
+            "--stop-first",
+            w[0].name.as_ref(),
+        ],
         &f,
         true,
     )
@@ -1100,7 +1114,7 @@ async fn update_that_fails_to_start_says_it_is_down() {
         .labels
         .insert(LABEL_SPEC_HASH.into(), "stale".into());
     let f = Fake::failing(live, true, None);
-    let (code, out, err) = apply(&["--force-leases"], &f).await;
+    let (code, out, err) = apply(&["--force-leases", "--stop-first", d[0].name.as_ref()], &f).await;
     assert_eq!(code, 1);
     assert!(out.contains(&format!("{} is down: ", d[0].name)), "{out}");
     assert!(err.contains("no space left"), "{err}");
@@ -1234,10 +1248,11 @@ async fn render_asks_the_machines_only_when_told_to() {
     let own = unpinned();
     let mut live = applied();
     let c = live.iter_mut().find(|c| c.deployment == own.name).unwrap();
-    // the hash of a container that was made with another image: it still keeps its port
-    c.labels.insert(LABEL_SPEC_HASH.into(), "other".into());
+    // it runs as it should, on another port than an empty machine would give it
+    let mut there = own.clone();
+    there.placement.port = Port::try_new(8350).unwrap();
+    *c = mc(&there, Some("example"), true);
     let port = 8350;
-    c.port = Some(port);
     let f = Fake::with(live);
     let at = |yaml: &str| {
         let d = DeploymentsFile::from_yaml(yaml).unwrap();
@@ -1334,4 +1349,126 @@ async fn a_stopped_foreign_container_blocks_no_port() {
     let (code, _, err) = apply(&[], &f).await;
     assert_eq!(code, 1);
     assert!(err.contains("collides with foreign"), "{err}");
+}
+
+/// One of `applied` with another content than the plan's, on the port it has: a card with room for two of it.
+fn with_an_old_one() -> (Vec<ManagedContainer>, String) {
+    let own = derived()
+        .into_iter()
+        .find(|d| d.name.as_ref().starts_with("pero-"))
+        .unwrap();
+    let live = derive_all(
+        &["transcribe-pages".into()],
+        HOSTS.as_ref(),
+        &[REG.into(), SCRATCH.into()],
+        ENGINE,
+        &[],
+    );
+    let mut live: Vec<_> = live
+        .unwrap()
+        .placed
+        .deployments
+        .iter()
+        .map(|d| mc(d, Some("example"), true))
+        .collect();
+    let c = live.iter_mut().find(|c| c.deployment == own.name).unwrap();
+    c.labels
+        .insert(LABEL_SPEC_HASH.into(), "of another content".into());
+    // as containers were called before the digits
+    c.name = format!("archaic-deploy-{}", own.name);
+    (live, own.name.to_string())
+}
+
+/// `apply` and `plan` with a catalogue in which pero's folder is scratch.
+async fn scratch(cmd: &str, extra: &[&str], f: &Arc<Fake>, ready: bool) -> (i32, String, String) {
+    let extra = [&["--catalogue", SCRATCH], extra].concat();
+    run(cmd, "transcribe-pages", &extra, f, ready).await
+}
+
+#[tokio::test]
+async fn a_change_runs_beside_the_old_one_until_it_is_ready() {
+    let (live, name) = with_an_old_one();
+    let old = live
+        .iter()
+        .find(|c| c.deployment.as_ref() == name)
+        .unwrap()
+        .clone();
+    let f = Fake::with(live.clone());
+    let (code, out, _) = scratch("plan", &[], &f, true).await;
+    assert_eq!(code, 3);
+    assert!(
+        out.contains("the old one works until the new one is ready"),
+        "{out}"
+    );
+    let (code, out, err) = scratch("apply", &["--force-leases"], &f, true).await;
+    assert_eq!(code, 0, "{out}{err}");
+    let calls = [
+        format!("start archaic-deploy-{name}"),
+        format!("stop {}", old.id.0),
+    ];
+    assert_eq!(f.calls(), calls);
+    let there = f.containers();
+    let new: Vec<_> = there
+        .iter()
+        .filter(|c| c.deployment.as_ref() == name)
+        .collect();
+    assert_eq!(new.len(), 1);
+    assert_ne!((new[0].port, &new[0].name), (old.port, &old.name));
+    // and there it stays
+    let (code, out, _) = scratch("apply", &["--force-leases"], &f, true).await;
+    assert_eq!((code, f.calls().len()), (0, 2), "{out}");
+}
+
+#[tokio::test]
+async fn a_change_that_does_not_get_ready_leaves_the_old_one_working() {
+    let (live, name) = with_an_old_one();
+    let f = Fake::with(live);
+    let extra = ["--force-leases", "--wait-secs", "1"];
+    let (code, out, err) = scratch("apply", &extra, &f, false).await;
+    assert_eq!(code, 1, "{out}{err}");
+    let start = format!("start archaic-deploy-{name}");
+    assert_eq!(f.calls(), std::slice::from_ref(&start));
+    assert!(!out.contains("is down"), "{out}");
+    // the next one goes on with the one that loads, and starts no third
+    let (code, out, err) = scratch("apply", &extra, &f, false).await;
+    assert_eq!(code, 1, "{out}{err}");
+    assert_eq!(f.calls(), std::slice::from_ref(&start));
+    let (code, out, err) = scratch("apply", &["--force-leases"], &f, true).await;
+    assert_eq!(code, 0, "{out}{err}");
+    assert_eq!(f.calls(), [start, format!("stop c-{name}")]);
+}
+
+#[tokio::test]
+async fn without_room_nothing_stops_unless_it_is_confirmed_by_name() {
+    let own = pinned();
+    let mut live = applied();
+    let c = live.iter_mut().find(|c| c.deployment == own.name).unwrap();
+    c.labels
+        .insert(LABEL_SPEC_HASH.into(), "of another content".into());
+    let f = Fake::with(live);
+    let (_, out, _) = run("plan", "transcribe-pages", &[], &f, true).await;
+    let way = format!("--stop-first {}", own.name);
+    assert!(
+        out.contains("its port is pinned") && out.contains(&way),
+        "{out}"
+    );
+    let (code, out, _) = apply(&["--force-leases"], &f).await;
+    assert_eq!(code, 1, "{out}");
+    assert!(f.calls().is_empty(), "{:?}", f.calls());
+    // a name for which it says nothing is a mistake
+    let other = unpinned().name.to_string();
+    let (code, _, err) = apply(&["--force-leases", "--stop-first", &other], &f).await;
+    assert_eq!(code, 1);
+    assert!(
+        err.contains("nothing was changed") && f.calls().is_empty(),
+        "{err}"
+    );
+    let first = ["--force-leases", "--stop-first", own.name.as_ref()];
+    let (code, out, err) = apply(&first, &f).await;
+    assert_eq!(code, 0, "{out}{err}");
+    let calls = [
+        format!("stop c-{}", own.name),
+        format!("start archaic-deploy-{}", own.name),
+    ];
+    assert_eq!(f.calls(), calls);
 }

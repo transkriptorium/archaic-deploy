@@ -7,8 +7,7 @@ use std::path::{Component, Path};
 use crate::{
     ConfigError, ContainerState, Deployment, DeploymentName, FleetFile, GpuFraction, HostName,
     Live, MaxModelLen, ModelId, Mount, Placement, PolicyKind, Port, ServiceKind, ServiceSettings,
-    Settings, VllmEntry, VllmSettings, Wanted, WantedEntry, container_spec, spec_hash,
-    validate_deployment,
+    Settings, VllmEntry, VllmSettings, Wanted, WantedEntry, hash_of, validate_deployment,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -226,7 +225,7 @@ fn port_for(
     // with its port of now, its hash is that of the same content
     let same = |l: &&Live| {
         let d = port(l).and_then(|p| deployment_at(w, fleet, c, p));
-        let hash = d.and_then(|d| spec_hash(&container_spec(&d, None).ok()?).ok());
+        let hash = d.and_then(|d| hash_of(&d).ok());
         l.deployment == w.name && hash.is_some() && l.spec_hash == hash
     };
     let own = here().find(same).and_then(port);
@@ -345,7 +344,7 @@ pub fn current_from_live(wanted: &[Wanted], fleet: &FleetFile, live: &[Live]) ->
                     },
                     policy: w.policy.clone(),
                 };
-                let h = spec_hash(&container_spec(&d, None).ok()?).ok()?;
+                let h = hash_of(&d).ok()?;
                 (h == hash).then_some(d)
             });
             if let Some(d) = found {

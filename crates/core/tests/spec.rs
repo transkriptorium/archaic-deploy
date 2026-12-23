@@ -85,7 +85,8 @@ fn publish_uses_bind_and_port() {
 #[test]
 fn label_and_name() {
     let s = cs(&dep("vllm", VLLM));
-    assert_eq!(s.name, "archaic-deploy-d");
+    assert_eq!(&s.name[..17], "archaic-deploy-d-");
+    assert_eq!(s.name.len(), 17 + DIGITS);
     assert_eq!(s.labels[LABEL_DEPLOYMENT], "d");
 }
 
@@ -213,4 +214,36 @@ fn spec_hash_unchanged_for_gpu_specs() {
     );
     // the field is absent from the wire body unless set
     assert!(!serde_json::to_string(&s).unwrap().contains("cpu_only"));
+}
+
+/// The same content has the same container name, so nothing is replaced without need. Any other can run beside it.
+#[test]
+fn a_containers_name_ends_in_digits_of_what_runs() {
+    let d = dep("vllm", VLLM);
+    let name = |d: &Deployment| cs(d).name;
+    let own = name(&d);
+    let mut other_port = d.clone();
+    other_port.placement.port = Port::try_new(8301).unwrap();
+    assert_eq!(name(&other_port), own);
+    let mut changes = vec![d.clone(), d.clone(), d.clone()];
+    changes[0].image = ImageRef::try_new("v/v:2").unwrap();
+    changes[1].placement.gpu = 0;
+    changes[2] = dep("vllm", &VLLM.replace("49152", "49153"));
+    let mut names: Vec<_> = changes.iter().map(name).collect();
+    names.push(own.clone());
+    names.sort();
+    names.dedup();
+    assert_eq!(names.len(), 4, "{names:?}");
+    // whose it is can be told from the name, with the digits and, of a time before them, without
+    assert_eq!(deployment_in(&own, "d"), Some("d"));
+    assert_eq!(deployment_in("archaic-deploy-d", "d"), Some("d"));
+    for n in [
+        "archaic-deploy-d-x",
+        "archaic-deploy-d-0-1234abcd",
+        "archaic-deploy-dd",
+        "d",
+        "archaic-deploy-d-1234ABCD",
+    ] {
+        assert_eq!(deployment_in(n, "d"), None, "{n}");
+    }
 }

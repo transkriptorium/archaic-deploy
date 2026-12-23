@@ -100,6 +100,7 @@ fn opts() -> ApplyOpts {
         allow_moves: false,
         force_leases: false,
         proceed_without: Default::default(),
+        stop_first: Default::default(),
         looked_after: Default::default(),
         wait: Duration::from_secs(5),
         poll: Duration::from_millis(1),
@@ -114,13 +115,18 @@ async fn run(
 ) -> (Result<ApplySummary, String>, Vec<StepOutcome>) {
     let plan = make_plan(F, &r.p, live, Some(&leases), &BTreeMap::new()).unwrap();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    // what goes beside the old one has tests of its own
+    let o = ApplyOpts {
+        stop_first: r.file.deployments.iter().map(|d| d.name.clone()).collect(),
+        ..opts()
+    };
     let res = apply_items(
         &plan,
         &r.file,
         live,
         &r.hosts,
         r.probe.clone(),
-        &opts(),
+        &o,
         &move || {
             let l = late.clone();
             Box::pin(async move { Ok(l) })
@@ -227,6 +233,7 @@ async fn a_start_does_not_wait_for_what_is_kept_when_it_stops_nothing() {
             container: None,
             leases: Some(0),
             reason: String::new(),
+            interrupts: None,
         }],
         budgets: vec![],
         foreign: vec![],
@@ -294,6 +301,7 @@ async fn of_two_moves_only_the_one_whose_target_still_lives_stops_its_source() {
                 container: Some(id),
                 leases: Some(0),
                 reason: String::new(),
+                interrupts: None,
             });
         }
         let old = DeploymentName::try_new("old-0").unwrap();
@@ -311,6 +319,7 @@ async fn of_two_moves_only_the_one_whose_target_still_lives_stops_its_source() {
             container: Some(ContainerId("c-old".into())),
             leases: Some(0),
             reason: String::new(),
+            interrupts: None,
         });
         let plan = Plan {
             fleet: F.into(),
@@ -401,6 +410,7 @@ async fn a_dead_on_demand_service_holds_up_only_what_has_its_name() {
                 container: Some(live.id.clone()),
                 leases: Some(0),
                 reason: String::new(),
+                interrupts: None,
             }],
             budgets: vec![],
             foreign: vec![],
@@ -463,6 +473,7 @@ async fn a_moves_target_is_asked_more_than_once() {
             container: Some(live.id.clone()),
             leases: Some(0),
             reason: String::new(),
+            interrupts: None,
         }],
         budgets: vec![],
         foreign: vec![],

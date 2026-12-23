@@ -16,14 +16,22 @@ pub const CONTAINER_PORT: u16 = 8000;
 /// So many digits of its content end a container's name.
 pub const DIGITS: usize = 8;
 
+pub fn is_digits(d: &str) -> bool {
+    d.len() == DIGITS && d.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// The deployment in the name of a container of ours, with the digits of its content or, of an earlier time, without.
 pub fn deployment_in<'a>(container: &'a str, deployment: &str) -> Option<&'a str> {
     let rest = container.strip_prefix("archaic-deploy-")?;
     let own = rest.get(..deployment.len()).filter(|n| *n == deployment)?;
-    let digits =
-        |d: &str| d.len() == DIGITS && d.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
     let end = &rest[deployment.len()..];
-    (end.is_empty() || end.strip_prefix('-').is_some_and(digits)).then_some(own)
+    (end.is_empty() || end.strip_prefix('-').is_some_and(is_digits)).then_some(own)
+}
+
+/// What decides whether a container of `d` must be replaced, as its label has it.
+pub fn hash_of(d: &Deployment) -> Result<String, serde_json::Error> {
+    let mut spec = container_spec(d, None)?;
+    Ok(spec.labels.remove(LABEL_SPEC_HASH).unwrap_or_default())
 }
 
 /// Of the containers of `d` in this fleet: the one with its content, or else any. Two run side by side while one replaces the
@@ -33,7 +41,7 @@ pub fn own_container<'a>(
     d: &Deployment,
     fleet: Option<&String>,
 ) -> Option<&'a ManagedContainer> {
-    let hash = container_spec(d, None).ok()?.labels.remove(LABEL_SPEC_HASH);
+    let hash = hash_of(d).ok();
     all.iter()
         .filter(|c| c.deployment == d.name && c.labels.get(LABEL_FLEET) == fleet)
         .max_by_key(|c| c.labels.get(LABEL_SPEC_HASH) == hash.as_ref())
@@ -146,7 +154,13 @@ pub fn container_spec(
         publish: spec.publish.map(|(ip, _, to)| (ip, 0, to)),
         ..spec.clone()
     })?;
-    spec.name = format!("{}-{}", spec.name, &content[..DIGITS]);
+    let digits = &content[..DIGITS];
+    spec.name = format!("{}-{digits}", spec.name);
+    for m in spec.mounts.iter_mut().filter(|m| m.scratch) {
+        m.host_path = format!("{}/{digits}", m.host_path.trim_end_matches('/'));
+        // done: an agent of before does not know the word
+        m.scratch = false;
+    }
     spec.labels.insert(LABEL_SPEC_HASH.to_string(), hash);
     if let Some(f) = fleet {
         spec.labels.insert(LABEL_FLEET.to_string(), f.to_string());

@@ -51,9 +51,10 @@ impl FakeHost {
 impl ContainerRuntime for FakeHost {
     async fn start(&self, spec: &ContainerSpec) -> Result<ContainerId, HostError> {
         let mut g = self.0.lock().unwrap();
-        g.calls.push(format!("start {}", spec.name));
-        g.next += 1;
         let dep = &spec.labels[LABEL_DEPLOYMENT];
+        // without the digits of its content: most tests are not about them
+        g.calls.push(format!("start archaic-deploy-{dep}"));
+        g.next += 1;
         let id = ContainerId(format!("c-{dep}-{}", g.next));
         g.containers.retain(|c| c.name != spec.name);
         g.containers.push(ManagedContainer {

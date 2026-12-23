@@ -162,7 +162,7 @@ async fn wrong_model_fails_fast_and_stops_the_container() {
     assert_eq!(st.state, State::Failed);
     let why = st.last_failure.unwrap();
     // a log can hold secrets, and a reason goes into answers and records: only the way to the log is told
-    let way = "its log is gone with it; `docker logs -f archaic-deploy-qwen` shows it during the next start";
+    let way = "its log is gone with it; `docker logs -f archaic-deploy-qwen-";
     assert!(why.contains("other/model") && why.contains(way), "{why}");
     assert!(!why.contains("abc123"), "{why}");
     assert!(r.host.calls().contains(&"stop c-qwen".to_string()));
@@ -232,7 +232,7 @@ async fn exited_container_reason_has_the_exit_code() {
         .set_container_state("c-qwen", ContainerState::Exited { code: 137 });
     r.mgr.reconcile().await;
     let why = r.mgr.status(&n("qwen")).unwrap().last_failure.unwrap();
-    let way = "`docker logs archaic-deploy-qwen` shows its log";
+    let way = "`docker logs archaic-deploy-qwen-";
     assert!(why.contains("137") && why.contains(way), "{why}");
     assert!(!why.contains("abc123"), "{why}");
 }

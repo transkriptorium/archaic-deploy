@@ -132,6 +132,7 @@ async fn images_really_are_pulled_by_digest() {
             container: None,
             leases: None,
             reason: String::new(),
+            interrupts: None,
         }],
         deployments: vec![d],
         allow_moves: false,

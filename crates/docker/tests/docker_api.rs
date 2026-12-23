@@ -152,11 +152,13 @@ fn spec() -> ContainerSpec {
                 host_path: "/m".into(),
                 container_path: "/models".into(),
                 read_only: true,
+                scratch: false,
             },
             Mount {
                 host_path: "/w".into(),
                 container_path: "/work".into(),
                 read_only: false,
+                scratch: false,
             },
         ],
     }

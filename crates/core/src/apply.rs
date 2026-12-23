@@ -12,9 +12,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Action, Catalogue, ContainerState, Deployment, DeploymentName, DeploymentsFile, Expect,
-    FleetFile, GpuInfo, Host, HostName, LABEL_FLEET, Live, ManagedContainer, Manager, Placed, Plan,
-    PlanItem, PolicyKind, Probe, Readiness, RecipeReqs, State, Status, SystemClock, Timing, Wanted,
-    check_fit, container_spec, current_from_live, derive, evaluate, place_beside, requested_mib,
+    FleetFile, GpuInfo, Host, HostName, Interrupts, Live, Manager, Placed, Plan, PlanItem,
+    PolicyKind, Probe, Readiness, RecipeReqs, State, Status, SystemClock, Timing, Wanted,
+    check_fit, container_spec, current_from_live, derive, evaluate, own_container, place_beside,
+    requested_mib,
 };
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -511,11 +512,12 @@ async fn start_dead(
         }
         // as it is now: it may have come back since the plan was made
         let now = host.list_managed().await.unwrap_or_default();
-        let own = |all| own_container(all, d, Some(&plan.fleet));
-        let Some((id, code)) = own(&now).and_then(|c| match c.state {
-            ContainerState::Exited { code } => Some((&c.id, code)),
-            _ => None,
-        }) else {
+        let Some((id, code)) =
+            own_container(&now, d, Some(&plan.fleet)).and_then(|c| match c.state {
+                ContainerState::Exited { code } => Some((&c.id, code)),
+                _ => None,
+            })
+        else {
             continue;
         };
         let mut failed = None;
@@ -537,7 +539,7 @@ async fn start_dead(
                 let mut theirs = false;
                 for _ in 0..5 {
                     let now = host.list_managed().await.unwrap_or_default();
-                    let c = own(&now);
+                    let c = own_container(&now, d, Some(&plan.fleet));
                     theirs = c.is_some_and(|c| c.state == ContainerState::Running);
                     if theirs || c.is_none_or(|c| c.id == *id) {
                         break;

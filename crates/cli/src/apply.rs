@@ -168,7 +168,7 @@ pub(crate) async fn apply(c: Computed, probe: Probe, o: &Opts<'_>, out: &mut dyn
                 .deployments
                 .iter()
                 .find(|d| d.name == *n)
-                .and_then(|d| container_spec(d, None).ok())
+                .and_then(|d| archaic_deploy_core::container_spec(d, None).ok())
                 .map_or(n.to_string(), |s| s.name)
         )
     };

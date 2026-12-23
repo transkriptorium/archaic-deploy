@@ -1,0 +1,5 @@
+# Over reg-test.yaml: pero writes only to folders that are worth nothing afterwards.
+services:
+  pero:
+    mounts:
+      - {host_path: "/srv/scratch/{deployment}", container_path: /srv/data, read_only: false, scratch: true}

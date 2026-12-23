@@ -190,11 +190,6 @@ impl Entry {
     }
 }
 
-/// The hash `launch` puts on the container of `d`.
-fn hash_of(d: &Deployment) -> Option<String> {
-    container_spec(d, None).ok()?.labels.remove(LABEL_SPEC_HASH)
-}
-
 #[derive(Default)]
 struct Inner {
     entries: BTreeMap<DeploymentName, Entry>,
@@ -480,7 +475,7 @@ impl Manager {
                 let g = self.lock();
                 found.sort_by_key(|c| {
                     let e = g.entries.get(&c.deployment);
-                    let hash = e.and_then(|e| hash_of(&e.d));
+                    let hash = e.and_then(|e| hash_of(&e.d).ok());
                     hash.is_none() || c.labels.get(LABEL_SPEC_HASH) != hash.as_ref()
                 });
             }
@@ -500,7 +495,7 @@ impl Manager {
                     && (!by_hash
                         || c.labels
                             .get(LABEL_SPEC_HASH)
-                            .is_none_or(|h| hash_of(&e.d).as_ref() == Some(h)))
+                            .is_none_or(|h| hash_of(&e.d).ok().as_ref() == Some(h)))
                 {
                     e.take(&c, self.started(&c), now);
                 }
@@ -741,7 +736,7 @@ impl Manager {
                 }
                 None => continue,
             };
-            let hash = hash_of(d);
+            let hash = hash_of(d).ok();
             let runs = found
                 .iter()
                 .filter(|c| c.deployment == d.name && c.state == ContainerState::Running)
@@ -807,6 +802,21 @@ impl Manager {
         e.into()
     }
 
+    /// Before a start: another container of the deployment that has ended goes, and one that runs too, as this one takes its place
+    /// and its port. On a node, and in an apply, one that runs stays: what may run side by side is decided there.
+    async fn clear(&self, host: &dyn Host, spec: &ContainerSpec) {
+        for c in host.list_managed().await.unwrap_or_default() {
+            let own = spec.labels.get(LABEL_DEPLOYMENT).map(String::as_str)
+                == Some(c.deployment.as_ref())
+                && c.labels.get(LABEL_FLEET) == spec.labels.get(LABEL_FLEET);
+            let runs = c.state == ContainerState::Running;
+            if own && c.name != spec.name && !(runs && self.by_hash()) {
+                // if it cannot be stopped, the start says what is in the way
+                let _ = host.stop(&c.id).await;
+            }
+        }
+    }
+
     async fn launch_pending(
         &self,
         name: &DeploymentName,
@@ -832,6 +842,7 @@ impl Manager {
         if let Some(o) = &self.owner {
             spec.labels.insert(LABEL_STARTED_BY.into(), o.clone());
         }
+        self.clear(host.as_ref(), &spec).await;
         let id = host
             .start(&spec)
             .await

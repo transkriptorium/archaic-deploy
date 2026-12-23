@@ -153,6 +153,10 @@ pub struct Mount {
     pub container_path: String,
     #[serde(default = "default_true")]
     pub read_only: bool,
+    /// Nothing in it is worth keeping: each container gets an empty folder of its own below it, called by its digits, and the
+    /// folder goes with the container. So two containers of the service can run side by side.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scratch: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

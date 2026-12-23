@@ -64,11 +64,13 @@ fn good() -> ContainerSpec {
                 host_path: ro("m1").to_string_lossy().into_owned(),
                 container_path: "/models".into(),
                 read_only: true,
+                scratch: false,
             },
             Mount {
                 host_path: rw("qwen").to_string_lossy().into_owned(),
                 container_path: "/work".into(),
                 read_only: false,
+                scratch: false,
             },
         ],
     }
@@ -214,6 +216,7 @@ async fn a_symlink_swap_or_a_mount_under_a_writable_dir_is_refused() {
         host_path: rw("qwen").to_string_lossy().into_owned(),
         container_path: "/work".into(),
         read_only: false,
+        scratch: false,
     });
     host.start(&first).await.unwrap();
     fake.calls.lock().unwrap().clear();
@@ -229,6 +232,7 @@ async fn a_symlink_swap_or_a_mount_under_a_writable_dir_is_refused() {
         host_path: rw("qwen/d/etc").to_string_lossy().into_owned(),
         container_path: "/x".into(),
         read_only: true,
+        scratch: false,
     }];
     assert!(
         host.start(&second).await.is_err(),
@@ -247,6 +251,7 @@ async fn a_symlink_swap_or_a_mount_under_a_writable_dir_is_refused() {
         host_path: rw("second").to_string_lossy().into_owned(),
         container_path: "/x".into(),
         read_only: false,
+        scratch: false,
     };
     assert!(
         host.start(&second).await.is_err(),
@@ -259,6 +264,7 @@ async fn a_symlink_swap_or_a_mount_under_a_writable_dir_is_refused() {
         host_path: ro("swap").to_string_lossy().into_owned(),
         container_path: "/x".into(),
         read_only: true,
+        scratch: false,
     };
     let swap = ro("swap");
     *fake.on_list.lock().unwrap() = Some(Box::new(move || {
@@ -377,7 +383,11 @@ async fn every_start_path_goes_through_the_policy() {
 
     // The same path with a pinned image does reach the runtime.
     mgr.start(&n("fine")).await.unwrap();
-    assert_eq!(*fake.calls.lock().unwrap(), ["start archaic-deploy-fine"]);
+    let calls = fake.calls.lock().unwrap().clone();
+    assert!(
+        matches!(&calls[..], [c] if c.starts_with("start archaic-deploy-fine-")),
+        "{calls:?}"
+    );
 }
 
 #[test]
@@ -410,6 +420,7 @@ async fn a_refused_start_leaves_no_writable_dir_behind() {
         host_path: rw(dep).to_string_lossy().into_owned(),
         container_path: "/work".into(),
         read_only: false,
+        scratch: false,
     };
     // Refused by a later mount, after the writable one was made.
     let mut s = good();
@@ -421,6 +432,7 @@ async fn a_refused_start_leaves_no_writable_dir_behind() {
             host_path: ro("link").to_string_lossy().into_owned(),
             container_path: "/etc2".into(),
             read_only: true,
+            scratch: false,
         },
     ];
     assert!(host.start(&s).await.is_err());

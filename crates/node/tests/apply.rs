@@ -78,6 +78,7 @@ fn item(d: &str, action: Action, container: Option<&str>) -> PlanItem {
         container: container.map(|c| ContainerId(c.into())),
         leases: Some(0),
         reason: String::new(),
+        interrupts: None,
     }
 }
 
@@ -635,6 +636,7 @@ async fn whole_desired_set_is_refused_if_one_spec_fails_policy() {
         host_path: r.rw.join("good").to_string_lossy().into_owned(),
         container_path: "/work".into(),
         read_only: false,
+        scratch: false,
     });
     let mut bad = dep("bad", 8301, false);
     bad.image = archaic_deploy_core::ImageRef::try_new("reg.test/archaic/deploy-kraken:1").unwrap();
