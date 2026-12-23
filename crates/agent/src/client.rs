@@ -3,8 +3,9 @@
 use std::time::Duration;
 
 use archaic_deploy_core::{
-    ContainerId, ContainerRuntime, ContainerSpec, ContainerState, GpuInfo, GpuSource, HealthReport,
-    HostError, ManagedContainer, ModelEntry, Observed, Probe, ServiceKind,
+    ContainerId, ContainerRuntime, ContainerSpec, ContainerState, DeploymentName, GpuInfo,
+    GpuSource, HealthReport, HostError, ManagedContainer, ModelEntry, Observed, Probe, ServiceKind,
+    VERSION_HEADER,
 };
 use async_trait::async_trait;
 use reqwest::{Client, Method, StatusCode};
@@ -165,6 +166,24 @@ impl ContainerRuntime for AgentClient {
         Ok(self
             .json(Method::GET, "v1/containers", None::<&()>, SHORT)
             .await?)
+    }
+    /// One of 0.5.0 cannot be asked, and takes the digits at the end of a container's name for a part of the deployment's name,
+    /// which has a limit.
+    async fn takes(&self, spec: &ContainerSpec) -> Result<(), HostError> {
+        let r = self.send(Method::GET, "v1/containers", None::<&()>, SHORT);
+        if r.await?.headers().contains_key(VERSION_HEADER) {
+            self.send(Method::POST, "v1/takes", Some(spec), SHORT)
+                .await?;
+            return Ok(());
+        }
+        let name = spec.name.strip_prefix("archaic-deploy-");
+        if name.is_none_or(|n| DeploymentName::try_new(n).is_ok()) {
+            return Ok(());
+        }
+        Err(HostError::Refused(format!(
+            "its agent is of a version that takes no container name as long as {}: update the agent",
+            spec.name
+        )))
     }
     /// Deliberately nothing: the agent host pulls its own images (`docker run` does), and its API has no pull.
     async fn pull(&self, _image: &str) -> Result<(), HostError> {

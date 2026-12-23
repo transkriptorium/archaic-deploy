@@ -278,19 +278,19 @@ fn a_service_is_deployed_by_its_name() {
     let mut cat = real_catalogue();
     cat.services.extend(
         Catalogue::from_yaml(&format!(
-            "services:\n  glue-scale-9-9-9:\n    image: \"reg.test/archaic/glue@{LAYOUT_DIGEST}\"\n    gpu_memory_mib: 0\n    replicas: 2\n"
+            "services:\n  scale-9-9-9:\n    image: \"reg.test/archaic/scale@{LAYOUT_DIGEST}\"\n    gpu_memory_mib: 0\n    replicas: 2\n"
         ))
         .unwrap()
         .services,
     );
     let r = RecipeReqs::from_json(
-        r#"{"recipe":"a","models":{},"services":{"glue-scale-9-9-9":{"concurrency":1}}}"#,
+        r#"{"recipe":"a","models":{},"services":{"scale-9-9-9":{"concurrency":1}}}"#,
     )
     .unwrap();
     let all = derive(std::slice::from_ref(&r), &cat, &fleet("")).unwrap();
     let names: Vec<&str> = all.iter().map(|w| w.name.as_ref()).collect();
-    assert_eq!(names, ["glue-scale-9-9-9-0", "glue-scale-9-9-9-1"]);
-    let f = fleet("pins:\n  - {service: glue-scale-9-9-9, host: gpu1, replica: 1, port: 8400}\n");
+    assert_eq!(names, ["scale-9-9-9-0", "scale-9-9-9-1"]);
+    let f = fleet("pins:\n  - {service: scale-9-9-9, host: gpu1, replica: 1, port: 8400}\n");
     let mut placed = place(
         &derive(std::slice::from_ref(&r), &cat, &f).unwrap(),
         &f,
@@ -301,12 +301,12 @@ fn a_service_is_deployed_by_its_name() {
     assert_eq!(d.placement.port, Port::try_new(8400).unwrap());
     // on the wire and in files it is the plain name, as those that are known
     let v = serde_json::to_value(&d).unwrap();
-    assert_eq!(v["service"], "glue-scale-9-9-9");
+    assert_eq!(v["service"], "scale-9-9-9");
     assert_eq!(serde_json::from_value::<Deployment>(v).unwrap(), d);
     // one that nobody describes, and a slip in the hosts file
     let e = derive(&[r], &real_catalogue(), &fleet("")).unwrap_err();
     assert!(
-        matches!(&e, DeriveError::UnknownService(s) if s == "glue-scale-9-9-9"),
+        matches!(&e, DeriveError::UnknownService(s) if s == "scale-9-9-9"),
         "{e}"
     );
     let e = derive(
@@ -365,4 +365,42 @@ fn a_services_name_has_one_form() {
         .parse::<ServiceKind>()
         .unwrap_err();
     assert!(!e.0.contains('\u{1b}') && e.0.len() == 80, "{e:?}");
+}
+
+#[test]
+fn a_slip_in_a_name_is_said_with_the_nearest_known_one() {
+    for (slip, known) in [
+        ("perro", "pero"),
+        ("peor", "pero"),
+        ("tater", "tatr"),
+        ("krakn", "kraken"),
+    ] {
+        assert_eq!(near(slip), Some(known), "{slip}");
+        let e = DeriveError::UnknownService(slip.into()).to_string();
+        assert!(e.ends_with(&format!("did you mean {known}?")), "{e}");
+    }
+    for own in ["lines", "glue-scale-9-9-9", "pero", "x"] {
+        assert_eq!(near(own), None, "{own}");
+    }
+    let file = |s: &str| {
+        let d = serde_json::json!({"hosts": {"h": {"kind": "local"}}, "deployments": [{
+            "name": "a", "service": s, "image": "reg.test/x:1", "settings": {"gpu_memory_mib": 0},
+            "placement": {"host": "h", "gpu": 0, "port": 8300, "bind": "127.0.0.1"}, "policy": "always_on"}]});
+        DeploymentsFile::from_yaml(&d.to_string()).unwrap().slips()
+    };
+    assert!(
+        matches!(&file("perro")[..], [w] if w.contains("was pero meant?")),
+        "{:?}",
+        file("perro")
+    );
+    assert!(file("lines").is_empty() && file("pero").is_empty());
+}
+
+/// 58 characters, a dash and five digits are one too many.
+#[test]
+fn a_name_that_gets_too_long_is_an_error() {
+    let s: ServiceKind = "a".repeat(MAX_SERVICE_NAME).parse().unwrap();
+    assert!(deployment_name(&s, None, 9999).is_ok());
+    let e = deployment_name(&s, None, 10_000).unwrap_err();
+    assert!(matches!(e, DeriveError::NameTooLong(_)), "{e}");
 }

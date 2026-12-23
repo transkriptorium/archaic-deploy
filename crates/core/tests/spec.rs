@@ -85,7 +85,8 @@ fn publish_uses_bind_and_port() {
 #[test]
 fn label_and_name() {
     let s = cs(&dep("vllm", VLLM));
-    assert_eq!(s.name, "archaic-deploy-d");
+    assert_eq!(&s.name[..17], "archaic-deploy-d-");
+    assert_eq!(s.name.len(), 17 + DIGITS);
     assert_eq!(s.labels[LABEL_DEPLOYMENT], "d");
 }
 
@@ -214,4 +215,119 @@ fn spec_hash_unchanged_for_gpu_specs() {
     );
     // the field is absent from the wire body unless set
     assert!(!serde_json::to_string(&s).unwrap().contains("cpu_only"));
+}
+
+/// The same content has the same container name, so nothing is replaced without need. Any other can run beside it.
+#[test]
+fn a_containers_name_ends_in_digits_of_what_runs() {
+    let d = dep("vllm", VLLM);
+    let name = |d: &Deployment| cs(d).name;
+    let own = name(&d);
+    let mut other_port = d.clone();
+    other_port.placement.port = Port::try_new(8301).unwrap();
+    assert_eq!(name(&other_port), own);
+    let mut changes = [d.clone(), d.clone(), d.clone()];
+    changes[0].image = ImageRef::try_new("v/v:2").unwrap();
+    changes[1].placement.gpu = 0;
+    changes[2] = dep("vllm", &VLLM.replace("49152", "49153"));
+    let mut names: Vec<_> = changes.iter().map(name).collect();
+    names.push(own.clone());
+    names.sort();
+    names.dedup();
+    assert_eq!(names.len(), 4, "{names:?}");
+    // whose it is can be told from the name, with the digits and, of a time before them, without
+    assert_eq!(deployment_in(&own, "d"), Some("d"));
+    assert_eq!(deployment_in("archaic-deploy-d", "d"), Some("d"));
+    for n in [
+        "archaic-deploy-d-x",
+        "archaic-deploy-d-0-1234abcd",
+        "archaic-deploy-dd",
+        "d",
+        "archaic-deploy-d-1234ABCD",
+    ] {
+        assert_eq!(deployment_in(n, "d"), None, "{n}");
+    }
+}
+
+#[test]
+fn a_scratch_folder_is_the_containers_own() {
+    let one = |v: &str| {
+        let mounts = format!(
+            "mounts: [{{host_path: /w/d/, container_path: /w, read_only: false, scratch: true}}], env: {{V: \"{v}\"}}, limit_mm"
+        );
+        cs(&dep("vllm", &VLLM.replace("limit_mm", &mounts)))
+    };
+    let (a, b) = (one("1"), one("2"));
+    let digits = |s: &ContainerSpec| s.name.rsplit('-').next().unwrap().to_owned();
+    assert_eq!(a.mounts[0].host_path, format!("/w/d/{}", digits(&a)));
+    assert_ne!(a.mounts[0].host_path, b.mounts[0].host_path);
+    // an agent of before does not know the word, and need not
+    assert!(!serde_json::to_string(&a).unwrap().contains("scratch"));
+    // the same content has the same folder and the same hash, which its label has
+    assert_eq!(one("1"), a);
+}
+
+/// While one replaces the other both are there, in any order.
+#[test]
+fn of_two_containers_a_deployments_own_is_the_one_with_its_content() {
+    let d = dep("vllm", VLLM);
+    let c = |id: &str, hash: &str, fleet: Option<&str>| {
+        let mut labels =
+            std::collections::BTreeMap::from([(LABEL_SPEC_HASH.to_string(), hash.to_string())]);
+        labels.extend(fleet.map(|f| (LABEL_FLEET.to_string(), f.to_string())));
+        ManagedContainer {
+            name: String::new(),
+            id: ContainerId(id.into()),
+            deployment: d.name.clone(),
+            state: ContainerState::Running,
+            labels,
+            image: String::new(),
+            port: None,
+            port_ip: None,
+            address: None,
+        }
+    };
+    let hash = hash_of(&d).unwrap();
+    let f = "f".to_string();
+    let (new, old) = (
+        c("new", &hash, Some("f")),
+        c("old", "of another content", Some("f")),
+    );
+    let theirs = c("theirs", &hash, None);
+    for all in [
+        [theirs.clone(), new.clone(), old.clone()],
+        [old.clone(), new.clone(), theirs.clone()],
+    ] {
+        assert_eq!(own_container(&all, &d, Some(&f)), Some(&new));
+    }
+    // it is still that deployment's when there is no better
+    assert_eq!(
+        own_container(&[theirs, old.clone()], &d, Some(&f)),
+        Some(&old)
+    );
+}
+
+/// A dead one of a version before the digits has the same content under another name.
+#[test]
+fn of_two_alike_a_deployments_own_is_the_one_that_runs() {
+    let d = dep("vllm", VLLM);
+    let s = container_spec(&d, None).unwrap();
+    let c = |id: &str, state| ManagedContainer {
+        name: String::new(),
+        id: ContainerId(id.into()),
+        deployment: d.name.clone(),
+        state,
+        labels: s.labels.clone(),
+        image: String::new(),
+        port: None,
+        port_ip: None,
+        address: None,
+    };
+    let (good, dead) = (
+        c("good", ContainerState::Running),
+        c("dead", ContainerState::Exited { code: 1 }),
+    );
+    for all in [[good.clone(), dead.clone()], [dead, good]] {
+        assert_eq!(own_container(&all, &d, None).unwrap().id.0, "good");
+    }
 }

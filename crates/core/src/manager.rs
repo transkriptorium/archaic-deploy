@@ -190,11 +190,6 @@ impl Entry {
     }
 }
 
-/// The hash `launch` puts on the container of `d`.
-fn hash_of(d: &Deployment) -> Option<String> {
-    container_spec(d, None).ok()?.labels.remove(LABEL_SPEC_HASH)
-}
-
 #[derive(Default)]
 struct Inner {
     entries: BTreeMap<DeploymentName, Entry>,
@@ -254,6 +249,8 @@ pub struct Manager {
     launch_policy: std::sync::atomic::AtomicBool,
     /// Adopt only a container whose spec-hash label matches its declaration (the node).
     adopt_by_hash: std::sync::atomic::AtomicBool,
+    /// See `set_beside`.
+    beside: std::sync::atomic::AtomicBool,
     source: Mutex<Option<Arc<Source>>>,
     held: Mutex<Held>,
     owner: Option<String>,
@@ -279,6 +276,7 @@ impl Manager {
             generations: std::sync::atomic::AtomicU64::new(0),
             launch_policy: true.into(),
             adopt_by_hash: false.into(),
+            beside: false.into(),
             source: Mutex::default(),
             held: Mutex::new(Ok(BTreeSet::new())),
             owner: None,
@@ -297,6 +295,12 @@ impl Manager {
     pub fn set_adopt_by_hash(&self, on: bool) {
         self.adopt_by_hash
             .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// With `true`, for an apply: no other container of a deployment is stopped to make room for its start, as it may be the one
+    /// that does the work.
+    pub fn set_beside(&self, on: bool) {
+        self.beside.store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Where a declaration of the file is read again before its container is started or taken over, so that a
@@ -474,6 +478,16 @@ impl Manager {
                     continue;
                 }
             };
+            // of two of one deployment the one with its content
+            let mut found = found;
+            {
+                let g = self.lock();
+                found.sort_by_key(|c| {
+                    let e = g.entries.get(&c.deployment);
+                    let hash = e.and_then(|e| hash_of(&e.d).ok());
+                    hash.is_none() || c.labels.get(LABEL_SPEC_HASH) != hash.as_ref()
+                });
+            }
             for c in found {
                 if c.state != ContainerState::Running {
                     continue;
@@ -490,7 +504,7 @@ impl Manager {
                     && (!by_hash
                         || c.labels
                             .get(LABEL_SPEC_HASH)
-                            .is_none_or(|h| hash_of(&e.d).as_ref() == Some(h)))
+                            .is_none_or(|h| hash_of(&e.d).ok().as_ref() == Some(h)))
                 {
                     e.take(&c, self.started(&c), now);
                 }
@@ -523,13 +537,14 @@ impl Manager {
         }
     }
 
-    /// Stops the container of `name` and forgets the deployment; refused while it is launching.
+    /// Stops the container of `name` and forgets the deployment; refused while it is launching. On a node it only forgets: what
+    /// stops there, a phase of a plan has stopped, and what still runs may be all that does the work.
     async fn retire(&self, name: &DeploymentName) -> Result<(), ManagerError> {
         let (host, cid) = self.with(name, |e| match e.launching {
             true => Err(ManagerError::BadState(name.clone(), e.state)),
             false => Ok((e.on.clone(), e.container.clone())),
         })??;
-        if let Some(id) = cid {
+        if let Some(id) = cid.filter(|_| !self.by_hash()) {
             self.host(&host)?.stop(&id).await?;
         }
         let mut g = self.lock();
@@ -731,9 +746,11 @@ impl Manager {
                 }
                 None => continue,
             };
+            let hash = hash_of(d).ok();
             let runs = found
                 .iter()
-                .find(|c| c.deployment == d.name && c.state == ContainerState::Running);
+                .filter(|c| c.deployment == d.name && c.state == ContainerState::Running)
+                .max_by_key(|c| c.labels.get(LABEL_SPEC_HASH) == hash.as_ref());
             if let Some(c) = runs {
                 // the one that failed is taken back only when it answers as declared
                 if had.as_ref() == Some(&c.id)
@@ -797,6 +814,25 @@ impl Manager {
         e.into()
     }
 
+    /// Before a start: another container of the deployment that has ended goes, and one that runs when `goes` says so.
+    async fn clear(
+        &self,
+        host: &dyn Host,
+        spec: &ContainerSpec,
+        goes: impl Fn(&ManagedContainer) -> bool,
+    ) {
+        for c in host.list_managed().await.unwrap_or_default() {
+            let own = spec.labels.get(LABEL_DEPLOYMENT).map(String::as_str)
+                == Some(c.deployment.as_ref())
+                && c.labels.get(LABEL_FLEET) == spec.labels.get(LABEL_FLEET);
+            let runs = c.state == ContainerState::Running;
+            if own && c.name != spec.name && (!runs || goes(&c)) {
+                // if it cannot be stopped, the start says what is in the way
+                let _ = host.stop(&c.id).await;
+            }
+        }
+    }
+
     async fn launch_pending(
         &self,
         name: &DeploymentName,
@@ -805,8 +841,24 @@ impl Manager {
         let host = self
             .host(&d.placement.host)
             .inspect_err(|e| self.record(name, e.to_string()))?;
-        let gpus = host.gpus().await.map_err(|e| self.host_failed(name, e))?;
-        let mib = match check_fit(d, &gpus) {
+        let fleet = self.fleet.lock().ok().and_then(|g| g.clone());
+        let mut spec = container_spec(d, fleet.as_deref())
+            .map_err(|e| self.host_failed(name, HostError::Other(e.to_string())))?;
+        if let Some(o) = &self.owner {
+            spec.labels.insert(LABEL_STARTED_BY.into(), o.clone());
+        }
+        let fits = async || {
+            let gpus = host.gpus().await.map_err(|e| self.host_failed(name, e))?;
+            Ok::<_, ManagerError>(check_fit(d, &gpus))
+        };
+        let mut fit = fits().await?;
+        // a new one that never got ready may still have the room of the one that a node has to bring back
+        if fit.is_err() && self.by_hash() && !self.beside.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            self.clear(host.as_ref(), &spec, |_| true).await;
+            fit = fits().await?;
+        }
+        let mib = match fit {
             Ok(m) => m,
             Err(fe) => {
                 self.with(name, |e| {
@@ -816,12 +868,18 @@ impl Manager {
                 return Err(ManagerError::Fit(fe));
             }
         };
-        let fleet = self.fleet.lock().ok().and_then(|g| g.clone());
-        let mut spec = container_spec(d, fleet.as_deref())
-            .map_err(|e| self.host_failed(name, HostError::Other(e.to_string())))?;
-        if let Some(o) = &self.owner {
-            spec.labels.insert(LABEL_STARTED_BY.into(), o.clone());
-        }
+        // This one takes its place. An apply decides itself what runs side by side. A node that died in the middle of a change
+        // finds what was left, and two never run that have one port or write to one folder.
+        let apply = self.beside.load(std::sync::atomic::Ordering::Relaxed);
+        let mounts = match &d.settings {
+            Settings::Vllm(s) => &s.mounts,
+            Settings::Service(s) => &s.mounts,
+        };
+        let writes = mounts.iter().any(|m| !m.read_only && !m.scratch);
+        let port = d.placement.port.into_inner();
+        let goes =
+            |c: &ManagedContainer| !self.by_hash() || !apply && (writes || c.port == Some(port));
+        self.clear(host.as_ref(), &spec, goes).await;
         let id = host
             .start(&spec)
             .await
@@ -1126,7 +1184,11 @@ impl Manager {
                 Err(e) => why = format!("{why} (stop failed: {e})"),
             }
         }
-        let own = format!("archaic-deploy-{name}");
+        let own = self.with(name, |e| container_spec(&e.d, None).map(|s| s.name));
+        let own = own
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_else(|| cid.0.clone());
         why += &match (stopped, left) {
             (true, _) => format!(
                 "; its log is gone with it; `docker logs -f {own}` shows it during the next start"

@@ -802,22 +802,49 @@ fn a_new_service_gets_no_port_that_a_running_container_still_has() {
     assert!(e.to_string().contains("still run"), "{e}");
 }
 
-/// Whatever else changes about it, its image too (`current` is empty then): another port would make a move of an update.
+/// The range is just as large as what runs: a change is planned all the same, on the port of the one it replaces.
 #[test]
-fn a_service_keeps_the_port_of_its_container() {
+fn a_change_in_a_full_range_takes_the_port_it_has() {
+    let f = cpu_fleet(true);
+    let w = svc_wanted(&f, "kraken", 0);
+    let mut all: Vec<_> = (8300..=8305)
+        .map(|p| on("cpu2", &format!("old-{p}"), p))
+        .collect();
+    all[3] = on("cpu2", "kraken-0", 8303);
+    let p = place_beside(&w, &f, &[], &all).unwrap();
+    assert_eq!(p.deployments[0].placement.port.into_inner(), 8303);
+    let plan = make_plan("f", &p, &all, None, &Default::default()).unwrap();
+    let it = plan
+        .items
+        .iter()
+        .find(|i| i.name.as_ref() == "kraken-0")
+        .unwrap();
+    assert_eq!(it.interrupts, Some(Interrupts::SamePort));
+}
+
+/// With the same content it is the same container. With another one it is to run beside the old one, so it needs a port of its own.
+#[test]
+fn a_service_keeps_the_port_of_its_container_and_a_change_gets_one_of_its_own() {
     let f = cpu_fleet(true);
     let w = svc_wanted(&f, "kraken", 0);
     let port = |live: &[Live]| {
         let p = place_beside(&w, &f, &[], live).unwrap();
         p.deployments[0].placement.port.into_inner()
     };
+    let mut d = place(&w, &f, &[]).unwrap().deployments.remove(0);
+    d.placement.port = Port::try_new(8304).unwrap();
     let mut own = on("cpu2", "kraken-0", 8304);
+    own.spec_hash = Some(spec_hash(&container_spec(&d, None).unwrap()).unwrap());
     assert_eq!(port(&[own.clone()]), 8304);
     own.state = ContainerState::Exited { code: 1 };
     assert_eq!(port(&[own]), 8304);
-    // outside of the range, or of another machine: a new one
-    assert_eq!(port(&[on("cpu2", "kraken-0", 9000)]), 8300);
-    assert_eq!(port(&[on("cpu1", "kraken-0", 8304)]), 8300);
+    // another content on the lowest port: the next one, or the same when nothing holds it any more
+    let mut old = on("cpu2", "kraken-0", 8300);
+    assert_eq!(port(&[old.clone()]), 8301);
+    old.state = ContainerState::Exited { code: 1 };
+    assert_eq!(port(&[old]), 8300);
+    // of another machine
+    assert_eq!(port(&[on("cpu1", "kraken-0", 8300)]), 8300);
 }
 
 /// A new name must not take the port of a wanted one that is dead right now: that one comes back to it.

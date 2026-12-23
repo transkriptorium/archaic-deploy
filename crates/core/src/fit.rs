@@ -10,6 +10,9 @@ pub struct GpuHolder {
     pub pid: Option<u32>,
     pub name: String,
     pub used_mib: u64,
+    /// The container it runs in, empty when in none; `None`: not known, as from an agent of before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

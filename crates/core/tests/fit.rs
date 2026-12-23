@@ -50,6 +50,7 @@ fn refuses_naming_the_holder() {
         pid: Some(4242),
         name: "python".into(),
         used_mib: 31000,
+        container: None,
     };
     let e = check_fit(&vllm(0.75, 0), &[gpu(24000, 9000, vec![h])]).unwrap_err();
     assert!(matches!(

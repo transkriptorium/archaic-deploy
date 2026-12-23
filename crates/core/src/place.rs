@@ -7,8 +7,7 @@ use std::path::{Component, Path};
 use crate::{
     ConfigError, ContainerState, Deployment, DeploymentName, FleetFile, GpuFraction, HostName,
     Live, MaxModelLen, ModelId, Mount, Placement, PolicyKind, Port, ServiceKind, ServiceSettings,
-    Settings, VllmEntry, VllmSettings, Wanted, WantedEntry, container_spec, spec_hash,
-    validate_deployment,
+    Settings, VllmEntry, VllmSettings, Wanted, WantedEntry, hash_of, validate_deployment,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -188,37 +187,75 @@ fn fits_error(cards: &[Card], w: &Wanted) -> PlaceError {
     }
 }
 
-/// The port `w` gets on `host`. One whose container is there keeps that one's, whether it runs or not and whatever else changes.
-/// A new name gets the lowest of the range that nothing placed has and no other container of this fleet: until it is ready the
-/// others keep running beside it, and one that is still wanted keeps its own.
+/// `w` as it would run there.
+fn deployment_at(w: &Wanted, fleet: &FleetFile, c: &Card, port: Port) -> Option<Deployment> {
+    Some(Deployment {
+        name: w.name.clone(),
+        service: w.service.clone(),
+        image: w.image.clone(),
+        settings: settings(w, c.total).ok()?,
+        placement: Placement {
+            host: c.host.clone(),
+            gpu: c.gpu,
+            port,
+            bind: fleet.hosts.get(&c.host)?.bind,
+            cpu_only: c.cpu,
+        },
+        policy: w.policy.clone(),
+    })
+}
+
+/// The port `w` gets on this card. One whose container is there with the same content keeps that one's, whether it runs or not.
+/// Any other gets the lowest of the range that nothing placed has and no other container of this fleet: until it is ready those
+/// keep running beside it, the one it replaces too, and one that is still wanted keeps its own. When there is none, it takes the
+/// port of the one it replaces, which then has to stop first.
 fn port_for(
     w: &Wanted,
     wanted: &[Wanted],
     fleet: &FleetFile,
-    host: &HostName,
+    c: &Card,
     used: &BTreeSet<Port>,
     live: &[Live],
 ) -> Option<Port> {
-    let r = fleet.hosts.get(host)?.ports;
+    let r = fleet.hosts.get(&c.host)?.ports;
     let here = || {
-        live.iter()
-            .filter(|l| l.host == *host && l.is_ours(&fleet.fleet))
+        let ours = |l: &&Live| l.host == c.host && l.is_ours(&fleet.fleet);
+        live.iter().filter(ours)
     };
     let port = |l: &Live| l.port.and_then(|p| Port::try_new(p).ok());
-    let own = here().filter(|l| l.deployment == w.name).find_map(port);
+    // with its port of now, its hash is that of the same content
+    let same = |l: &&Live| {
+        let d = port(l).and_then(|p| deployment_at(w, fleet, c, p));
+        let hash = d.and_then(|d| hash_of(&d).ok());
+        l.deployment == w.name && hash.is_some() && l.spec_hash == hash
+    };
+    // a dead one of an earlier version may stand beside the one that runs
+    let mut alike: Vec<&Live> = here().filter(same).collect();
+    alike.sort_by_key(|l| l.state != ContainerState::Running);
+    let own = alike.first().copied().and_then(port);
     if let Some(p) = own.filter(|p| (r.from..=r.to).contains(p) && !used.contains(p)) {
         return Some(p);
     }
     let held: BTreeSet<Port> = here()
-        .filter(|l| l.deployment != w.name)
         .filter(|l| {
-            l.state == ContainerState::Running || wanted.iter().any(|w| w.name == l.deployment)
+            let wanted = |l: &Live| {
+                wanted
+                    .iter()
+                    .any(|o| o.name == l.deployment && o.name != w.name)
+            };
+            l.state == ContainerState::Running || wanted(l)
         })
         .filter_map(port)
         .collect();
     (r.from.into_inner()..=r.to.into_inner())
         .filter_map(|p| Port::try_new(p).ok())
         .find(|p| !used.contains(p) && !held.contains(p))
+        .or_else(|| {
+            here()
+                .filter(|l| l.deployment == w.name)
+                .filter_map(port)
+                .find(|p| (r.from..=r.to).contains(p) && !used.contains(p))
+        })
 }
 
 fn inside(m: &Mount, roots: &[String]) -> bool {
@@ -287,7 +324,9 @@ pub const DEPLOYMENT_PLACEHOLDER: &str = "{deployment}";
 pub fn current_from_live(wanted: &[Wanted], fleet: &FleetFile, live: &[Live]) -> Vec<Deployment> {
     let mut out = Vec::new();
     for w in wanted {
-        for l in live.iter().filter(|l| l.deployment == w.name) {
+        let mut own: Vec<_> = live.iter().filter(|l| l.deployment == w.name).collect();
+        own.sort_by_key(|l| l.state != ContainerState::Running);
+        for l in own {
             let (Some(fh), Some(hash), Some(port)) = (
                 fleet.hosts.get(&l.host),
                 l.spec_hash.as_deref(),
@@ -318,7 +357,7 @@ pub fn current_from_live(wanted: &[Wanted], fleet: &FleetFile, live: &[Live]) ->
                     },
                     policy: w.policy.clone(),
                 };
-                let h = spec_hash(&container_spec(&d, None).ok()?).ok()?;
+                let h = hash_of(&d).ok()?;
                 (h == hash).then_some(d)
             });
             if let Some(d) = found {
@@ -455,7 +494,7 @@ pub fn place_beside(
                 w,
                 wanted,
                 fleet,
-                &pin.host,
+                &cards[c],
                 used.entry(pin.host.clone()).or_default(),
                 live,
             )
@@ -489,14 +528,24 @@ pub fn place_beside(
             else {
                 continue;
             };
+            // its card stays, and its port when the container there is the same
+            let own = |l: &Live| l.host == p.host && l.deployment == w.name;
+            let port = match live.iter().any(own) {
+                true => {
+                    let used = used.entry(p.host.clone()).or_default();
+                    port_for(w, wanted, fleet, &cards[c], used, live)
+                }
+                false => Some(p.port),
+            };
+            let Some(port) = port else { continue };
             let in_range = fleet
                 .hosts
                 .get(&p.host)
-                .is_some_and(|h| h.ports.from <= p.port && p.port <= h.ports.to);
-            let taken = used.get(&p.host).is_some_and(|s| s.contains(&p.port));
+                .is_some_and(|h| h.ports.from <= port && port <= h.ports.to);
+            let taken = used.get(&p.host).is_some_and(|s| s.contains(&port));
             let room = cards[c].room(w.service == ServiceKind::Vllm);
             if in_range && !taken && want(w, cards[c].total).is_some_and(|r| r <= room) {
-                put(&mut cards, &mut used, &mut at, i, c, p.port);
+                put(&mut cards, &mut used, &mut at, i, c, port);
             }
         }
 
@@ -524,7 +573,7 @@ pub fn place_beside(
                 w,
                 wanted,
                 fleet,
-                &host,
+                &cards[c],
                 used.entry(host.clone()).or_default(),
                 live,
             )

@@ -138,15 +138,19 @@ impl ContainerRuntime for FakeHost {
             if g.down {
                 return Err(HostError::Unreachable("down".into()));
             }
-            g.calls.push(format!("start {}", spec.name));
-            g.started.push(spec.clone());
             let dep = &spec.labels[LABEL_DEPLOYMENT];
-            let id = ContainerId(format!("c-{dep}"));
-            // as Docker: the container of that name is replaced
+            // without the digits of its content: most tests are not about them
+            g.calls.push(format!("start archaic-deploy-{dep}"));
+            g.started.push(spec.clone());
+            // as Docker: the container of that name is replaced, and one with another name stays
             g.containers
-                .retain(|c| c.id != id && c.deployment.as_ref() as &str != dep.as_str());
+                .retain(|c| c.deployment.as_ref() as &str != dep.as_str() || c.name != spec.name);
+            let mut id = ContainerId(format!("c-{dep}"));
+            if g.containers.iter().any(|c| c.id == id) {
+                id.0 += "-new";
+            }
             g.containers.push(ManagedContainer {
-                name: String::new(),
+                name: spec.name.clone(),
                 id: id.clone(),
                 deployment: DeploymentName::try_new(dep.as_str()).unwrap(),
                 state: ContainerState::Running,
