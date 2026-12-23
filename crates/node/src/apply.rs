@@ -559,6 +559,8 @@ impl Node {
                 allow_moves: a.allow_moves,
                 force_leases: a.force_leases,
                 proceed_without: past.clone(),
+                // the control asked for it
+                stop_first: everything.clone(),
                 // this node's own Manager does
                 looked_after: everything.clone(),
                 wait,

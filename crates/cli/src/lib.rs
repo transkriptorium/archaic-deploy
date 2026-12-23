@@ -134,6 +134,10 @@ enum Cmd {
         /// work of what is stopped, nobody does that work until it is ready.
         #[arg(long)]
         proceed_without: Vec<String>,
+        /// Replace this service although its old container has to stop before the new one is ready (repeatable): the plan says
+        /// why. If the new one does not get ready, the service stays down.
+        #[arg(long)]
+        stop_first: Vec<String>,
         #[arg(long, default_value_t = 1200)]
         wait_secs: u64,
     },
@@ -501,6 +505,7 @@ async fn exec(cli: &Cli, hosts: Hosts, probe: Probe, out: &mut dyn Write) -> R<i
             allow_moves,
             force_leases,
             proceed_without,
+            stop_first,
             wait_secs,
         } => {
             let c = compute(cli, &hosts, recipes, hosts_file, catalogue, engine).await?;
@@ -509,6 +514,7 @@ async fn exec(cli: &Cli, hosts: Hosts, probe: Probe, out: &mut dyn Write) -> R<i
                 allow_moves: *allow_moves,
                 force_leases: *force_leases,
                 proceed_without,
+                stop_first,
                 wait: Duration::from_secs(*wait_secs),
                 poll,
             };

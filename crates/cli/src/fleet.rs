@@ -89,7 +89,17 @@ pub fn write_plan(plan: &Plan, out: &mut dyn std::io::Write) -> std::io::Result<
         writeln!(
             out,
             "{act:<7} {:<28} {hg:<10} {port:<6} {}",
-            i.name, i.reason
+            i.name,
+            match (&i.interrupts, i.action, i.beside()) {
+                (Some(why), ..) => format!(
+                    "{}; the old one has to stop first: {why} (apply --stop-first {})",
+                    i.reason, i.name
+                ),
+                (None, Action::Update, true) => {
+                    format!("{}; the old one works until the new one is ready", i.reason)
+                }
+                _ => i.reason.clone(),
+            }
         )?;
     }
     for b in &plan.budgets {

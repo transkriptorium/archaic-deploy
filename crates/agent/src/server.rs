@@ -6,7 +6,7 @@ use std::{
 
 use archaic_deploy_core::{
     BindAddr, ContainerId, ContainerSpec, DeploymentName, Host, HostError, LABEL_DEPLOYMENT,
-    LABEL_FLEET, LABEL_SPEC_HASH, Port,
+    LABEL_FLEET, LABEL_SPEC_HASH, Port, deployment_in,
 };
 use axum::{
     Json, Router,
@@ -304,21 +304,19 @@ impl AgentPolicy {
         if !spec.labels.contains_key(LABEL_DEPLOYMENT) {
             return Err("the deployment label is required".into());
         }
-        let Some(dep) = spec
-            .name
-            .strip_prefix("archaic-deploy-")
-            .filter(|n| DeploymentName::try_new(*n).is_ok())
+        // the deployment, and the digits of what runs
+        let label = &spec.labels[LABEL_DEPLOYMENT];
+        let ok = DeploymentName::try_new(label.clone()).is_ok();
+        let Some(dep) = deployment_in(&spec.name, label)
+            .filter(|_| ok)
             .map(str::to_owned)
         else {
-            return Err(format!("container name {} is not allowed", spec.name));
+            return Err(format!(
+                "container name {} is not allowed: the deployment label is {label}",
+                spec.name
+            ));
         };
         if self.node {
-            if spec.labels[LABEL_DEPLOYMENT] != dep {
-                return Err(format!(
-                    "the deployment label of {} is not {dep}",
-                    spec.name
-                ));
-            }
             if let Some(l) = spec
                 .labels
                 .keys()

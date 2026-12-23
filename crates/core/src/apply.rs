@@ -25,6 +25,8 @@ pub struct ApplyOpts {
     pub force_leases: bool,
     /// What is kept or skipped and need not be ready before something is stopped.
     pub proceed_without: BTreeSet<DeploymentName>,
+    /// Whose old container may stop before the new one is ready, when both cannot run side by side.
+    pub stop_first: BTreeSet<DeploymentName>,
     /// Those that somebody else starts again when their container dies: a node, a server.
     pub looked_after: BTreeSet<DeploymentName>,
     pub wait: Duration,
@@ -38,6 +40,10 @@ pub enum Skip {
     HoldsLeases {
         n: u32,
     },
+    /// The old one would have to stop first, and nobody said that it may.
+    WouldInterrupt {
+        why: Interrupts,
+    },
     /// Leases appeared while the replacements were starting, so the old container stays.
     LateLeases {
         n: u32,
@@ -50,6 +56,12 @@ impl std::fmt::Display for Skip {
             Self::NeedsAllowMoves => write!(f, "needs --allow-moves"),
             Self::HoldsLeases { n } => {
                 write!(f, "holds {n} active lease(s), needs --force-leases")
+            }
+            Self::WouldInterrupt { why } => {
+                write!(
+                    f,
+                    "would be down until the new one is ready ({why}), needs --stop-first <name>"
+                )
             }
             Self::LateLeases { n } => write!(f, "{n} lease(s) appeared"),
         }
@@ -359,14 +371,10 @@ pub async fn standing<'a>(
     }
     let mut all = Vec::new();
     for d in stay {
-        let own = |c: &&ManagedContainer| {
-            c.deployment == d.name && c.labels.get(LABEL_FLEET) == file.fleet.as_ref()
-        };
         let container = match &listed[&d.placement.host] {
             Err(_) => None,
             Ok(l) => Some(
-                l.iter()
-                    .find(own)
+                own_container(l, d, file.fleet.as_ref())
                     .map_or(ContainerState::Missing, |c| c.state),
             ),
         };
@@ -503,10 +511,8 @@ async fn start_dead(
         }
         // as it is now: it may have come back since the plan was made
         let now = host.list_managed().await.unwrap_or_default();
-        let own = |c: &&ManagedContainer| {
-            c.deployment == d.name && c.labels.get(LABEL_FLEET) == Some(&plan.fleet)
-        };
-        let Some((id, code)) = now.iter().find(own).and_then(|c| match c.state {
+        let own = |all| own_container(all, d, Some(&plan.fleet));
+        let Some((id, code)) = own(&now).and_then(|c| match c.state {
             ContainerState::Exited { code } => Some((&c.id, code)),
             _ => None,
         }) else {
@@ -531,7 +537,7 @@ async fn start_dead(
                 let mut theirs = false;
                 for _ in 0..5 {
                     let now = host.list_managed().await.unwrap_or_default();
-                    let c = now.iter().find(own);
+                    let c = own(&now);
                     theirs = c.is_some_and(|c| c.state == ContainerState::Running);
                     if theirs || c.is_none_or(|c| c.id == *id) {
                         break;
@@ -599,10 +605,17 @@ pub async fn apply_items(
     for it in plan.items.iter().filter(|i| i.action != Action::Keep) {
         let why = if matches!(it.action, Action::Move | Action::Adopt) && !o.allow_moves {
             Some(Skip::NeedsAllowMoves)
-        } else if it.action != Action::Create && it.leases.unwrap_or(0) > 0 && !o.force_leases {
+        } else if !matches!(it.action, Action::Create)
+            && it.leases.unwrap_or(0) > 0
+            && !o.force_leases
+            // the calls go on: it is only stopped when they have ended
+            && !(it.action == Action::Update && it.beside())
+        {
             Some(Skip::HoldsLeases {
                 n: it.leases.unwrap_or(0),
             })
+        } else if let Some(why) = it.interrupts.filter(|_| !o.stop_first.contains(&it.name)) {
+            Some(Skip::WouldInterrupt { why })
         } else {
             None
         };
@@ -660,20 +673,12 @@ pub async fn apply_items(
         }
         e
     };
-    // A move to another host starts beside the old container; everything else shares the old
-    // container's name, so the old one must go first.
-    let cross = |i: &&PlanItem| {
-        i.action == Action::Move
-            && i.from
-                .as_ref()
-                .zip(i.to.as_ref())
-                .is_some_and(|(f, t)| f.host != t.host)
-    };
+    // A move to another machine, and a change that both fit for, start beside the old container. Else the old one goes first.
     let (beside, first): (Vec<&PlanItem>, Vec<&PlanItem>) = starts
         .iter()
         .copied()
         .filter(|i| i.action != Action::Create)
-        .partition(cross);
+        .partition(|i| i.beside());
     let mut stopped = Vec::new();
     stop_items(&first, plan, live, hosts, &mut stopped, sink).await?;
     let ask = probe.clone();
@@ -703,6 +708,8 @@ pub async fn apply_items(
             timing,
         ));
         m.set_fleet(Some(fleet.to_string()));
+        // the old one may still run beside it: that is not the one to take over
+        m.set_adopt_by_hash(true);
         m.apply(&sub).await.map_err(|e| e.to_string())?;
         for x in sub
             .deployments
@@ -788,7 +795,7 @@ pub async fn apply_items(
     // Who takes over from what is deleted, nobody knows. A move is its own successor: it is looked at once more right before
     // its source goes, as its new container may have died since it was ready.
     let (moved, deleted): (Vec<_>, Vec<_>) =
-        late.into_iter().partition(|i| i.action == Action::Move);
+        late.into_iter().partition(|i| i.action != Action::Delete);
     let mut dead = Vec::new();
     for it in moved.into_iter().filter(|i| victim(live, i).is_some()) {
         let others = |n: &DeploymentName| *n != it.name;
@@ -809,7 +816,7 @@ pub async fn apply_items(
     }
     if !dead.is_empty() {
         return Err(format!(
-            "nothing more was stopped: moved and not ready any more, so what it replaces keeps running: {}",
+            "nothing more was stopped: started beside and not ready any more, so what it replaces keeps running: {}",
             dead.join(", ")
         ));
     }

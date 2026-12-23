@@ -19,6 +19,7 @@ pub(crate) struct Opts<'a> {
     pub allow_moves: bool,
     pub force_leases: bool,
     pub proceed_without: &'a [String],
+    pub stop_first: &'a [String],
     pub wait: Duration,
     pub poll: Duration,
 }
@@ -82,10 +83,19 @@ pub(crate) async fn apply(c: Computed, probe: Probe, o: &Opts<'_>, out: &mut dyn
         })?;
         proceed_without.insert(it.name.clone());
     }
+    let mut stop_first = BTreeSet::new();
+    for n in o.stop_first {
+        let it = plan.items.iter().find(|i| i.name.as_ref() as &str == n);
+        let it = it.filter(|i| i.interrupts.is_some()).ok_or_else(|| {
+            format!("--stop-first {n}: no change of that name has to stop anything first; nothing was changed")
+        })?;
+        stop_first.insert(it.name.clone());
+    }
     let ao = ApplyOpts {
         allow_moves: o.allow_moves,
         force_leases: o.force_leases,
         proceed_without,
+        stop_first,
         looked_after: c.managed.clone(),
         wait: o.wait,
         poll: o.poll,
@@ -153,7 +163,13 @@ pub(crate) async fn apply(c: Computed, probe: Probe, o: &Opts<'_>, out: &mut dyn
     let mut say = |l: String| writeln!(out, "{l}").map_err(w);
     let memory = |n: &DeploymentName, host: &HostName| {
         format!(
-            "{n} still runs on {host} and holds its memory; to stop it, on {host}: docker rm -f archaic-deploy-{n}"
+            "{n} still runs on {host} and holds its memory; to stop it, on {host}: docker rm -f {}",
+            c.d.file
+                .deployments
+                .iter()
+                .find(|d| d.name == *n)
+                .and_then(|d| container_spec(d, None).ok())
+                .map_or(n.to_string(), |s| s.name)
         )
     };
     for (n, host) in &loading {

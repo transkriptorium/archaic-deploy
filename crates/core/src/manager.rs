@@ -474,6 +474,16 @@ impl Manager {
                     continue;
                 }
             };
+            // of two of one deployment the one with its content
+            let mut found = found;
+            {
+                let g = self.lock();
+                found.sort_by_key(|c| {
+                    let e = g.entries.get(&c.deployment);
+                    let hash = e.and_then(|e| hash_of(&e.d));
+                    hash.is_none() || c.labels.get(LABEL_SPEC_HASH) != hash.as_ref()
+                });
+            }
             for c in found {
                 if c.state != ContainerState::Running {
                     continue;
@@ -731,9 +741,11 @@ impl Manager {
                 }
                 None => continue,
             };
+            let hash = hash_of(d);
             let runs = found
                 .iter()
-                .find(|c| c.deployment == d.name && c.state == ContainerState::Running);
+                .filter(|c| c.deployment == d.name && c.state == ContainerState::Running)
+                .max_by_key(|c| c.labels.get(LABEL_SPEC_HASH) == hash.as_ref());
             if let Some(c) = runs {
                 // the one that failed is taken back only when it answers as declared
                 if had.as_ref() == Some(&c.id)
@@ -1124,7 +1136,11 @@ impl Manager {
                 Err(e) => why = format!("{why} (stop failed: {e})"),
             }
         }
-        let own = format!("archaic-deploy-{name}");
+        let own = self.with(name, |e| container_spec(&e.d, None).map(|s| s.name));
+        let own = own
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_else(|| cid.0.clone());
         why += &match (stopped, left) {
             (true, _) => format!(
                 "; its log is gone with it; `docker logs -f {own}` shows it during the next start"

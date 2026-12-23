@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     ContainerId, ContainerState, Deployment, DeploymentName, GpuInfo, HostName, Live, Placed,
-    Placement, PolicyKind, container_spec, requested_mib, spec_hash,
+    Placement, PolicyKind, Settings, container_spec, requested_mib, spec_hash,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,6 +33,46 @@ pub struct PlanItem {
     pub container: Option<ContainerId>,
     pub leases: Option<u32>,
     pub reason: String,
+    /// Of an `Update`: why the old container has to stop first. `None`: the new one runs beside it until it is ready.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interrupts: Option<Interrupts>,
+}
+
+/// Why two containers of one deployment cannot run side by side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "why")]
+pub enum Interrupts {
+    /// The card has not room for both: so much is missing.
+    NoRoom { missing_mib: u64 },
+    /// The hosts file gives the service this port, and only one can have it.
+    PinnedPort,
+    /// Both would write to the same folder.
+    SharedFolder,
+}
+
+impl std::fmt::Display for Interrupts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoRoom { missing_mib } => write!(f, "{missing_mib} MiB short of room for both"),
+            Self::PinnedPort => write!(f, "its port is pinned"),
+            Self::SharedFolder => write!(f, "both would write to one folder"),
+        }
+    }
+}
+
+impl PlanItem {
+    /// Whether the new container starts while the old one still works: a move to another machine, and a change with a port of
+    /// its own.
+    pub fn beside(&self) -> bool {
+        let Some((from, to)) = self.from.as_ref().zip(self.to.as_ref()) else {
+            return false;
+        };
+        match self.action {
+            Action::Move => from.host != to.host,
+            Action::Update => self.interrupts.is_none() && from.port != to.port,
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,6 +119,66 @@ fn mib(d: &Deployment, total_mib: u64) -> u64 {
     requested_mib(d, &g)
 }
 
+/// Says of each update why the old container has to stop first, if it has to. All that change on one card are there twice at the
+/// same time, so each one that fits takes its room from the next.
+fn interruptions(
+    items: &mut [PlanItem],
+    deps: &[&Deployment],
+    live: &[Live],
+    placed: &Placed,
+    nvml: &BTreeMap<(HostName, u32), u64>,
+) {
+    let mut both: BTreeMap<(HostName, u32), u64> = BTreeMap::new();
+    for it in items.iter_mut().filter(|i| i.action == Action::Update) {
+        let (Some(from), Some(to)) = (&it.from, &it.to) else {
+            continue;
+        };
+        let runs =
+            |l: &Live| Some(&l.id) == it.container.as_ref() && l.state == ContainerState::Running;
+        let Some(d) = deps.iter().find(|d| d.name == it.name) else {
+            continue;
+        };
+        // one that does not run is in nobody's way
+        if !live.iter().any(runs) {
+            continue;
+        }
+        let mounts = match &d.settings {
+            Settings::Vllm(s) => &s.mounts,
+            Settings::Service(s) => &s.mounts,
+        };
+        let card = (to.host.clone(), to.gpu);
+        let budget = placed
+            .budgets
+            .iter()
+            .find(|b| (&b.host, b.gpu) == (&to.host, to.gpu));
+        let missing = budget.map_or(0, |b| {
+            let own = mib(d, b.total_mib);
+            // an on-demand one is not in the sum
+            let asleep = if d.policy.kind == PolicyKind::AlwaysOn {
+                0
+            } else {
+                own
+            };
+            let more = both.get(&card).copied().unwrap_or(0) + own + asleep;
+            let used = b.always_on_mib + nvml.get(&card).copied().unwrap_or(0) + more;
+            used.saturating_sub(b.total_mib)
+        });
+        it.interrupts = if from.port == to.port {
+            Some(Interrupts::PinnedPort)
+        } else if mounts.iter().any(|m| !m.read_only) {
+            Some(Interrupts::SharedFolder)
+        } else if missing > 0 {
+            Some(Interrupts::NoRoom {
+                missing_mib: missing,
+            })
+        } else {
+            let own = budget.map_or(0, |b| mib(d, b.total_mib));
+            *both.entry(card).or_default() += own;
+            None
+        };
+    }
+}
+
 pub fn make_plan(
     fleet: &str,
     placed: &Placed,
@@ -106,7 +206,13 @@ pub fn make_plan(
             |i: &usize| live[*i].is_ours(fleet) && live[*i].deployment == d.name && !taken[*i];
         let found = (0..live.len())
             .filter(ours)
-            .min_by_key(|i| live[*i].host != d.placement.host)
+            .min_by_key(|i| {
+                let l = &live[*i];
+                (
+                    l.host != d.placement.host,
+                    l.spec_hash.as_ref() != Some(hash),
+                )
+            })
             .map(|i| (i, false))
             .or_else(|| {
                 (0..live.len())
@@ -135,7 +241,15 @@ pub fn make_plan(
                 if let Some(p) = l.port.and_then(|p| crate::Port::try_new(p).ok()) {
                     from.port = p;
                 }
-                let moved = from.host != d.placement.host || from.port != d.placement.port;
+                // with the port of now its hash is that of the same content: only the port changes, by a pin
+                let same = || {
+                    let mut d = (*d).clone();
+                    d.placement.port = from.port;
+                    let s = container_spec(&d, None).and_then(|s| spec_hash(&s));
+                    s.ok().is_some_and(|h| l.spec_hash.as_ref() == Some(&h))
+                };
+                let moved = from.host != d.placement.host
+                    || from.port != d.placement.port && (l.spec_hash.is_none() || same());
                 let (a, why) = if adopt {
                     (
                         Action::Adopt,
@@ -168,8 +282,10 @@ pub fn make_plan(
             container,
             leases: None,
             reason,
+            interrupts: None,
         });
     }
+    interruptions(&mut items, &deps, live, placed, nvml);
     let mut foreign = Vec::new();
     for (i, l) in live.iter().enumerate() {
         if taken[i] {
@@ -184,7 +300,14 @@ pub fn make_plan(
                 to: None,
                 container: Some(l.id.clone()),
                 leases: None,
-                reason: "no longer required".into(),
+                reason: match want
+                    .iter()
+                    .any(|(n, _)| *n == l.deployment.as_ref() as &str)
+                {
+                    true => "replaced by another container of it".into(),
+                    false => "no longer required".into(),
+                },
+                interrupts: None,
             });
         } else {
             foreign.push(l.clone());
