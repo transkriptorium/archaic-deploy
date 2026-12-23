@@ -359,6 +359,222 @@ async fn what_still_loads_when_the_wait_ends_is_left_running_and_named() {
     assert!(err.contains("gave up after 1s waiting for"), "{err}");
 }
 
+/// The successor of `old-0` is started and does not get ready; then the same apply again, and again once it is.
+#[tokio::test]
+async fn a_second_apply_stops_nothing_before_the_successor_is_ready() {
+    let mut gone = derived().remove(0);
+    gone.name = DeploymentName::try_new("old-0").unwrap();
+    let f = Fake::with(vec![mc(&gone, Some("example"), true)]);
+    let again = |ready: bool| {
+        let f = f.clone();
+        async move {
+            let extra = ["--wait-secs", "1", "--force-leases"];
+            run("apply", "transcribe-pages", &extra, &f, ready).await
+        }
+    };
+    let (code, out, err) = again(false).await;
+    assert_eq!(code, 1, "{out}{err}");
+    let started = f.calls().len();
+    for _ in 0..2 {
+        let (code, out, err) = again(false).await;
+        assert_eq!(code, 1, "{out}{err}");
+        assert!(err.contains("nothing more was stopped"), "{err}");
+        assert!(err.contains("pero-0"), "it says for what it waited: {err}");
+        assert_eq!(f.calls().len(), started, "{:?}", f.calls());
+    }
+    // what never gets ready holds its memory: how to end that
+    assert!(out.contains("docker rm -f archaic-deploy-pero-0"), "{out}");
+    let (code, out, err) = again(true).await;
+    assert_eq!(code, 0, "{out}{err}");
+    assert_eq!(f.calls()[started..], ["stop c-old-0"]);
+    assert!(!out.contains("docker rm"), "{out}");
+}
+
+fn exited(mut c: ManagedContainer) -> ManagedContainer {
+    c.state = ContainerState::Exited { code: 128 };
+    c
+}
+
+/// Docker made the successor and could not start it: the old one still has the port. So the old one answers at its address.
+#[tokio::test]
+async fn an_answer_at_the_port_of_a_container_that_does_not_run_is_not_its_own() {
+    let mut gone = derived().remove(0);
+    gone.name = DeploymentName::try_new("old-0").unwrap();
+    let mut live = applied();
+    let new = live.remove(0);
+    let name = new.deployment.to_string();
+    live.extend([exited(new), mc(&gone, Some("example"), true)]);
+    let f = Fake::with(live);
+    // nobody restarts it on a host without a node, so there is nothing to wait for
+    let begun = std::time::Instant::now();
+    let (code, out, err) = run(
+        "apply",
+        "transcribe-pages",
+        &["--wait-secs", "60", "--force-leases"],
+        &f,
+        true,
+    )
+    .await;
+    assert!(begun.elapsed().as_secs() < 20, "{:?}", begun.elapsed());
+    assert_eq!(code, 1, "{out}{err}");
+    assert!(
+        err.contains(&name) && err.contains("exited with code 128"),
+        "{err}"
+    );
+    assert!(f.calls().is_empty(), "{:?}", f.calls());
+    // it does not run, so it holds no memory
+    assert!(!out.contains("docker rm"), "{out}");
+}
+
+/// An on-demand service was moved and its container died on the new machine.
+#[tokio::test]
+async fn a_second_apply_leaves_the_source_of_an_on_demand_move_whose_target_died() {
+    let w = derive_all(
+        &["only-qwen".into()],
+        HOSTS.as_ref(),
+        &[REG.into()],
+        ENGINE,
+        &[],
+    )
+    .unwrap();
+    let d = &w.placed.deployments[0];
+    assert_eq!(d.policy.kind, PolicyKind::OnDemand);
+    let target = Fake::with(vec![exited(mc(d, Some("example"), true))]);
+    let source = Fake::with(vec![mc(d, Some("example"), true)]);
+    let hosts = [("gpu1", &target), ("gpu2", &source)];
+    let extra = ["--allow-moves", "--force-leases", "--wait-secs", "1"];
+    let (code, out, err) = run_on("apply", "only-qwen", &extra, &hosts, true).await;
+    assert_eq!(code, 1, "{out}{err}");
+    assert!(source.calls().is_empty(), "{:?}", source.calls());
+}
+
+/// Without `--allow-moves` the successor stays where it is, so what it replaces stays too.
+#[tokio::test]
+async fn nothing_is_stopped_when_a_successor_was_skipped() {
+    let mut gone = derived().remove(0);
+    gone.name = DeploymentName::try_new("old-0").unwrap();
+    let mut live = moved();
+    let skipped = live[0].deployment.to_string();
+    live.push(mc(&gone, Some("example"), true));
+    let f = Fake::with(live);
+    let (code, out, err) = apply(&["--force-leases"], &f).await;
+    assert_eq!(code, 1, "{out}{err}");
+    assert!(
+        err.contains("nothing more was stopped") && err.contains(&skipped),
+        "{err}"
+    );
+    assert!(f.calls().is_empty(), "{:?}", f.calls());
+    // the same way past
+    let (code, out, _) = apply(&["--force-leases", "--proceed-without", &skipped], &f).await;
+    assert_eq!(code, 1, "it was skipped all the same: {out}");
+    assert_eq!(f.calls(), ["stop c-old-0"]);
+}
+
+/// A move that was carried out is its own successor: its source goes, whatever else is not ready.
+#[tokio::test]
+async fn a_move_stops_its_own_source_though_another_that_stays_is_dead() {
+    let mut there = applied();
+    let moving = there.remove(0);
+    let name = moving.deployment.to_string();
+    let last = there.pop().unwrap();
+    there.push(exited(last));
+    let mut gone = derived().remove(0);
+    gone.name = DeploymentName::try_new("old-0").unwrap();
+    there.push(mc(&gone, Some("example"), true));
+    let (new, old) = (Fake::with(there), Fake::with(vec![moving]));
+    let hosts = [("gpu1", &new), ("gpu2", &old)];
+    let extra = ["--allow-moves", "--force-leases", "--wait-secs", "1"];
+    let (code, out, err) = run_on("apply", "transcribe-pages", &extra, &hosts, true).await;
+    assert_eq!(old.calls(), [format!("stop c-{name}")], "{out}{err}");
+    // and the deletion, whose successor nobody knows, waits for all of them
+    assert_eq!(code, 1, "{out}{err}");
+    assert_eq!(new.calls(), [format!("start archaic-deploy-{name}")]);
+}
+
+/// Nothing to do, and nothing of it answers: that is not worth a failure, but a word.
+#[tokio::test]
+async fn an_apply_without_changes_says_what_does_not_answer() {
+    let f = Fake::with(applied());
+    let (code, out, _) = run("apply", "transcribe-pages", &[], &f, false).await;
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("pero-0 is kept and is not ready"), "{out}");
+    assert!(!out.contains("proceed-without"), "{out}");
+    let (_, out, _) = run("apply", "transcribe-pages", &[], &f, true).await;
+    assert!(!out.contains("not ready"), "{out}");
+}
+
+/// The way past a service that stays and will not answer: by its name, and only by that.
+#[tokio::test]
+async fn an_apply_proceeds_without_a_kept_one_that_is_named() {
+    let mut gone = derived().remove(0);
+    gone.name = DeploymentName::try_new("old-0").unwrap();
+    let mut live = applied();
+    live.push(mc(&gone, Some("example"), true));
+    let f = Fake::with(live);
+    let names: Vec<String> = derived().iter().map(|d| d.name.to_string()).collect();
+    let go = async |without: &[String]| {
+        let mut extra = vec!["--wait-secs", "1", "--force-leases"];
+        extra.extend(without.iter().flat_map(|n| ["--proceed-without", n]));
+        run("apply", "transcribe-pages", &extra, &f, false).await
+    };
+    // all but one: that one still holds it up, and the output has the word for it
+    let (code, out, err) = go(&names[1..]).await;
+    assert_eq!(code, 1, "{out}{err}");
+    assert!(f.calls().is_empty(), "{:?}", f.calls());
+    assert!(
+        out.contains(&format!("--proceed-without {}", names[0])),
+        "{out}"
+    );
+    assert!(
+        !out.contains(&format!("--proceed-without {}", names[1])),
+        "{out}"
+    );
+    // a name that keeps nothing up is a mistake, and nothing is done
+    let (code, _, err) = go(&["pero-9".into()]).await;
+    assert_eq!(code, 1);
+    assert!(err.contains("pero-9"), "{err}");
+    let (code, _, err) = go(&["old-0".into()]).await;
+    assert_eq!(code, 1);
+    assert!(err.contains("old-0"), "{err}");
+    assert!(f.calls().is_empty());
+    let (code, out, err) = go(&names).await;
+    assert_eq!(code, 0, "{out}{err}");
+    assert_eq!(f.calls(), ["stop c-old-0"]);
+}
+
+/// The same for a move to another host: there the old one is a second container of the same name.
+#[tokio::test]
+async fn a_second_apply_of_a_move_leaves_the_source_until_the_target_is_ready() {
+    let host2 = Fake::with(applied());
+    // where everything belongs now it runs, and does not answer
+    let there = Fake::with(applied());
+    let hosts = [("gpu1", &there), ("gpu2", &host2)];
+    let extra = ["--allow-moves", "--force-leases", "--wait-secs", "1"];
+    let (code, out, err) = run_on("apply", "transcribe-pages", &extra, &hosts, false).await;
+    assert_eq!(code, 1, "{out}{err}");
+    assert!(host2.calls().is_empty(), "{:?}", host2.calls());
+    let (code, out, err) = run_on("apply", "transcribe-pages", &extra, &hosts, true).await;
+    assert_eq!(code, 0, "{out}{err}");
+    assert_eq!(host2.calls().len(), applied().len());
+    assert!(there.calls().is_empty(), "{:?}", there.calls());
+}
+
+/// Nothing is to be stopped: what is kept is not asked, and an apply without a change is as quick as before.
+#[tokio::test]
+async fn an_apply_that_stops_nothing_does_not_wait_for_what_it_keeps() {
+    let f = Fake::with(applied());
+    let (code, out, err) = run(
+        "apply",
+        "transcribe-pages",
+        &["--wait-secs", "1"],
+        &f,
+        false,
+    )
+    .await;
+    assert_eq!((code, err.as_str()), (0, ""), "{out}");
+    assert!(f.calls().is_empty());
+}
+
 fn moved() -> Vec<ManagedContainer> {
     let mut live = applied();
     live[0].port = Some(9999);

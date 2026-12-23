@@ -49,12 +49,14 @@ All three take `--recipes <r>...`, `--hosts <file>`, optional `--catalogue <file
 
 - `render` prints the derived `deployments.yaml` to stdout. It touches nothing.
 - `plan` reads what runs on each host and prints the difference: `create`, `keep`, `update`, `move`, `adopt`, `delete`, one line per card with the memory in use, warnings, and foreign containers it saw. Exit 0 means nothing to do, 3 means changes are pending, 1 is an error. `--json` prints the plan as JSON; `--out <file>` saves it. It warns when memory on a card is used by processes that are not this fleet's.
-- `apply` makes the hosts match. Exit 0 only when everything was done; 1 when anything failed or was skipped. `--plan <file>` applies a saved plan and refuses if the derived or live state has changed since. `--wait-secs N` bounds the wait for readiness.
+- `apply` makes the hosts match. Exit 0 only when everything was done; 1 when anything failed or was skipped. `--plan <file>` applies a saved plan and refuses if the derived or live state has changed since. `--wait-secs N` bounds the wait for readiness. What did not get ready in that time keeps running and keeps its memory; the output says how to stop it.
 
 ## Safety rules
 
 - `apply` stops or replaces only containers that carry this fleet's `archaic-deploy.fleet` label, and only the exact container the plan recorded. Anything else is reported as foreign and left alone. A container of a planned name that is not this fleet's stops the apply.
 - A move to another card or host, and the one-time adoption of a pre-existing container (it is recreated with labels, a brief outage), happen only with `--allow-moves`. A move across hosts starts the new container first, then stops the old one.
+- A move's source is stopped once its target is ready. Nothing is deleted before everything that stays runs and answers, as nobody knows what takes over from it: what this apply started and also what an earlier one did. Nothing either when something was skipped, as that may be the successor. So a second `apply` after one that gave up waits again. A service that stays and will never answer holds this up: repair it, take it out of the recipes, or name it with `--proceed-without <name>`. To stop it by hand is no way past: the next plan creates it again and waits for it. An `on_demand` service that sleeps or crashed holds nothing up, except the container of its own name that it is to take over from.
+- A container that exited is not started again by `apply`: remove it on its host (`docker rm -f archaic-deploy-<name>`), and the next `apply` creates it. If it could not start because the service it replaces still has its port, remove that one first; the work stands still until the new one is ready.
 - A deployment with active leases is not touched; the plan says so. `--force-leases` overrides this. With `--server`, lease counts come from the server; if they cannot be read, `apply` refuses everything except creating new deployments.
 - Images are never pulled: pull them on each host first. Nothing running is stopped to make room.
 - Containers that are already right (same spec hash) are kept.
