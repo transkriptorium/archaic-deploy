@@ -447,7 +447,8 @@ impl Mlflow {
             Err(_) => None,
         };
         // of a run that is not there one cannot tell yet
-        let outside = Self::place(v, run.as_ref()).is_err() && (run.is_some() || v.run_id.is_empty());
+        let outside =
+            Self::place(v, run.as_ref()).is_err() && (run.is_some() || v.run_id.is_empty());
         let metrics = run.iter().flat_map(|r| those::<Metric>(&r.data.metrics));
         let mut measures: Vec<Measure> = metrics
             .filter_map(|m| {
