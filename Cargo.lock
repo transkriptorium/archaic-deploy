@@ -78,8 +78,10 @@ name = "archaic-deploy-catalogue"
 version = "0.4.0"
 dependencies = [
  "archaic-deploy-core",
+ "async-trait",
  "axum",
  "base64 0.22.1",
+ "bytes",
  "futures-util",
  "reqwest",
  "serde",

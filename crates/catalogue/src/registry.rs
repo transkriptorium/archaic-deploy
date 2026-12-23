@@ -13,37 +13,15 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use url::Url;
 
+use crate::{Account, Problem, http};
+
 /// Requests in flight at once.
 const AT_ONCE: usize = 8;
-/// The most that is read of one answer: manifests and configs are some KiB.
-const MAX_ANSWER: usize = 4 << 20;
 /// The most pages of tags, and tags, that a repository may have.
 const MAX_PAGES: usize = 100;
 const MAX_LISTED: usize = 20_000;
 const MANIFESTS: &str = "application/vnd.oci.image.manifest.v1+json, application/vnd.oci.image.index.v1+json, \
     application/vnd.docker.distribution.manifest.v2+json, application/vnd.docker.distribution.manifest.list.v2+json";
-
-/// A user and a password, never shown.
-#[derive(Clone)]
-pub struct Account {
-    user: String,
-    password: String,
-}
-
-impl Account {
-    pub fn new(user: impl Into<String>, password: impl Into<String>) -> Self {
-        Self {
-            user: user.into(),
-            password: password.into(),
-        }
-    }
-}
-
-impl std::fmt::Debug for Account {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Account(..)")
-    }
-}
 
 #[derive(Debug, Clone)]
 pub struct RegistryCfg {
@@ -109,14 +87,6 @@ pub struct Image {
     /// To be fetched, compressed.
     pub size_bytes: u64,
     pub described: Described,
-}
-
-/// Something of the registry that could not be read; the rest of the reading stands.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Problem {
-    /// A repository, `repository:tag`, or the registry's host.
-    pub what: String,
-    pub why: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -266,16 +236,13 @@ fn gone(e: reqwest::Error) -> No {
     No::Gone(e.without_url().to_string())
 }
 
-/// The whole body, or none of one beyond `MAX_ANSWER`.
-async fn body(mut r: reqwest::Response) -> Result<Vec<u8>, No> {
-    let mut all = Vec::new();
-    while let Some(c) = r.chunk().await.map_err(gone)? {
-        if all.len() + c.len() > MAX_ANSWER {
-            return Err(No::Wrong("too big to be read".into()));
+impl From<http::Cut> for No {
+    fn from(c: http::Cut) -> Self {
+        match c {
+            http::Cut::TooBig => No::Wrong("too big to be read".into()),
+            http::Cut::Gone(w) => No::Gone(w),
         }
-        all.extend_from_slice(&c);
     }
-    Ok(all)
 }
 
 /// `realm="..."` and the like in a `WWW-Authenticate: Bearer` header.
@@ -372,7 +339,7 @@ impl Registry {
             return match r.status() {
                 s if s.is_redirection() => Err(No::Elsewhere),
                 s if !s.is_success() => Err(No::Status(s)),
-                _ => Ok((r.headers().clone(), body(r).await?)),
+                _ => Ok((r.headers().clone(), http::body(r).await?)),
             };
         }
         unreachable!("the second round always returns")
@@ -405,7 +372,8 @@ impl Registry {
             return Err(No::Status(r.status()));
         }
         // no image is wrong when this is: without a token nothing can be read
-        let t = body(r).await.and_then(|b| json::<Token>(&b));
+        let t = http::body(r).await.map_err(No::from);
+        let t = t.and_then(|b| json::<Token>(&b));
         let t = t.map_err(|e| No::Gone(e.why()))?;
         let t = t.token.or(t.access_token);
         t.ok_or_else(|| No::Gone("the registry's token answer holds none".into()))

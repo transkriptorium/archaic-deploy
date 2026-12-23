@@ -1,5 +1,22 @@
-//! Reads what can be deployed: services from an image registry. Reading only, and only the hosts its settings name.
+//! Reads what can be deployed: services from an image registry, models from MLflow or a folder. Reading only, and only
+//! the hosts its settings name.
 
+pub mod folder;
+mod http;
+pub mod mlflow;
 pub mod registry;
+pub mod source;
 
+pub use folder::Folder;
+pub use http::Account;
+pub use mlflow::{Mlflow, MlflowCfg};
 pub use registry::*;
+pub use source::*;
+
+/// Something of a source that could not be read; the rest of the reading stands.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Problem {
+    /// A repository, `repository:tag`, a model and its version, or the source's host.
+    pub what: String,
+    pub why: String,
+}
