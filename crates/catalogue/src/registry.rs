@@ -341,40 +341,45 @@ impl Registry {
     }
 
     /// Whether these tags, each with its repository, are there now: for those that an earlier reading had and the last one does
-    /// not mention. All of it takes at most the time of one reading, and the first answer that is not clear ends it: the
-    /// registry would hardly give a better one for the next. One answer for each, in their order.
+    /// not mention. One answer for each, in their order. All of it takes at most the time of one reading, and it ends when the
+    /// registry wants fewer questions, or when eight in a row have no clear answer: then it is the registry and not the tag.
     pub async fn have(&self, tags: &[(String, String)]) -> Vec<Has> {
-        let mut all = Vec::with_capacity(tags.len());
+        let mut all = vec![Has::Unknown; tags.len()];
+        let named =
+            |(repo, tag): &(String, String)| self.cfg.repositories.contains(repo) && is_tag(tag);
+        let asks: Vec<usize> = (0..tags.len()).filter(|&i| named(&tags[i])).collect();
         let ask = async {
-            for some in tags.chunks(AT_ONCE) {
-                let ones = some.iter().map(|(repo, tag)| self.has(repo, tag));
-                all.extend(join_all(ones).await);
-                if all.contains(&Has::Unknown) {
+            for some in asks.chunks(AT_ONCE) {
+                let ones = some.iter().map(|&i| self.has(&tags[i].0, &tags[i].1));
+                let found = join_all(ones).await;
+                let quiet = |f: &Result<Has, No>| {
+                    matches!(f, Err(No::Status(StatusCode::TOO_MANY_REQUESTS)))
+                };
+                let end = found.iter().any(quiet) || found.iter().all(Result::is_err);
+                for (&i, f) in some.iter().zip(found) {
+                    all[i] = f.unwrap_or(Has::Unknown);
+                }
+                if end {
                     break;
                 }
             }
         };
         // what had no answer in time has none
         let _ = tokio::time::timeout(self.cfg.timeout, ask).await;
-        all.resize(tags.len(), Has::Unknown);
         all
     }
 
-    async fn has(&self, repo: &str, tag: &str) -> Has {
-        if !self.cfg.repositories.iter().any(|r| r == repo) || !is_tag(tag) {
-            return Has::Unknown;
-        }
-        let digest = async {
-            let (head, _) = self.manifest(repo, tag).await?;
-            let d = head.get("docker-content-digest");
-            let d = d.and_then(|v| v.to_str().ok()).filter(|d| is_digest(d));
-            d.map(str::to_owned)
-                .ok_or_else(|| No::Wrong("no digest".into()))
-        };
-        match digest.await {
-            Ok(d) => Has::There(d),
-            Err(No::NotThere) => Has::Gone,
-            Err(_) => Has::Unknown,
+    /// An error is no clear answer.
+    async fn has(&self, repo: &str, tag: &str) -> Result<Has, No> {
+        match self.manifest(repo, tag).await {
+            Ok((head, _)) => {
+                let d = head.get("docker-content-digest");
+                let d = d.and_then(|v| v.to_str().ok()).filter(|d| is_digest(d));
+                d.map(|d| Has::There(d.to_owned()))
+                    .ok_or_else(|| No::Wrong("no digest".into()))
+            }
+            Err(No::NotThere) => Ok(Has::Gone),
+            Err(e) => Err(e),
         }
     }
 
