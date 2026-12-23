@@ -13,6 +13,7 @@
 - New: a service can be `closed`, for what runs or handles code that people write: `function`, `image_function`, `builder` or `publisher`. Its container has a read-only root, no capabilities, no new privileges, no card, a user of its own, and limits on memory, processes and processors; a function and the builder have no way out. The plan says which of the four, and the numbers belong to the machine that starts it. An image called `glue-...` starts only closed, and closed services start only on a node.
 - A node creates a second network, `archaic-deploy-node-closed`, when the first such service starts. `docs/node.md` has the firewall rule for it.
 - API: `ContainerSpec`, `ServiceSettings` and `ServiceEntry` have a field `closed`, `ManagedContainer` has `address`. Every other service keeps its spec hash, so none is replaced.
+- New: glue functions as services (`glue_entry`, `Publication::only_this`). A catalogue entry can say which function it is (`function`: name, version, fingerprint, ports, params); it stands under the function's own name, `glue-reading-vote-0-2-0`, and is closed as it must be. `glue_entry` makes the whole entry from the function and the image's digest. `only_this` lets a plan pass whose result is equal to what was there before and this one service, within 16 functions and 24 GiB on a machine. Nothing calls the two yet.
 
 ### Models
 
