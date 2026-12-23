@@ -528,6 +528,7 @@ async fn a_token_that_is_no_longer_good_does_not_empty_the_list() {
     // without an account it is how the Hub speaks of a model that is not there
     let l = HuggingFace::new(c.clone()).unwrap().list().await.unwrap();
     assert_eq!((l.models.len(), l.problems.len()), (0, 1));
+    assert_eq!(l.problems[0].kind, Kind::Unread, "it need not be so");
     c.token = Some(Token::new("hf_expired"));
     let r = HuggingFace::new(c).unwrap().list().await;
     assert_eq!(r.unwrap_err(), SourceError::Refused);
@@ -639,6 +640,7 @@ async fn the_list_says_that_a_model_is_gated() {
     });
     let l = hub(&f).list().await.unwrap();
     assert!(l.problems[0].why.contains("terms"), "{:?}", l.problems);
+    assert_eq!(l.problems[0].kind, Kind::Unread);
 }
 
 #[tokio::test]
@@ -656,6 +658,7 @@ async fn one_with_a_new_name_is_named_with_it_and_hides_no_other() {
         "{:?}",
         l.problems
     );
+    assert_eq!(l.problems[0].kind, Kind::Unread, "it is still there");
     // what cannot be a name is not repeated
     f.set(|h| h.api_heads = vec![("location", "/api/models/<b>/x/revision/1".into())]);
     let l = hub(&f).list().await.unwrap();
@@ -724,4 +727,17 @@ async fn one_that_was_not_asked_for_is_not_gone() {
         (l.problems[0].what.as_str(), l.problems[0].kind),
         ("org/second", Kind::Unread)
     );
+}
+
+#[tokio::test]
+async fn a_list_of_files_that_is_cut_makes_no_model_gone() {
+    let f = Fake::start().await;
+    let next = format!("/api/models/{NAME}/tree/{COMMIT}?recursive=true&cursor=0");
+    f.set(|h| h.next = Some(next));
+    let l = hub(&f).list().await.unwrap();
+    assert_eq!(l.problems[0].kind, Kind::Unread, "{:?}", l.problems);
+    // and one that is not there says so
+    f.set(|h| (h.next, h.api_status) = (None, 404));
+    let l = hub(&f).list().await.unwrap();
+    assert_eq!(l.problems[0].kind, Kind::Gone);
 }

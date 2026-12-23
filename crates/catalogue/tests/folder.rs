@@ -169,3 +169,26 @@ async fn a_file_that_changes_while_it_is_read_is_an_error() {
         assert!(end.is_err(), "{now}");
     }
 }
+
+/// A disk that is not mounted leaves its folder, empty.
+#[tokio::test]
+async fn an_empty_folder_is_no_answer() {
+    let t = tree("unmounted");
+    let s = Folder::new(&t.0).unwrap();
+    assert_eq!(s.list().await.unwrap().models.len(), 1);
+    let away = t.0.with_extension("away");
+    std::fs::rename(t.0.join("sep"), &away).unwrap();
+    for e in std::fs::read_dir(&t.0).unwrap() {
+        std::fs::remove_file(e.unwrap().path()).unwrap();
+    }
+    let e = s.list().await.unwrap_err();
+    assert!(e.to_string().contains("mounted"), "{e}");
+    let e = s.resolve("sep", &exact("7be21c0")).await.unwrap_err();
+    assert!(matches!(e, SourceError::Other(_)), "{e:?}");
+    // with anything in it, a model that is missing is missing
+    std::fs::write(t.0.join("README"), "").unwrap();
+    assert!(s.list().await.unwrap().models.is_empty());
+    let e = s.resolve("sep", &exact("7be21c0")).await.unwrap_err();
+    assert!(matches!(e, SourceError::NotThere(_)), "{e:?}");
+    std::fs::remove_dir_all(away).unwrap();
+}

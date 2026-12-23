@@ -96,8 +96,8 @@ pub struct Listing {
     pub problems: Vec<Problem>,
 }
 
-/// `Whole` replaces an earlier reading. Of one that is `Partly` read something is missing: `Problem::kind` says of each whether an
-/// earlier reading of it still counts.
+/// Of one that is `Partly` read something is missing, and not everything that is missing stands in `problems`. What an earlier
+/// reading had is over only when a problem of its name is `Kind::Gone`, or when `Registry::has` says so.
 #[derive(Debug, Clone, PartialEq)]
 #[must_use]
 pub enum Reading {
@@ -130,8 +130,10 @@ enum No {
     Realm,
     /// It keeps its content on another host.
     Elsewhere,
-    /// An answer that cannot be used.
+    /// An answer that cannot be used. The next one may be better.
     Wrong(String),
+    /// It was read whole, and is nothing for us.
+    Unfit(String),
 }
 
 impl No {
@@ -149,9 +151,9 @@ impl No {
     }
 
     fn kind(&self) -> Kind {
-        match self.trouble() || matches!(self, No::Elsewhere) {
-            true => Kind::Unread,
-            false => Kind::Gone,
+        match self {
+            No::Unfit(_) | No::Status(StatusCode::NOT_FOUND) => Kind::Gone,
+            _ => Kind::Unread,
         }
     }
 
@@ -173,7 +175,7 @@ impl No {
             No::Elsewhere => {
                 "it keeps its content on another host, which is not followed: no image says what it is".into()
             }
-            No::Gone(w) | No::Wrong(w) => clean(w, 200),
+            No::Gone(w) | No::Wrong(w) | No::Unfit(w) => clean(w, 200),
         }
     }
 }
@@ -311,6 +313,20 @@ impl Registry {
             .unwrap_or(Err(RegistryError::Silent))
     }
 
+    /// Whether this tag is there now; `None` when the registry gives no clear answer. For one that an earlier reading had and the
+    /// last one does not mention.
+    pub async fn has(&self, repository: &str, tag: &str) -> Option<bool> {
+        if !self.cfg.repositories.iter().any(|r| r == repository) || !is_tag(tag) {
+            return None;
+        }
+        let url = self.at(repository, &format!("manifests/{tag}")).ok()?;
+        match self.ask(Method::HEAD, repository, url).await {
+            Ok(_) => Some(true),
+            Err(No::Status(StatusCode::NOT_FOUND)) => Some(false),
+            Err(_) => None,
+        }
+    }
+
     /// How many digests are known.
     pub fn remembered(&self) -> usize {
         lock(&self.known).len()
@@ -433,7 +449,12 @@ impl Registry {
             return Err(No::Wrong("not a sha256 digest".into()));
         }
         let url = self.at(repo, &format!("{kind}/{digest}"))?;
-        let (_, body) = self.ask(Method::GET, repo, url).await?;
+        // it is the content that is not there, and not the tag
+        let r = self.ask(Method::GET, repo, url).await.map_err(|e| match e {
+            No::Status(StatusCode::NOT_FOUND) => No::Wrong("its content is not there".into()),
+            e => e,
+        });
+        let (_, body) = r?;
         match digest_of(&body) == digest {
             true => Ok(body),
             false => Err(No::Wrong("its content is not what its digest says".into())),
@@ -493,7 +514,7 @@ impl Registry {
         let mut variant = None;
         if let Some(entries) = m.manifests.take() {
             if m.config.is_some() {
-                return Err(No::Wrong(MIXED.into()));
+                return Err(No::Unfit(MIXED.into()));
             }
             // what a build adds about itself stands there too, for the platform `unknown`
             let of = |p: &Part| {
@@ -505,9 +526,9 @@ impl Registry {
             let mut fit: Vec<_> = entries.iter().filter_map(|p| Some((of(p)?, p))).collect();
             fit.sort_by(|a, b| a.0.cmp(&b.0));
             let (v, p) = match &fit[..] {
-                [] => return Err(No::Wrong(NONE.into())),
+                [] => return Err(No::Unfit(NONE.into())),
                 [a, b, ..] if a.0 == b.0 => {
-                    return Err(No::Wrong("two images for the same linux/amd64".into()));
+                    return Err(No::Unfit("two images for the same linux/amd64".into()));
                 }
                 [(v, p), ..] => (v, p),
             };
@@ -515,12 +536,12 @@ impl Registry {
             m = json(&self.content(repo, "manifests", &image_digest).await?)?;
         }
         let (Some(config), None) = (m.config, &m.manifests) else {
-            return Err(No::Wrong(MIXED.into()));
+            return Err(No::Unfit(MIXED.into()));
         };
         let c: Config = json(&self.content(repo, "blobs", &config.digest).await?)?;
         // an index can say another platform than the image itself
         if !ours(&c.platform) {
-            return Err(No::Wrong(NONE.into()));
+            return Err(No::Unfit(NONE.into()));
         }
         let parts = m.layers.iter().chain([&config]);
         let k = Known {
@@ -569,6 +590,7 @@ impl Registry {
                     format!("{left} of {} tags are not read", tags.len()),
                     Kind::Note,
                 );
+                failed = true;
             }
             asks.extend(tags.into_iter().take(max).map(|t| (repo.clone(), t)));
         }

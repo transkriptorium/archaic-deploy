@@ -30,9 +30,10 @@ pub struct Problem {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
-    /// The source answered: it is not there, or can't be used as it is. What was read of it before is over.
+    /// The source said clearly that it is not there, or it was read whole and can't be used as it is. What was read of it before
+    /// is over.
     Gone,
-    /// It was not asked or did not answer just now. What was read of it before is the best there is.
+    /// Everything else: not asked, no answer, or none that is clear. What was read of it before is the best there is.
     Unread,
     /// A remark. What it speaks of is listed.
     Note,

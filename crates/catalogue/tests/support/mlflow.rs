@@ -129,6 +129,8 @@ pub struct Shelf {
     pub no_ranges: bool,
     /// Ids whose run or logged model answers 500.
     pub sick: Vec<String>,
+    /// With which `raw` is answered; 0 is 200.
+    pub raw_status: u16,
     pub metrics: Value,
     pub redirect_files: Option<String>,
     pub hang: bool,
@@ -181,6 +183,7 @@ impl Fake {
             basic: None,
             no_ranges: false,
             sick: vec![],
+            raw_status: 0,
             metrics: json!([{"key": "val_cer", "value": 0.05, "timestamp": 1, "step": 0}]),
             redirect_files: None,
             hang: false,
@@ -312,7 +315,10 @@ async fn answer(State(shelf): State<Arc<Mutex<Shelf>>>, req: Request) -> Respons
     let sick = |id: &str| s.sick.iter().any(|x| x == id);
     let api = path.strip_prefix("/api/2.0/mlflow/").unwrap_or_default();
     if let (Some(raw), false) = (&s.raw, api.is_empty()) {
-        return say(200, raw.clone());
+        return say(
+            if s.raw_status == 0 { 200 } else { s.raw_status },
+            raw.clone(),
+        );
     }
     if let Some((id, "artifacts/directories")) = api
         .strip_prefix("logged-models/")

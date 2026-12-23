@@ -126,6 +126,14 @@ pub struct ModelVersion {
     pub measures: Vec<Measure>,
     /// Unix seconds.
     pub created: Option<u64>,
+    /// False: its size or its measures could not be read just now. Those of an earlier reading still count, as a version does not
+    /// change.
+    #[serde(default = "yes")]
+    pub whole: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

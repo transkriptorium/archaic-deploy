@@ -167,12 +167,12 @@ async fn a_reading_says_whether_it_is_whole() {
     let mut c = cfg(&f);
     let whole = registry(c.clone()).read().await;
     assert!(matches!(whole, Ok(Reading::Whole(_))), "{whole:?}");
-    // tags left out by the limit are no failure
+    // tags left out by the limit are no failure, and still not all there is
     c.max_tags = 1;
-    let whole = registry(c.clone()).read().await;
+    let part = registry(c.clone()).read().await;
     assert!(
-        matches!(&whole, Ok(Reading::Whole(l)) if l.problems.len() == 1),
-        "{whole:?}"
+        matches!(&part, Ok(Reading::Partly(l)) if l.problems[0].kind == Kind::Note),
+        "{part:?}"
     );
     c.max_tags = 500;
     f.manifest("archaic/lines", "3", b"rubbish".to_vec());
@@ -312,4 +312,88 @@ fn a_repository_has_the_official_form() {
     for r in ["a", "archaic/deploy-pero", "a__b/c.d", "a--b"] {
         assert!(ok(r), "{r}");
     }
+}
+
+/// Whoever keeps the last reading throws away what is gone, so that is said only of what is clear.
+#[tokio::test]
+async fn only_what_is_clearly_so_is_gone() {
+    let f = Fake::start().await;
+    f.image("archaic/lines", "1", &[]);
+    let of = async |sick: Option<u16>| {
+        f.set(|s| {
+            s.sick_tags.clear();
+            s.sick_tags.extend(sick.map(|c| ("2".to_owned(), c)));
+        });
+        let l = registry(cfg(&f)).all().await.unwrap();
+        assert_eq!(l.problems[0].what, "archaic/lines:2");
+        l.problems[0].kind
+    };
+    // a page of something in between, instead of the manifest
+    f.manifest("archaic/lines", "2", b"<html>back soon</html>".to_vec());
+    assert_eq!(of(None).await, Kind::Unread);
+    f.manifest("archaic/lines", "2", index(vec![]));
+    assert_eq!(of(None).await, Kind::Gone, "read whole, and nothing for us");
+    for (status, kind) in [
+        (404, Kind::Gone),
+        (401, Kind::Unread),
+        (403, Kind::Unread),
+        (408, Kind::Unread),
+        (410, Kind::Unread),
+        (500, Kind::Unread),
+    ] {
+        assert_eq!(of(Some(status)).await, kind, "{status}");
+    }
+    // content that is another one, or not there: the tag itself is
+    f.set(|s| s.sick_tags.clear());
+    let d = f.image("archaic/lines", "2", &[("n", "2")]);
+    f.set(|s| drop(s.content.insert(d.clone(), b"{}".to_vec())));
+    assert_eq!(of(None).await, Kind::Unread);
+    // its settings are not there, and the tag is
+    let (config, _, _) = support::image(&[("n", "3")]);
+    f.image("archaic/lines", "2", &[("n", "3")]);
+    f.set(|s| drop(s.content.remove(&digest(&config))));
+    assert_eq!(of(None).await, Kind::Unread);
+}
+
+/// For one that an earlier reading had and the last one does not mention.
+#[tokio::test]
+async fn a_tag_can_be_asked_for_by_its_name() {
+    let f = Fake::start().await;
+    f.image("archaic/lines", "1", &[]);
+    f.image("archaic/lines", "2", &[]);
+    let r = registry(cfg(&f));
+    assert_eq!(r.has("archaic/lines", "1").await, Some(true));
+    assert_eq!(r.has("archaic/lines", "3").await, Some(false));
+    f.set(|s| s.sick_tags.extend([("2".to_owned(), 503)]));
+    assert_eq!(r.has("archaic/lines", "2").await, None);
+    // only what the settings name is ever asked for, and no name is a path
+    let before = f.asked("");
+    assert_eq!(r.has("archaic/other", "1").await, None);
+    assert_eq!(r.has("archaic/lines", "../x").await, None);
+    assert_eq!(f.asked(""), before);
+}
+
+#[tokio::test]
+async fn a_list_that_is_cut_makes_nothing_gone() {
+    let f = Fake::start().await;
+    f.image("archaic/lines", "1", &[]);
+    f.image("archaic/other", "1", &[]);
+    let mut c = cfg(&f);
+    c.repositories.push("archaic/other".into());
+    // a next page without end
+    f.set(|s| {
+        s.page = 1;
+        s.next_page = Some("/v2/archaic/lines/tags/list?n=1".into());
+    });
+    let r = registry(c).read().await;
+    let problems = match r {
+        Ok(Reading::Whole(l) | Reading::Partly(l)) => l.problems,
+        Err(RegistryError::Nothing(p)) => p,
+        Err(e) => panic!("{e}"),
+    };
+    assert!(!problems.is_empty());
+    assert!(
+        problems.iter().all(|p| p.kind == Kind::Unread),
+        "{problems:?}"
+    );
 }

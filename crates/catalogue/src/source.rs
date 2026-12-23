@@ -26,6 +26,9 @@ pub enum SourceError {
     /// It is there and can't be deployed as it is.
     #[error("{0}")]
     Unusable(String),
+    /// About this one model, no answer that is clear.
+    #[error("{0}")]
+    Unsure(String),
     #[error("the source cannot be read: {0}")]
     Other(String),
 }
@@ -35,7 +38,9 @@ impl SourceError {
     pub(crate) fn kind(&self) -> Kind {
         match self {
             Self::NotThere(_) | Self::Unusable(_) => Kind::Gone,
-            Self::Settings(_) | Self::Refused | Self::Silent | Self::Other(_) => Kind::Unread,
+            Self::Settings(_) | Self::Refused | Self::Silent | Self::Unsure(_) | Self::Other(_) => {
+                Kind::Unread
+            }
         }
     }
 }

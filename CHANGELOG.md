@@ -7,7 +7,8 @@
 - New: `HuggingFace`, a source for models of the Hub that the settings name by their commit. `Said` has the variant `Files`.
 - Of a model of the Hub only the files that its format needs are handed over. `ModelFacts` says whether they are pickle files (`pickle`), whether the model brings code of its own (`own_code`), which comes along only when the settings say so for that model, and whether its authors ask for something first (`gated`). `None` is "nobody looked".
 - Our own list of facts now wins over a model's card. A tag in the registry still wins over the list, and so does the format that the files show.
-- `Problem` says its `kind`: `gone` (the source answered: what was read before is over), `unread` (not asked or no answer just now: what was read before still counts) or `note` (what it speaks of is listed). So a reading in which the source fell silent half way no longer looks like one in which models are gone.
+- `Problem` says its `kind`: `gone` only when the source said clearly that it is not there, or when it was read whole and can't be used; `unread` for everything else, such as no answer, a refusal, a list that was cut or a page of something in between; `note` for a remark. Whoever keeps the last reading lets an entry go only when it is `gone`, or when `Registry::has` or `ModelSource::resolve` says so for exactly that name.
+- `ModelVersion::whole` is false when its size or measures could not be read just now. An empty model folder is an error: a disk that is not mounted looks the same. `SourceError` has `Unsure`.
 - Fixed: `Registry::read` could not be run in a spawned task (its future was not `Send` for the compiler), so no program could read in the background.
 
 ### Node
