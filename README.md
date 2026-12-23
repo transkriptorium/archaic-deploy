@@ -72,6 +72,7 @@ with `local.yaml` like `examples/fleet-local.yaml`. Schemas, naming, placement a
 |---|---|
 | `archaic-deploy-core` | The model: deployments file, settings per service, readiness, the GPU fit check, the lifecycle (`Manager`: apply, adopt, reconcile, restart, idle stop), leases, `needs` and `ensure`/`resolve`. No I/O of its own. |
 | `archaic-deploy-docker` | The container runtime on bollard: create, start, stop, state and logs of containers it labelled. |
+| `archaic-deploy-catalogue` | Reads what can be deployed: the images of named repositories of a registry and what each says about itself ([images/README.md](images/README.md)). |
 | `archaic-deploy-agent` | `archaic-deploy-agent`, a small HTTP server that runs on a GPU host and starts containers for a remote manager, under a start policy. Reads the GPUs through NVML. Also the client the manager uses. |
 | `archaic-deploy-server` | `archaic-deploy-server`, the manager as a service: applies the file, runs the reconcile loop, and serves the HTTP API (`/v1/deployments`, `/v1/needs/resolve`). |
 | `archaic-deploy-cli` | The `archaic-deploy` command. |
