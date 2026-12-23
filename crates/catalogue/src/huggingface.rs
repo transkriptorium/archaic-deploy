@@ -69,7 +69,7 @@ const NO_WEIGHTS: [&str; 8] = [
     "openvino_",
     "sampler",
 ];
-/// What comes along with any format: settings, words and texts, which nothing runs.
+/// What comes along with any format: settings, words and texts. None is a program; what a loader does with them is told in the docs.
 const BESIDE: [&str; 9] = [
     ".json",
     ".txt",
@@ -561,6 +561,7 @@ impl ModelSource for HuggingFace {
                             SourceError::NotThere(w) => w.clone(),
                             e => e.to_string(),
                         },
+                        kind: e.kind(),
                     });
                     if matches!(e, SourceError::Silent | SourceError::Other(_)) {
                         trouble.get_or_insert(e);

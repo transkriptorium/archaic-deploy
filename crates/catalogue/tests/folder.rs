@@ -1,7 +1,7 @@
 use std::os::unix::fs::symlink;
 use std::path::PathBuf;
 
-use archaic_deploy_catalogue::{Folder, ModelSource, SourceError};
+use archaic_deploy_catalogue::{Folder, Kind, ModelSource, SourceError};
 use archaic_deploy_core::{ModelFile, VersionAsk, digest_of};
 use futures_util::StreamExt;
 
@@ -85,6 +85,7 @@ async fn what_is_not_whole_is_listed_as_a_problem_and_not_given() {
         let l = s.list().await.unwrap();
         assert!(l.models.is_empty(), "{word}");
         assert_eq!(l.problems[0].what, "sep 7be21c0");
+        assert_eq!(l.problems[0].kind, Kind::Gone, "{word}");
         assert!(l.problems[0].why.contains(word), "{word}: {:?}", l.problems);
         let r = s.resolve("sep", &exact("7be21c0")).await;
         assert!(matches!(r, Err(SourceError::Unusable(_))), "{word}: {r:?}");
@@ -146,6 +147,7 @@ async fn a_folder_that_cannot_be_read_hides_no_other() {
     std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o755)).unwrap();
     assert_eq!(l.models.len(), 1);
     assert_eq!(l.problems[0].what, "closed");
+    assert_eq!(l.problems[0].kind, Kind::Unread);
 }
 
 #[tokio::test]

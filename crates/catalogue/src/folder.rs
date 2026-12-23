@@ -9,7 +9,7 @@ use archaic_deploy_core::{ModelFacts, ModelFile, ModelVersion, VersionAsk, check
 use async_trait::async_trait;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
-use crate::{ByteStream, ModelListing, ModelSource, Problem, SourceError, source::exactly};
+use crate::{ByteStream, Kind, ModelListing, ModelSource, Problem, SourceError, source::exactly};
 
 const SUMS: &str = "SHA256SUMS";
 const PIECE: usize = 1 << 20;
@@ -147,6 +147,7 @@ impl ModelSource for Folder {
                 problems.push(Problem {
                     what: name.clone(),
                     why: e.to_string(),
+                    kind: Kind::Unread,
                 });
                 vec![]
             });
@@ -156,6 +157,7 @@ impl ModelSource for Folder {
                     Err(e) => problems.push(Problem {
                         what: format!("{name} {version}"),
                         why: e.to_string(),
+                        kind: e.kind(),
                     }),
                 }
             }

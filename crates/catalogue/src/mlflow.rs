@@ -18,7 +18,8 @@ use serde_json::Value;
 use url::Url;
 
 use crate::{
-    Account, ByteStream, ModelListing, ModelSource, Problem, SourceError, http, source::rest_of,
+    Account, ByteStream, Kind, ModelListing, ModelSource, Problem, SourceError, http,
+    source::rest_of,
 };
 
 /// Versions whose run and files are looked at at once.
@@ -528,6 +529,7 @@ impl Mlflow {
                 problems.push(Problem {
                     what: format!("{what} {name}"),
                     why: clean(&format!("not what was expected: {e}"), 200),
+                    kind: Kind::Gone,
                 })
             })
             .ok()
@@ -635,6 +637,7 @@ impl ModelSource for Mlflow {
         problems.extend(odd.iter().map(|v| Problem {
             what: clean(&v.name, 100),
             why: "its name or version holds characters that are not read".into(),
+            kind: Kind::Gone,
         }));
         // what is gone is forgotten, and what is new is looked at, as far as the time goes
         let there: HashSet<Which> = fine.iter().map(|v| which(v)).collect();
@@ -680,6 +683,8 @@ impl ModelSource for Mlflow {
                     problems.push(Problem {
                         what: format!("{} {}", w.0, w.1),
                         why: e.to_string(),
+                        // it is listed, without its size or measures
+                        kind: Kind::Note,
                     });
                     partly.insert(w, k);
                 }
@@ -689,6 +694,7 @@ impl ModelSource for Mlflow {
             problems.push(Problem {
                 what: self.cfg.url.host_str().unwrap_or_default().into(),
                 why: format!("{left} versions were not looked at in time, so their size and measures are not known yet: the next reading goes on with them"),
+                kind: Kind::Note,
             });
         }
         let known = self.known().clone();

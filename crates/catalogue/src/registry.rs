@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use url::Url;
 
-use crate::{Account, Problem, http};
+use crate::{Account, Kind, Problem, http};
 
 /// Requests in flight at once.
 const AT_ONCE: usize = 8;
@@ -96,8 +96,8 @@ pub struct Listing {
     pub problems: Vec<Problem>,
 }
 
-/// `Whole` replaces an earlier reading. Of one that is `Partly` read, what stands in `problems` is missing though it may be there:
-/// an earlier reading of it is still the best there is.
+/// `Whole` replaces an earlier reading. Of one that is `Partly` read something is missing: `Problem::kind` says of each whether an
+/// earlier reading of it still counts.
 #[derive(Debug, Clone, PartialEq)]
 #[must_use]
 pub enum Reading {
@@ -146,6 +146,13 @@ impl No {
             || self.refused()
             || matches!(self, No::Gone(_))
             || matches!(self, No::Status(s) if s.is_server_error())
+    }
+
+    fn kind(&self) -> Kind {
+        match self.trouble() || matches!(self, No::Elsewhere) {
+            true => Kind::Unread,
+            false => Kind::Gone,
+        }
     }
 
     fn refused(&self) -> bool {
@@ -537,15 +544,15 @@ impl Registry {
         let mut elsewhere = false;
         let max = self.cfg.max_tags;
         for repo in &self.cfg.repositories {
-            let mut say = |why| {
+            let mut say = |why, kind| {
                 let what = repo.clone();
-                problems.push(Problem { what, why });
+                problems.push(Problem { what, why, kind });
             };
             let (tags, odd) = match self.tags(repo).await {
                 Ok(t) => t,
                 Err(e) if e.whole() => return Err(e.into()),
                 Err(e) => {
-                    say(e.why());
+                    say(e.why(), e.kind());
                     failed = true;
                     if e.trouble() {
                         trouble.get_or_insert(e);
@@ -554,17 +561,20 @@ impl Registry {
                 }
             };
             if odd > 0 {
-                say(format!("{odd} names in its list are no tags"));
+                say(format!("{odd} names in its list are no tags"), Kind::Note);
             }
             if tags.len() > max {
                 let left = tags.len() - max;
-                say(format!("{left} of {} tags are not read", tags.len()));
+                say(
+                    format!("{left} of {} tags are not read", tags.len()),
+                    Kind::Note,
+                );
             }
-            asks.extend(tags.into_iter().take(max).map(|t| (repo, t)));
+            asks.extend(tags.into_iter().take(max).map(|t| (repo.clone(), t)));
         }
         let read: Vec<_> = stream::iter(asks)
             .map(|(repo, tag)| async move {
-                match self.one(repo, &tag).await {
+                match self.one(&repo, &tag).await {
                     Err(e) if e.whole() => Err(RegistryError::from(e)),
                     r => Ok((repo, tag, r)),
                 }
@@ -572,7 +582,7 @@ impl Registry {
             .buffered(AT_ONCE)
             .try_collect()
             .await?;
-        let mut images: BTreeMap<(&String, String), Image> = BTreeMap::new();
+        let mut images: BTreeMap<(String, String), Image> = BTreeMap::new();
         for (repo, tag, r) in read {
             match r {
                 Ok((digest, k)) => {
@@ -586,7 +596,9 @@ impl Registry {
                         image_digest: k.image_digest,
                         platform: k.platform,
                     };
-                    let i = images.entry((repo, digest.clone())).or_insert_with(new);
+                    let i = images
+                        .entry((repo.clone(), digest.clone()))
+                        .or_insert_with(new);
                     i.tags.push(tag);
                 }
                 Err(No::Elsewhere) if std::mem::replace(&mut elsewhere, true) => {}
@@ -595,7 +607,11 @@ impl Registry {
                         No::Elsewhere => self.cfg.host.clone(),
                         _ => format!("{repo}:{tag}"),
                     };
-                    problems.push(Problem { what, why: e.why() });
+                    problems.push(Problem {
+                        what,
+                        why: e.why(),
+                        kind: e.kind(),
+                    });
                     failed = true;
                     if e.trouble() {
                         trouble.get_or_insert(e);

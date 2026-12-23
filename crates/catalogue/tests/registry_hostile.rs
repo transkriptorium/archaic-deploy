@@ -2,7 +2,7 @@
 
 mod support;
 
-use archaic_deploy_catalogue::{Image, Reading, RegistryCfg, RegistryError};
+use archaic_deploy_catalogue::{Image, Kind, Reading, RegistryCfg, RegistryError};
 use serde_json::{Value, json};
 use support::{All, Fake, LABEL, description, digest, image, registry};
 
@@ -53,6 +53,11 @@ async fn of_several_for_amd64_the_plain_one_is_taken_and_named() {
     assert_eq!(of("v3").platform, "linux/amd64/v3");
     assert_eq!(l.problems.len(), 1);
     assert_eq!(l.problems[0].what, "archaic/lines:twice");
+    assert_eq!(
+        l.problems[0].kind,
+        Kind::Gone,
+        "it was read, and cannot be used"
+    );
 }
 
 #[tokio::test]
@@ -118,6 +123,7 @@ async fn the_newest_versions_are_kept_when_there_are_too_many() {
         ["0.10.0", "0.11.0-rc1", "1.0", "latest", "v0.11.0"]
     );
     assert!(l.problems[0].why.contains("3 of 8"), "{:?}", l.problems);
+    assert_eq!(l.problems[0].kind, Kind::Note);
     c.max_tags = 2;
     let l = registry(c).all().await.unwrap();
     assert_eq!(tags(&l.images), ["1.0", "latest"]);

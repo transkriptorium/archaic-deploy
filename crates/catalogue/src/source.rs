@@ -9,7 +9,7 @@ use futures_util::{Stream, StreamExt, stream};
 use reqwest::header::CONTENT_RANGE;
 use serde::{Deserialize, Serialize};
 
-use crate::{Problem, http};
+use crate::{Kind, Problem, http};
 
 /// No text of it holds an account.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -28,6 +28,16 @@ pub enum SourceError {
     Unusable(String),
     #[error("the source cannot be read: {0}")]
     Other(String),
+}
+
+impl SourceError {
+    /// What it means for the one model that it is about.
+    pub(crate) fn kind(&self) -> Kind {
+        match self {
+            Self::NotThere(_) | Self::Unusable(_) => Kind::Gone,
+            Self::Settings(_) | Self::Refused | Self::Silent | Self::Other(_) => Kind::Unread,
+        }
+    }
 }
 
 impl From<ModelError> for SourceError {
