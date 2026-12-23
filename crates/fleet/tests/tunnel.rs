@@ -441,6 +441,7 @@ fn wire_bodies_round_trip_json() {
         deployments: vec![serde_json::from_value(deployment).unwrap()],
         allow_moves: false,
         force_leases: true,
+        proceed_without: Default::default(),
     };
     let json = round_trips(&apply);
     assert_eq!(json["phase"], "start");

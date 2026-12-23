@@ -1,7 +1,6 @@
 //! The lifecycle: deploy, reconcile, stop, logs, and adoption of running containers.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -143,9 +142,7 @@ impl Entry {
     }
 
     fn url(&self) -> Url {
-        let p = &self.d.placement;
-        let addr = SocketAddr::new(p.bind.ip(), p.port.into_inner());
-        Url::parse(&format!("http://{addr}")).expect("socket address makes a valid url")
+        self.d.placement.url()
     }
 
     fn go(&mut self, ev: &Event) -> Result<(), ManagerError> {

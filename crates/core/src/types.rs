@@ -189,6 +189,14 @@ pub struct Placement {
     pub cpu_only: bool,
 }
 
+impl Placement {
+    /// Where the service answers.
+    pub fn url(&self) -> Url {
+        let addr = std::net::SocketAddr::new(self.bind.ip(), self.port.into_inner());
+        Url::parse(&format!("http://{addr}")).expect("socket address makes a valid url")
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PolicyKind {

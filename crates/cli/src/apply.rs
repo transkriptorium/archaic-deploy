@@ -1,13 +1,15 @@
 //! `apply`: the step that changes machines. The work is core's `apply_items`; this prints it.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use archaic_deploy_core::{
-    Action, ApplyOpts, ApplyStep, Fail, Plan, Skip, StepOutcome, apply_items, check_fresh,
-    state_line,
+    Action, ApplyOpts, ApplyStep, ContainerState, DeploymentName, Fail, HostName, Plan, PlanItem,
+    PolicyKind, Skip, Standing, State, StepOutcome, apply_items, check_fresh, standing, state_line,
+    state_str,
 };
 
 use crate::{Computed, Probe, R};
@@ -16,6 +18,7 @@ pub(crate) struct Opts<'a> {
     pub saved: Option<&'a Path>,
     pub allow_moves: bool,
     pub force_leases: bool,
+    pub proceed_without: &'a [String],
     pub wait: Duration,
     pub poll: Duration,
 }
@@ -66,9 +69,23 @@ pub(crate) async fn apply(c: Computed, probe: Probe, o: &Opts<'_>, out: &mut dyn
         ));
     }
     let probe = probe.unwrap_or_else(|| Arc::new(archaic_deploy_agent::HttpProbe::new()));
+    let asks = probe.clone();
+    // a mistyped name would only be noticed when the wait is over
+    let mut proceed_without = BTreeSet::new();
+    for n in o.proceed_without {
+        let stays = |i: &&PlanItem| {
+            !matches!(i.action, Action::Create | Action::Delete) && i.name.as_ref() as &str == n
+        };
+        let it = plan.items.iter().find(stays);
+        let it = it.ok_or_else(|| {
+            format!("--proceed-without {n}: nothing of that name stays; nothing was changed")
+        })?;
+        proceed_without.insert(it.name.clone());
+    }
     let ao = ApplyOpts {
         allow_moves: o.allow_moves,
         force_leases: o.force_leases,
+        proceed_without,
         wait: o.wait,
         poll: o.poll,
     };
@@ -89,9 +106,35 @@ pub(crate) async fn apply(c: Computed, probe: Probe, o: &Opts<'_>, out: &mut dyn
         drop(tx);
         r
     };
+    // what was seen running and not ready, last time it was heard of
+    let mut loading = BTreeMap::new();
+    let mut started = BTreeSet::new();
+    // what stays and holds the stops up
+    let mut kept = BTreeSet::new();
     let print = async {
         let mut res = Ok(());
         while let Some(s) = rx.recv().await {
+            if s.action == Action::Keep
+                && let StepOutcome::Progress { state, .. } = &s.outcome
+            {
+                match state {
+                    State::Ready => drop(kept.remove(&s.name)),
+                    _ => drop(kept.insert(s.name.clone())),
+                }
+            }
+            match &s.outcome {
+                StepOutcome::Started => {
+                    started.insert(s.name.clone());
+                    loading.insert(s.name.clone(), s.host.clone());
+                }
+                StepOutcome::Progress { state, .. }
+                    if !matches!(state, State::Ready | State::Failed) =>
+                {
+                    loading.insert(s.name.clone(), s.host.clone());
+                }
+                StepOutcome::Progress { .. } | StepOutcome::Ready => drop(loading.remove(&s.name)),
+                _ => {}
+            }
             if let (Some(l), Ok(())) = (line(&s), &res) {
                 res = writeln!(out, "{l}").map_err(w);
             }
@@ -100,6 +143,42 @@ pub(crate) async fn apply(c: Computed, probe: Probe, o: &Opts<'_>, out: &mut dyn
     };
     let (r, printed) = tokio::join!(run, print);
     printed?;
+    // what was started has its own lines, and what was skipped is not where the plan would have it
+    let ignore = |n: &DeploymentName| {
+        let changes = |i: &PlanItem| !matches!(i.action, Action::Keep | Action::Delete);
+        started.contains(n) || plan.items.iter().any(|i| i.name == *n && changes(i))
+    };
+    let now = standing(&c.d.file, &ignore, &c.hosts, &*asks).await;
+    let mut say = |l: String| writeln!(out, "{l}").map_err(w);
+    let memory = |n: &DeploymentName, host: &HostName| {
+        format!(
+            "{n} still runs on {host} and holds its memory; to stop it, on {host}: docker rm -f archaic-deploy-{n}"
+        )
+    };
+    for (n, host) in &loading {
+        if started.contains(n) {
+            say(memory(n, host))?;
+        }
+    }
+    let asleep = |s: &&Standing| {
+        s.deployment.policy.kind != PolicyKind::AlwaysOn
+            && s.container == Some(ContainerState::Missing)
+    };
+    for s in now.iter().filter(|s| s.state != State::Ready && !asleep(s)) {
+        let n = &s.deployment.name;
+        let why = s.why.clone().unwrap_or_else(|| state_str(s.state));
+        // the wait for it ended the apply
+        if kept.contains(n) && r.is_err() {
+            say(format!(
+                "{n} is kept and is not ready ({why}); to stop the rest all the same: --proceed-without {n}"
+            ))?;
+        } else {
+            say(format!("{n} is kept and is not ready ({why})"))?;
+        }
+        if s.runs() {
+            say(memory(n, &s.deployment.placement.host))?;
+        }
+    }
     let sum = r?;
     if !sum.ready {
         writeln!(out, "starts are not ready: nothing more was stopped").map_err(w)?;

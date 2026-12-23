@@ -115,6 +115,8 @@ pub struct SwitchProbe {
     pub up: Arc<AtomicBool>,
     pub delay_ms: Arc<AtomicU64>,
     pub inflight: Arc<AtomicU64>,
+    /// The next answers, before `up` counts.
+    pub next: Arc<Mutex<std::collections::VecDeque<bool>>>,
 }
 
 impl SwitchProbe {
@@ -123,6 +125,7 @@ impl SwitchProbe {
             up: Arc::new(AtomicBool::new(true)),
             delay_ms: Arc::default(),
             inflight: Arc::default(),
+            next: Arc::default(),
         }
     }
 }
@@ -134,8 +137,10 @@ impl Probe for SwitchProbe {
         let ms = self.delay_ms.load(Ordering::SeqCst);
         tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
         self.inflight.fetch_sub(1, Ordering::SeqCst);
+        let next = self.next.lock().unwrap().pop_front();
+        let up = next.unwrap_or_else(|| self.up.load(Ordering::SeqCst));
         Observed {
-            health: self.up.load(Ordering::SeqCst).then_some(HealthReport {
+            health: up.then_some(HealthReport {
                 ok: true,
                 model: None,
             }),

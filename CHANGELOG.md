@@ -16,6 +16,11 @@
 - New: `archaic_deploy_catalogue::Store`, the folder of models by digest, for a node and for a control; both may use one folder.
 - `RunCfg` has the new public field `weights`, so code that builds it field by field needs it.
 
+### apply
+
+- **A second `apply` no longer stops the old service before its successor is ready.** After an apply that gave up waiting, the next one took the containers that were still loading for unchanged, waited for nothing, stopped what they replace and ended with 0. Now everything that stays must run and answer before anything is deleted, on a node too; a move's source goes when its own target runs and answers. An apply that stops nothing doesn't wait for what it keeps. Nothing is deleted either when something was skipped (`--allow-moves`, leases), as that may be the successor. `--proceed-without <name>` goes past one that is kept or was skipped; the output names it. An apply without changes says what does not answer. A dead on-demand service holds up only the container of its own name. While a node waits before a stop, crashes are repaired and services can be woken. `ApplyOpts` and `NodeApply` have the new field `proceed_without`; a node of before is only sent it when it is used.
+- `archaic-deploy apply` says how to stop a container that did not get ready: it keeps its card's memory.
+
 ### Registry
 
 - `Registry::read` gives a `Reading`, `Whole` or `Partly`, and an error when it could read nothing, so that whoever keeps the last reading cannot overlook it. `latest` is always among the tags that are read, and signatures (`sha256-....sig`) are not taken for images.

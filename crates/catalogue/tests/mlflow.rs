@@ -527,3 +527,19 @@ async fn a_long_list_with_long_descriptions_is_read() {
     let l = mlflow(&f).list().await.unwrap();
     assert!(l.problems.is_empty(), "{:?}", l.problems);
 }
+
+/// Its files are in a store that MLflow only names: no later reading will know more.
+#[tokio::test]
+async fn files_outside_of_mlflow_are_not_asked_about_again() {
+    let f = Fake::start().await;
+    f.set(|s| s.versions = vec![version("1", "s3://bucket.example/m", RUN)]);
+    let m = mlflow(&f);
+    let l = m.list().await.unwrap();
+    assert_eq!(l.models[0].facts.size_bytes, None);
+    assert_eq!(l.models[0].measures.len(), 1);
+    let before = f.asked().len();
+    let l = m.list().await.unwrap();
+    // the two lists
+    assert_eq!(f.asked().len() - before, 2);
+    assert_eq!(l.models[0].measures.len(), 1);
+}

@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -16,7 +17,7 @@ use archaic_deploy_catalogue::Store;
 use archaic_deploy_core::{
     Action, ApplyOpts, ApplyStep, BoxFuture, Clock, ContainerSpec, Deployment, DeploymentName,
     DeploymentsFile, Fail, Host, HostName, HostSpec, Lease, Live, Manager, Plan, Probe,
-    StepOutcome, Timing, apply_items, container_spec,
+    StepOutcome, Timing, apply_items, container_spec, wait_standing,
 };
 use archaic_deploy_fleet::wire::{ApplyEvent, Leases, NodeApply, NodeEvent, Phase};
 use serde::{Deserialize, Serialize};
@@ -61,6 +62,8 @@ pub struct Node {
     clock: Arc<dyn Clock>,
     /// Held while a phase runs: a second phase, start and stop get 409.
     phase: Arc<tokio::sync::Mutex<()>>,
+    /// The phase only waits, and changes nothing yet: a service can be started and stopped meanwhile.
+    waits: AtomicBool,
     /// Held by each reconcile pass, a phase's changes, start and stop: they wait for each other.
     busy: Arc<tokio::sync::Mutex<()>>,
     desired: Mutex<Desired>,
@@ -125,6 +128,7 @@ impl Node {
             probe,
             clock,
             phase: Arc::default(),
+            waits: AtomicBool::new(false),
             busy: Arc::default(),
             desired: Mutex::new(desired.clone()),
             leases: Mutex::default(),
@@ -233,7 +237,7 @@ impl Node {
         self.m.reconcile().await;
     }
 
-    /// The start and stop routes: `None` while a phase runs; otherwise both
+    /// Nothing changes but by the caller: `None` while a phase runs; otherwise both
     /// locks, after waiting out a reconcile pass in progress.
     pub async fn hold(
         &self,
@@ -243,6 +247,24 @@ impl Node {
     )> {
         let phase = self.phase.try_lock().ok()?;
         Some((phase, self.busy.lock().await))
+    }
+
+    /// As `hold`, for the start and stop of one service, which also a phase that still waits lets through.
+    pub async fn hold_one(
+        &self,
+    ) -> Option<(
+        Option<tokio::sync::MutexGuard<'_, ()>>,
+        tokio::sync::MutexGuard<'_, ()>,
+    )> {
+        if let Some((phase, busy)) = self.hold().await {
+            return Some((Some(phase), busy));
+        }
+        if !self.waits.load(Ordering::SeqCst) {
+            return None;
+        }
+        let busy = self.busy.lock().await;
+        // the phase may have gone on in the meantime; from here it waits for this lock
+        self.waits.load(Ordering::SeqCst).then_some((None, busy))
     }
 
     /// Holds exactly the control's counts as Manager leases; the new ones are
@@ -436,8 +458,53 @@ impl Node {
             not_started(&why, &BTreeSet::new());
             return;
         }
+        let hosts = [(self.me.clone(), self.host.clone())].into();
+        let given = self.file(a.deployments.clone());
+        let mut wait = self.wait;
+        // a move's source runs here as a delete, and the control saw its target ready: then nothing here is asked
+        let past: BTreeSet<DeploymentName> =
+            match a.items.iter().any(|i| i.action == Action::Delete) {
+                true => a.proceed_without.clone(),
+                false => a.deployments.iter().map(|d| d.name.clone()).collect(),
+            };
+        let mut still = None;
+        if a.phase == Phase::Stop {
+            // The steps of what is kept are not the control's.
+            let (quiet, _) = tokio::sync::mpsc::unbounded_channel();
+            let leave = |n: &DeploymentName| past.contains(n);
+            // a name that stops here stays on another machine, if at all
+            let none = BTreeSet::new();
+            let probe = &*self.probe;
+            let ready = |until| {
+                wait_standing(
+                    &given, &leave, &none, true, &hosts, probe, self.poll, until, &quiet,
+                )
+            };
+            let until = tokio::time::Instant::now() + self.wait;
+            still = loop {
+                // Reconcile goes on meanwhile, so what has just crashed comes back, and a service can be woken.
+                self.waits.store(true, Ordering::SeqCst);
+                let r = ready(until).await;
+                self.waits.store(false, Ordering::SeqCst);
+                if let Err(e) = r {
+                    eprintln!("plan {} phase {:?}: {e}", a.plan_id, a.phase);
+                    not_started(&e, &BTreeSet::new());
+                    return;
+                }
+                let busy = self.busy.clone().lock_owned().await;
+                // looked at once more with the node held still; whoever died meanwhile can only come back when it is let go
+                let now = tokio::time::Instant::now();
+                if now >= until || ready(now).await.is_ok() {
+                    break Some(busy);
+                }
+            };
+            wait = self.poll * 5;
+        }
         // From here the phase changes containers: no reconcile pass runs beside it.
-        let _busy = self.busy.clone().lock_owned().await;
+        let _busy = match still {
+            Some(busy) => busy,
+            None => self.busy.clone().lock_owned().await,
+        };
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ApplyStep>();
         let forward = {
             let (tell, a) = (tell.clone(), a.clone());
@@ -465,11 +532,11 @@ impl Node {
                 (touched, started, stopped)
             })
         };
-        let hosts = [(self.me.clone(), self.host.clone())].into();
         let opts = ApplyOpts {
             allow_moves: a.allow_moves,
             force_leases: a.force_leases,
-            wait: self.wait,
+            proceed_without: past,
+            wait,
             poll: self.poll,
         };
         let m = self.m.clone();
@@ -481,7 +548,6 @@ impl Node {
                 .collect();
             Box::pin(async move { Ok(held) })
         };
-        let given = self.file(a.deployments.clone());
         let res = apply_items(
             &plan,
             &given,

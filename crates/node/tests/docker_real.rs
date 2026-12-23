@@ -136,6 +136,7 @@ async fn images_really_are_pulled_by_digest() {
         deployments: vec![d],
         allow_moves: false,
         force_leases: false,
+        proceed_without: Default::default(),
     };
     node.desired(a).await.map_err(|e| format!("{e:?}")).unwrap();
     let outcome = tokio::time::timeout(Duration::from_secs(120), async {
