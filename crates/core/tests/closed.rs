@@ -161,3 +161,22 @@ fn an_open_service_keeps_its_hash() {
         "fda1a6e06ae423ce53ac41d700d301bb61285562b826726b19959b9a406e9518"
     );
 }
+
+/// A version that did not know `closed` would start a function without walls if it dropped the word. Released ones refuse it, and so must this one refuse what comes
+/// after it: in a plan, and in a catalogue.
+#[test]
+fn a_word_from_a_later_version_is_refused_and_not_dropped() {
+    let later = with(function(), "walls", json!("higher"));
+    assert!(file("node", "glue-reading-vote", later).is_err());
+    let entry = |more: &str| {
+        let image = format!("reg.test/archaic/glue-x@sha256:{DIGEST}");
+        let yaml = format!(
+            "services:\n  kraken: {{image: \"{image}\", gpu_memory_mib: 0, closed: function{more}}}\n"
+        );
+        Catalogue::from_yaml(&yaml)
+            .map(drop)
+            .map_err(|e| e.to_string())
+    };
+    assert_eq!(entry(""), Ok(()));
+    assert!(entry(", walls: higher").unwrap_err().contains("walls"));
+}
