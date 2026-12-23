@@ -3,6 +3,7 @@
 ## Unreleased
 
 - A node accepts a deployment at once while it removes another model: the lock between the two is held only for the renaming.
+- What is left of a model when the node stopped while removing it counts for `--weights-max-gb`, and goes when the model is announced again.
 
 ## 0.5.0
 

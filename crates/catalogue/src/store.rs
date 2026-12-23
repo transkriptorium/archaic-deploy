@@ -6,7 +6,7 @@
 
 use std::collections::BTreeSet;
 use std::fs::Permissions;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::PoisonError;
@@ -309,7 +309,8 @@ impl Store {
                 r => r,
             };
             all.push(Held {
-                bytes: match whole {
+                bytes: match whole || !self.arriving(h)? {
+                    // or what is left of a removed one
                     true => of("")?,
                     false => of("open")? + of("done")?,
                 },
@@ -375,6 +376,10 @@ impl Store {
             return Ok(vec![]);
         }
         let part = self.part(h);
+        // what is left of a removed one is no beginning
+        if !self.arriving(h)? {
+            remove(&part)?;
+        }
         let mut missing = Vec::new();
         let mut needs = 0u64;
         for f in files {
@@ -392,12 +397,21 @@ impl Store {
         }
         self.make_room(digest, needs, wanted, now)?;
         std::fs::create_dir_all(part.join("done"))?;
-        std::fs::write(
-            part.join("manifest.json"),
-            serde_json::to_vec(files).map_err(std::io::Error::from)?,
-        )?;
+        // beside and renamed: half a list would stand for what arrived
+        let new = part.join("manifest.new");
+        let mut to = std::fs::File::create(&new)?;
+        to.write_all(&serde_json::to_vec(files).map_err(std::io::Error::from)?)?;
+        to.sync_all()?;
+        std::fs::rename(new, part.join("manifest.json"))?;
         self.touch(digest, now)?;
         Ok(missing)
+    }
+
+    /// Whether a model is arriving there, also when its list cannot be read. If not, it is what is left of a removed one, which
+    /// may have a file called like the list.
+    fn arriving(&self, hex: &str) -> std::io::Result<bool> {
+        let part = self.part(hex);
+        Ok(part.join("manifest.json").try_exists()? && part.join("done").is_dir())
     }
 
     fn announced(&self, hex: &str) -> std::io::Result<Vec<ModelFile>> {
