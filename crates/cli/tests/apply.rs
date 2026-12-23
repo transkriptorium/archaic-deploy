@@ -390,6 +390,95 @@ async fn a_second_apply_stops_nothing_before_the_successor_is_ready() {
     assert!(!out.contains("docker rm"), "{out}");
 }
 
+fn exited(mut c: ManagedContainer) -> ManagedContainer {
+    c.state = ContainerState::Exited { code: 128 };
+    c
+}
+
+/// Docker made the successor and could not start it: the old one still has the port. So the old one answers at its address.
+#[tokio::test]
+async fn an_answer_at_the_port_of_a_container_that_does_not_run_is_not_its_own() {
+    let mut gone = derived().remove(0);
+    gone.name = DeploymentName::try_new("old-0").unwrap();
+    let mut live = applied();
+    let new = live.remove(0);
+    let name = new.deployment.to_string();
+    live.extend([exited(new), mc(&gone, Some("example"), true)]);
+    let f = Fake::with(live);
+    let (code, out, err) = run(
+        "apply",
+        "transcribe-pages",
+        &["--wait-secs", "1", "--force-leases"],
+        &f,
+        true,
+    )
+    .await;
+    assert_eq!(code, 1, "{out}{err}");
+    assert!(
+        err.contains(&name) && err.contains("exited with code 128"),
+        "{err}"
+    );
+    assert!(f.calls().is_empty(), "{:?}", f.calls());
+    // it does not run, so it holds no memory
+    assert!(!out.contains("docker rm"), "{out}");
+}
+
+/// An on-demand service was moved and its container died on the new machine.
+#[tokio::test]
+async fn a_second_apply_leaves_the_source_of_an_on_demand_move_whose_target_died() {
+    let w = derive_all(
+        &["only-qwen".into()],
+        HOSTS.as_ref(),
+        &[REG.into()],
+        ENGINE,
+        &[],
+    )
+    .unwrap();
+    let d = &w.placed.deployments[0];
+    assert_eq!(d.policy.kind, PolicyKind::OnDemand);
+    let target = Fake::with(vec![exited(mc(d, Some("example"), true))]);
+    let source = Fake::with(vec![mc(d, Some("example"), true)]);
+    let hosts = [("gpu1", &target), ("gpu2", &source)];
+    let extra = ["--allow-moves", "--force-leases", "--wait-secs", "1"];
+    let (code, out, err) = run_on("apply", "only-qwen", &extra, &hosts, true).await;
+    assert_eq!(code, 1, "{out}{err}");
+    assert!(source.calls().is_empty(), "{:?}", source.calls());
+}
+
+/// Without `--allow-moves` the successor stays where it is, so what it replaces stays too.
+#[tokio::test]
+async fn nothing_is_stopped_when_a_successor_was_skipped() {
+    let mut gone = derived().remove(0);
+    gone.name = DeploymentName::try_new("old-0").unwrap();
+    let mut live = moved();
+    let skipped = live[0].deployment.to_string();
+    live.push(mc(&gone, Some("example"), true));
+    let f = Fake::with(live);
+    let (code, out, err) = apply(&["--force-leases"], &f).await;
+    assert_eq!(code, 1, "{out}{err}");
+    assert!(
+        err.contains("nothing more was stopped") && err.contains(&skipped),
+        "{err}"
+    );
+    assert!(f.calls().is_empty(), "{:?}", f.calls());
+    // the same way past
+    let (code, out, _) = apply(&["--force-leases", "--proceed-without", &skipped], &f).await;
+    assert_eq!(code, 1, "it was skipped all the same: {out}");
+    assert_eq!(f.calls(), ["stop c-old-0"]);
+}
+
+/// Nothing to do, and nothing of it answers: that is not worth a failure, but a word.
+#[tokio::test]
+async fn an_apply_without_changes_says_what_does_not_answer() {
+    let f = Fake::with(applied());
+    let (code, out, _) = run("apply", "transcribe-pages", &[], &f, false).await;
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("pero-0 is kept and is not ready"), "{out}");
+    assert!(!out.contains("proceed-without"), "{out}");
+    let (_, out, _) = run("apply", "transcribe-pages", &[], &f, true).await;
+    assert!(!out.contains("not ready"), "{out}");
+}
+
 /// The way past a service that stays and will not answer: by its name, and only by that.
 #[tokio::test]
 async fn an_apply_proceeds_without_a_kept_one_that_is_named() {

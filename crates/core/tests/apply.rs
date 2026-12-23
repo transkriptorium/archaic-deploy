@@ -202,3 +202,46 @@ fn check_fresh_names_which_hash_changed() {
         "plan is stale: live state changed"
     );
 }
+
+/// A move arrives on this machine: its source stops elsewhere, by somebody else, so nothing here waits for what is kept.
+#[tokio::test]
+async fn a_start_does_not_wait_for_what_is_kept_when_it_stops_nothing() {
+    let r = rig();
+    let d = r.p.deployments[0].clone();
+    let mut other = d.clone();
+    other.name = DeploymentName::try_new("dead-0").unwrap();
+    other.placement.port = Port::try_new(8301).unwrap();
+    let mut file = r.file.clone();
+    file.deployments.push(other);
+    let mut from = d.placement.clone();
+    from.host = HostName::try_new("elsewhere").unwrap();
+    let plan = Plan {
+        fleet: F.into(),
+        items: vec![PlanItem {
+            name: d.name.clone(),
+            action: Action::Move,
+            host: d.placement.host.clone(),
+            from: Some(from),
+            to: Some(d.placement.clone()),
+            container: None,
+            leases: Some(0),
+            reason: String::new(),
+        }],
+        budgets: vec![],
+        foreign: vec![],
+        warnings: vec![],
+        derived_hash: String::new(),
+        live_hash: String::new(),
+    };
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let o = ApplyOpts {
+        allow_moves: true,
+        wait: Duration::from_secs(1),
+        ..opts()
+    };
+    let none = || -> BoxFuture<'static, Result<BTreeMap<DeploymentName, u32>, String>> {
+        Box::pin(async { Ok(BTreeMap::new()) })
+    };
+    let s = apply_items(&plan, &file, &[], &r.hosts, r.probe.clone(), &o, &none, &tx).await;
+    assert!(s.unwrap().ready);
+}

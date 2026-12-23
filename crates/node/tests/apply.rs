@@ -381,6 +381,53 @@ async fn stop_phase_waits_for_what_the_node_keeps() {
     done(r);
 }
 
+/// What the node keeps has just crashed: the wait before a stop must not keep it from coming back.
+#[tokio::test]
+async fn a_crash_is_repaired_while_a_stop_waits() {
+    let fake = FakeHost::default();
+    let new = dep("new", 8300, false);
+    fake.add(running(&new, "c-new", "fleet-a"));
+    fake.add(running(&dep("old", 8301, false), "c-old", "fleet-a"));
+    let (r, c, me) = rig("apply-crash", fake, true, |dir| {
+        write_desired(dir, vec![dep("new", 8300, false), dep("old", 8301, false)])
+    })
+    .await;
+    let (conn, mut evs) = connect(c.as_ref().unwrap(), &me).await;
+    beat_where(&mut evs, |hb| {
+        matches!(state_of(hb, "new"), Some((State::Ready, _)))
+    })
+    .await;
+    // it stops answering, the stop begins to wait, and only then its container dies
+    r.probe.up.store(false, Ordering::SeqCst);
+    let stop = apply(
+        Phase::Stop,
+        vec![item("old", Action::Delete, Some("c-old"))],
+        vec![new],
+    );
+    assert_eq!(put_desired(&conn, &stop).await, StatusCode::ACCEPTED);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    r.fake
+        .set_state("c-new", ContainerState::Exited { code: 1 });
+    r.probe.up.store(true, Ordering::SeqCst);
+    let last = steps_until(&mut evs, |s| s.name == n("old"))
+        .await
+        .pop()
+        .unwrap();
+    assert_eq!(last.outcome, StepOutcome::Stopped, "{:?}", r.fake.calls());
+    let calls = r.fake.calls();
+    let at = |w: &str| {
+        calls
+            .iter()
+            .position(|c| c == w)
+            .unwrap_or_else(|| panic!("{w}: {calls:?}"))
+    };
+    assert!(
+        at("start archaic-deploy-new") < at("stop c-old"),
+        "{calls:?}"
+    );
+    done(r);
+}
+
 #[tokio::test]
 async fn whole_desired_set_is_refused_if_one_spec_fails_policy() {
     let (r, c, me) = rig("apply-refuse", FakeHost::default(), true, |_| {}).await;

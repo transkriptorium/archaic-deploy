@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use archaic_deploy_core::{
-    Action, ApplyOpts, ApplyStep, ContainerState, DeploymentName, Fail, HostName, Live, Plan, Skip,
-    State, StepOutcome, apply_items, check_fresh, state_line,
+    Action, ApplyOpts, ApplyStep, DeploymentName, Fail, HostName, Plan, PlanItem, Skip, State,
+    StepOutcome, apply_items, check_fresh, standing, state_line, state_str,
 };
 
 use crate::{Computed, Probe, R};
@@ -68,19 +68,18 @@ pub(crate) async fn apply(c: Computed, probe: Probe, o: &Opts<'_>, out: &mut dyn
         ));
     }
     let probe = probe.unwrap_or_else(|| Arc::new(archaic_deploy_agent::HttpProbe::new()));
+    let asks = probe.clone();
     // a mistyped name would only be noticed when the wait is over
     let mut proceed_without = BTreeSet::new();
     for n in o.proceed_without {
-        let kept = plan
-            .items
-            .iter()
-            .find(|i| i.action == Action::Keep && i.name.as_ref() as &str == n);
-        let kept = kept.ok_or_else(|| {
-            format!(
-                "--proceed-without {n}: the plan keeps nothing of that name; nothing was changed"
-            )
+        let stays = |i: &&PlanItem| {
+            !matches!(i.action, Action::Create | Action::Delete) && i.name.as_ref() as &str == n
+        };
+        let it = plan.items.iter().find(stays);
+        let it = it.ok_or_else(|| {
+            format!("--proceed-without {n}: nothing of that name stays; nothing was changed")
         })?;
-        proceed_without.insert(kept.name.clone());
+        proceed_without.insert(it.name.clone());
     }
     let ao = ApplyOpts {
         allow_moves: o.allow_moves,
@@ -143,19 +142,37 @@ pub(crate) async fn apply(c: Computed, probe: Probe, o: &Opts<'_>, out: &mut dyn
     };
     let (r, printed) = tokio::join!(run, print);
     printed?;
-    // one that is not running holds nothing
-    let runs = |n: &DeploymentName, h: &HostName| {
-        let live =
-            |l: &Live| l.deployment == *n && l.host == *h && l.state == ContainerState::Running;
-        started.contains(n) || c.live.iter().any(live)
+    // what was started has its own lines, and what was skipped is not where the plan would have it
+    let ignore = |n: &DeploymentName| {
+        let changes = |i: &PlanItem| !matches!(i.action, Action::Keep | Action::Delete);
+        started.contains(n) || plan.items.iter().any(|i| i.name == *n && changes(i))
     };
-    for (n, host) in loading.iter().filter(|(n, h)| runs(n, h)) {
-        writeln!(out, "{n} still runs on {host} and holds its memory; to stop it, on {host}: docker rm -f archaic-deploy-{n}")
-                .map_err(w)?;
+    let now = standing(&c.d.file, &ignore, &c.hosts, &*asks).await;
+    let mut say = |l: String| writeln!(out, "{l}").map_err(w);
+    let memory = |n: &DeploymentName, host: &HostName| {
+        format!(
+            "{n} still runs on {host} and holds its memory; to stop it, on {host}: docker rm -f archaic-deploy-{n}"
+        )
+    };
+    for (n, host) in &loading {
+        if started.contains(n) {
+            say(memory(n, host))?;
+        }
     }
-    for n in &kept {
-        writeln!(out, "{n} stays and is not ready, so nothing more was stopped; to stop the rest all the same: --proceed-without {n}")
-            .map_err(w)?;
+    for s in now.iter().filter(|s| s.state != State::Ready) {
+        let n = &s.deployment.name;
+        let why = s.why.clone().unwrap_or_else(|| state_str(s.state));
+        // the wait for it ended the apply
+        if kept.contains(n) && r.is_err() {
+            say(format!(
+                "{n} is kept and is not ready ({why}); to stop the rest all the same: --proceed-without {n}"
+            ))?;
+        } else {
+            say(format!("{n} is kept and is not ready ({why})"))?;
+        }
+        if s.runs {
+            say(memory(n, &s.deployment.placement.host))?;
+        }
     }
     let sum = r?;
     if !sum.ready {

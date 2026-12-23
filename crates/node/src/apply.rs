@@ -15,7 +15,7 @@ use std::time::Duration;
 use archaic_deploy_core::{
     Action, ApplyOpts, ApplyStep, BoxFuture, Clock, ContainerSpec, Deployment, DeploymentName,
     DeploymentsFile, Fail, Host, HostName, HostSpec, Lease, Live, Manager, Plan, Probe,
-    StepOutcome, Timing, apply_items, container_spec,
+    StepOutcome, Timing, apply_items, container_spec, wait_standing,
 };
 use archaic_deploy_fleet::wire::{ApplyEvent, Leases, NodeApply, NodeEvent, Phase};
 use serde::{Deserialize, Serialize};
@@ -376,6 +376,31 @@ impl Node {
             not_started(&why, &BTreeSet::new());
             return;
         }
+        let hosts = [(self.me.clone(), self.host.clone())].into();
+        let given = self.file(a.deployments.clone());
+        let mut wait = self.wait;
+        if a.phase == Phase::Stop {
+            // Reconcile goes on meanwhile, so what has just crashed comes back. The steps of what is kept are not the control's.
+            let (quiet, _) = tokio::sync::mpsc::unbounded_channel();
+            let leave = |n: &DeploymentName| a.proceed_without.contains(n);
+            let until = tokio::time::Instant::now() + self.wait;
+            let r = wait_standing(
+                &given,
+                &leave,
+                &hosts,
+                &*self.probe,
+                self.poll,
+                until,
+                &quiet,
+            );
+            if let Err(e) = r.await {
+                eprintln!("plan {} phase {:?}: {e}", a.plan_id, a.phase);
+                not_started(&e, &BTreeSet::new());
+                return;
+            }
+            // looked at once more below, and not waited for with the node held still
+            wait = Duration::ZERO;
+        }
         // From here the phase changes containers: no reconcile pass runs beside it.
         let _busy = self.busy.clone().lock_owned().await;
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ApplyStep>();
@@ -405,12 +430,11 @@ impl Node {
                 (touched, started, stopped)
             })
         };
-        let hosts = [(self.me.clone(), self.host.clone())].into();
         let opts = ApplyOpts {
             allow_moves: a.allow_moves,
             force_leases: a.force_leases,
             proceed_without: a.proceed_without.clone(),
-            wait: self.wait,
+            wait,
             poll: self.poll,
         };
         let m = self.m.clone();
@@ -422,7 +446,6 @@ impl Node {
                 .collect();
             Box::pin(async move { Ok(held) })
         };
-        let given = self.file(a.deployments.clone());
         let res = apply_items(
             &plan,
             &given,
