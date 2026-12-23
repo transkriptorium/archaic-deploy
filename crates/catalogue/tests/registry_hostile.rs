@@ -391,7 +391,7 @@ async fn tags_can_be_asked_for_by_their_names() {
 
 /// Five hundred tags are not asked for one by one when nobody answers.
 #[tokio::test]
-async fn the_first_unclear_answer_ends_the_asking_and_so_does_the_time() {
+async fn a_registry_that_does_not_answer_is_not_asked_five_hundred_times() {
     let f = Fake::start().await;
     f.image("archaic/lines", "1", &[]);
     let many: Vec<_> = (0..500)
@@ -403,6 +403,10 @@ async fn the_first_unclear_answer_ends_the_asking_and_so_does_the_time() {
     f.set(|s| s.all = Some((503, "")));
     assert_eq!(r.have(&many).await, vec![Has::Unknown; 500]);
     assert!(f.asked("") <= 8, "{}", f.asked(""));
+    f.set(|s| s.all = Some((429, "")));
+    let before = f.asked("");
+    r.have(&many).await;
+    assert!(f.asked("") - before <= 8);
     f.set(|s| (s.all, s.hang) = (None, true));
     let begun = std::time::Instant::now();
     assert_eq!(r.have(&many).await, vec![Has::Unknown; 500]);
@@ -432,4 +436,25 @@ async fn a_list_that_is_cut_makes_nothing_gone() {
         problems.iter().all(|p| p.kind == Kind::Unread),
         "{problems:?}"
     );
+}
+
+/// The order is the same each time, so whatever stands before the others for good must not hide them for good.
+#[tokio::test]
+async fn one_that_never_answers_hides_no_other() {
+    let f = Fake::start().await;
+    let d = f.image("archaic/lines", "there", &[]);
+    f.set(|s| s.sick_tags.extend([("sick".to_owned(), 500)]));
+    let own = |repo: &str, tag: &str| (repo.to_owned(), tag.to_owned());
+    // no longer in the settings, not asked for
+    let mut all: Vec<_> = (0..20)
+        .map(|n| own("archaic/away", &format!("{n}")))
+        .collect();
+    all.push(own("archaic/lines", "sick"));
+    all.push(own("archaic/lines", "there"));
+    all.extend((0..200).map(|n| own("archaic/lines", &format!("{n}"))));
+    let have = registry(cfg(&f)).have(&all).await;
+    assert!(have[..21].iter().all(|h| *h == Has::Unknown));
+    assert_eq!(have[21], Has::There(d));
+    assert!(have[22..].iter().all(|h| *h == Has::Gone));
+    assert_eq!(f.asked("archaic/away"), 0);
 }

@@ -1018,13 +1018,23 @@ async fn move_to_another_host_starts_first_and_stops_the_old_one_after() {
 }
 
 /// Not ready for its first probes, then ready: the wait sees "starting" before "ready".
-struct SlowProbe(std::time::Instant);
+struct SlowProbe {
+    begun: std::time::Instant,
+    /// The hosts' own log: here goes the first good answer, among what the hosts were told to do.
+    log: Log,
+}
 
 #[async_trait]
 impl Probe for SlowProbe {
     async fn probe(&self, u: &Url, k: ServiceKind) -> Observed {
-        if self.0.elapsed() < std::time::Duration::from_millis(200) {
+        if self.begun.elapsed() < std::time::Duration::from_millis(200) {
             return Observed::default();
+        }
+        {
+            let mut log = self.log.lock().unwrap();
+            if !log.iter().any(|l| l == "answered") {
+                log.push("answered".into());
+            }
         }
         Probing(true).probe(u, k).await
     }
@@ -1082,7 +1092,10 @@ async fn apply_prints_each_line_as_it_happens_and_stops_the_old_one_after_ready(
     let code = run_with_probe(
         args,
         Some(hosts),
-        Some(Arc::new(SlowProbe(std::time::Instant::now()))),
+        Some(Arc::new(SlowProbe {
+            begun: std::time::Instant::now(),
+            log: log.clone(),
+        })),
         &mut tap,
         &mut err,
     )
@@ -1102,8 +1115,14 @@ async fn apply_prints_each_line_as_it_happens_and_stops_the_old_one_after_ready(
         at(&format!("stopped {name}")),
     );
     assert!(starting < ready && ready < stopped, "{lines:?}");
-    // Live: when "ready" was written the old container was still running.
-    assert!(!lines[ready].1 && lines[stopped].1, "{lines:?}");
+    // Live: when "starting" was written the old container was still running.
+    assert!(!lines[starting].1 && lines[stopped].1, "{lines:?}");
+    let l = log.lock().unwrap().clone();
+    let first = |w: &str| l.iter().position(|c| c.starts_with(w)).unwrap();
+    // It is stopped only when the new one has answered. That stands in the hosts' log and not in the lines: the one who writes them
+    // and the one who stops take turns, so the line "ready" can come after the stop that it allowed.
+    let (start, answered) = (first("gpu1 start"), first("answered"));
+    assert!(start < answered && answered < first("gpu2 stop"), "{l:?}");
 }
 
 #[tokio::test]
