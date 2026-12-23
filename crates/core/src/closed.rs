@@ -13,7 +13,7 @@ use crate::Mount;
 pub enum Closed {
     /// A glue function.
     Function,
-    /// One that takes images, and fetches them from the gateway.
+    /// One that takes images, which come with the call: it needs more memory.
     ImageFunction,
     /// `glue builder`: compiles functions.
     Builder,
@@ -39,9 +39,6 @@ pub struct Walls {
 const USERS_FROM: u32 = 2_000_000_000;
 const SECRETS: &str = "/run/secrets/";
 const RECEIPT: &str = "/run/secrets/receipt";
-/// Where a function may fetch images from, and how large one may be.
-const IMAGES_FROM: &str = "GLUE_IMAGES_FROM";
-const IMAGE_MAX: &str = "GLUE_IMAGE_MAX_MIB";
 
 impl Closed {
     /// A function's memory is what its image says of itself: four calls at once of 512 MiB, or two of 2 GiB with images, and what is in front of them.
@@ -55,9 +52,9 @@ impl Closed {
         };
         match self {
             Self::Function => of(2304, 256, 1, None, false),
-            Self::ImageFunction => of(4736, 256, 2, None, true),
-            // four compilers of 4 GiB, and its folder
-            Self::Builder => of(18432, 2048, 4, Some(2048), false),
+            Self::ImageFunction => of(4736, 256, 2, None, false),
+            // four compilers of 4 GiB, its folder, and a request with the images of 20 pages
+            Self::Builder => of(18944, 2048, 4, Some(2048), false),
             Self::Publisher => of(512, 128, 1, None, true),
         }
     }
@@ -120,10 +117,7 @@ pub fn check_closed(
     if closed != Closed::Publisher && !args.is_empty() {
         return Err(format!("{repo} takes no arguments"));
     }
-    let known = |k: &String| {
-        closed == Closed::ImageFunction && [IMAGES_FROM, IMAGE_MAX].contains(&k.as_str())
-    };
-    if let Some(k) = env.keys().find(|k| !known(k)) {
+    if let Some(k) = env.keys().next() {
         return Err(format!("{repo} takes no variable {k}"));
     }
     let secret = |m: &Mount| {

@@ -133,8 +133,8 @@ services:
 | `closed` | memory, no swap | processes | processors | way out | may bring |
 |---|---|---|---|---|---|
 | `function` | 2304 MiB | 256 | 1 | no | nothing |
-| `image_function` | 4736 MiB | 256 | 2 | yes | `GLUE_IMAGES_FROM`, `GLUE_IMAGE_MAX_MIB` |
-| `builder` | 18432 MiB, 2048 of it for `/work` | 2048 | 4 | no | its key, a read-only file at `/run/secrets/receipt` |
+| `image_function` | 4736 MiB | 256 | 2 | no | nothing: the image comes with the call |
+| `builder` | 18944 MiB, 2048 of it for `/work` | 2048 | 4 | no | its key, a read-only file at `/run/secrets/receipt` |
 | `publisher` | 512 MiB | 128 | 1 | yes | arguments, read-only files in `/run/secrets/` |
 
 All have a read-only root, no capabilities, no new privileges, no card, and run as user 2000000000 plus their port, so no two on a machine are the same. A file they are to read must be readable for that user: keep it as 0444 in a folder only root can enter, below a read-only mount root. The builder's `/work` is in memory and goes with the container.

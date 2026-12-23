@@ -54,7 +54,7 @@ fn a_plan_with_a_glue_image_and_without_walls_is_refused() {
 #[test]
 fn a_function_brings_nothing_of_its_own() {
     let images = json!({"GLUE_IMAGES_FROM": "https://gateway.example/"});
-    let picture = json!({"gpu_memory_mib": 0, "closed": "image_function", "env": images});
+    let picture = json!({"gpu_memory_mib": 0, "closed": "image_function"});
     assert!(file("node", "glue-crop", picture.clone()).is_ok());
     let key = json!([{"host_path": "/srv/keys/receipt", "container_path": "/run/secrets/receipt"}]);
     let env = json!({"LD_PRELOAD": "x"});
@@ -80,7 +80,7 @@ fn a_function_brings_nothing_of_its_own() {
             with(function(), "env", images),
         ),
         (
-            "another variable",
+            "a variable beside images",
             "glue-crop",
             with(picture.clone(), "env", env),
         ),
@@ -130,10 +130,10 @@ fn the_numbers() {
         let w = c.walls();
         (w.memory_mib, w.pids, w.cpus, w.work_mib, w.way_out)
     };
-    assert_eq!(of(Closed::Builder), (18432, 2048, 4, Some(2048), false));
+    assert_eq!(of(Closed::Builder), (18944, 2048, 4, Some(2048), false));
     assert_eq!(of(Closed::Publisher), (512, 128, 1, None, true));
     assert_eq!(of(Closed::Function), (2304, 256, 1, None, false));
-    assert_eq!(of(Closed::ImageFunction), (4736, 256, 2, None, true));
+    assert_eq!(of(Closed::ImageFunction), (4736, 256, 2, None, false));
 }
 
 #[test]
