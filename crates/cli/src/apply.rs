@@ -1,13 +1,14 @@
 //! `apply`: the step that changes machines. The work is core's `apply_items`; this prints it.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use archaic_deploy_core::{
-    Action, ApplyOpts, ApplyStep, Fail, Plan, Skip, StepOutcome, apply_items, check_fresh,
-    state_line,
+    Action, ApplyOpts, ApplyStep, ContainerState, DeploymentName, Fail, HostName, Live, Plan, Skip,
+    State, StepOutcome, apply_items, check_fresh, state_line,
 };
 
 use crate::{Computed, Probe, R};
@@ -89,9 +90,25 @@ pub(crate) async fn apply(c: Computed, probe: Probe, o: &Opts<'_>, out: &mut dyn
         drop(tx);
         r
     };
+    // what was seen running and not ready, last time it was heard of
+    let mut loading = BTreeMap::new();
+    let mut started = BTreeSet::new();
     let print = async {
         let mut res = Ok(());
         while let Some(s) = rx.recv().await {
+            match &s.outcome {
+                StepOutcome::Started => {
+                    started.insert(s.name.clone());
+                    loading.insert(s.name.clone(), s.host.clone());
+                }
+                StepOutcome::Progress { state, .. }
+                    if !matches!(state, State::Ready | State::Failed) =>
+                {
+                    loading.insert(s.name.clone(), s.host.clone());
+                }
+                StepOutcome::Progress { .. } | StepOutcome::Ready => drop(loading.remove(&s.name)),
+                _ => {}
+            }
             if let (Some(l), Ok(())) = (line(&s), &res) {
                 res = writeln!(out, "{l}").map_err(w);
             }
@@ -100,6 +117,16 @@ pub(crate) async fn apply(c: Computed, probe: Probe, o: &Opts<'_>, out: &mut dyn
     };
     let (r, printed) = tokio::join!(run, print);
     printed?;
+    // one that is not running holds nothing
+    let runs = |n: &DeploymentName, h: &HostName| {
+        let live =
+            |l: &Live| l.deployment == *n && l.host == *h && l.state == ContainerState::Running;
+        started.contains(n) || c.live.iter().any(live)
+    };
+    for (n, host) in loading.iter().filter(|(n, h)| runs(n, h)) {
+        writeln!(out, "{n} still runs on {host} and holds its memory; to stop it, on {host}: docker rm -f archaic-deploy-{n}")
+                .map_err(w)?;
+    }
     let sum = r?;
     if !sum.ready {
         writeln!(out, "starts are not ready: nothing more was stopped").map_err(w)?;

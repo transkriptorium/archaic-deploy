@@ -11,10 +11,10 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Action, Catalogue, Deployment, DeploymentName, DeploymentsFile, FleetFile, GpuInfo, Host,
-    HostName, Live, Manager, Placed, Plan, PlanItem, PolicyKind, Probe, RecipeReqs, State, Status,
-    SystemClock, Timing, Wanted, check_fit, container_spec, current_from_live, derive, place,
-    requested_mib,
+    Action, Catalogue, ContainerState, Deployment, DeploymentName, DeploymentsFile, Expect,
+    FleetFile, GpuInfo, Host, HostName, Live, Manager, Placed, Plan, PlanItem, PolicyKind, Probe,
+    Readiness, RecipeReqs, State, Status, SystemClock, Timing, Wanted, check_fit, container_spec,
+    current_from_live, derive, evaluate, place, requested_mib,
 };
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -309,6 +309,51 @@ async fn stop_items(
     Ok(())
 }
 
+/// Waits until every one of `kept` answers as declared. An earlier apply may have started it and given up, and what is about
+/// to stop may be doing its work until then. It only asks: nothing is started or stopped by it, whatever it finds.
+async fn kept_ready(
+    kept: Vec<&Deployment>,
+    probe: &dyn Probe,
+    poll: Duration,
+    deadline: tokio::time::Instant,
+    tell: impl Fn(&Deployment, State, Option<String>),
+) -> R<()> {
+    let mut waiting: Vec<(&Deployment, Option<State>)> =
+        kept.into_iter().map(|d| (d, None)).collect();
+    loop {
+        for (d, told) in &mut waiting {
+            let seen = probe.probe(&d.placement.url(), d.service).await;
+            let (state, why) = match evaluate(&Expect::of(d), &seen) {
+                Readiness::Ready => (State::Ready, None),
+                Readiness::Loading => (State::Loading, None),
+                Readiness::Down => (State::Starting, None),
+                Readiness::Mismatch(m) => (State::Failed, Some(m)),
+            };
+            if *told != Some(state) {
+                tell(d, state, why);
+                *told = Some(state);
+            }
+        }
+        waiting.retain(|(_, s)| *s != Some(State::Ready));
+        let failed = |(_, s): &(&Deployment, Option<State>)| *s == Some(State::Failed);
+        if waiting.is_empty() {
+            return Ok(());
+        }
+        let over = tokio::time::Instant::now() >= deadline;
+        if over || waiting.iter().all(failed) {
+            let names: Vec<String> = waiting
+                .iter()
+                .map(|(d, s)| format!("{} ({})", d.name, s.map(state_str).unwrap_or_default()))
+                .collect();
+            return Err(format!(
+                "nothing more was stopped: kept from an earlier apply and not ready: {}",
+                names.join(", ")
+            ));
+        }
+        tokio::time::sleep(poll).await;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn apply_items(
     plan: &Plan,
@@ -324,6 +369,7 @@ pub async fn apply_items(
         let _ = sink.send(s);
     };
     let fleet = plan.fleet.as_str();
+    let deadline = tokio::time::Instant::now() + o.wait;
     let changing = |i: &&PlanItem| !matches!(i.action, Action::Keep | Action::Create);
     let unknown: Vec<String> = plan
         .items
@@ -406,6 +452,7 @@ pub async fn apply_items(
         .partition(cross);
     let mut stopped = Vec::new();
     stop_items(&first, plan, live, hosts, &mut stopped, sink).await?;
+    let ask = probe.clone();
     let started: R<bool> = async {
         if starts.is_empty() {
             return Ok(true);
@@ -512,6 +559,30 @@ pub async fn apply_items(
             }
             n == 0
         });
+    }
+    if !late.is_empty() {
+        // what is neither started nor left alone here, and runs or should
+        let kept = file.deployments.iter().filter(|d| {
+            let changes = |i: &PlanItem| {
+                i.name == d.name && !matches!(i.action, Action::Keep | Action::Delete)
+            };
+            let runs = live.iter().any(|l| {
+                l.deployment == d.name
+                    && l.host == d.placement.host
+                    && l.state == ContainerState::Running
+                    && l.is_ours(fleet)
+            });
+            !plan.items.iter().any(changes) && (runs || d.policy.kind == PolicyKind::AlwaysOn)
+        });
+        let say = |d: &Deployment, state: State, why: Option<String>| {
+            tell(ApplyStep {
+                name: d.name.clone(),
+                host: d.placement.host.clone(),
+                action: Action::Keep,
+                outcome: StepOutcome::Progress { state, why },
+            });
+        };
+        kept_ready(kept.collect(), &*ask, o.poll, deadline, say).await?;
     }
     stop_items(&late, plan, live, hosts, &mut stopped, sink).await?;
     Ok(ApplySummary {

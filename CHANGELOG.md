@@ -6,6 +6,11 @@
 - New: a service's image can say what it is, in one label, `archaic-deploy.service` (`ServiceDescription`, `describe_labels`): name and version, ports, health address, memory with and without a card, which models it serves and how it is told which one, its settings. Nothing deploys by it yet.
 - New crate `archaic-deploy-catalogue`: `Registry::read` lists the images of the repositories named in its settings with tags, digest, age, size and what each says about itself. It reads only, with an account that may pull. No new outside package.
 
+### apply
+
+- **A second `apply` no longer stops the old service before its successor is ready.** After an apply that gave up waiting, the next one took the containers that were still loading for unchanged, waited for nothing, stopped what they replace and ended with 0. Now everything that stays must answer before anything is deleted or a move's source is stopped, on a node too. An apply that stops nothing doesn't wait for what it keeps.
+- `archaic-deploy apply` says how to stop a container that did not get ready: it keeps its card's memory.
+
 ## 0.4.0
 
 - New: `GET /node/v1/figures` on a node: what the machine and this fleet's containers use, read every 10 s. The heartbeat is as before, so nodes and controls of either version work together. `archaic-deploy-node run --tell-all-containers` tells the machine's other containers too.

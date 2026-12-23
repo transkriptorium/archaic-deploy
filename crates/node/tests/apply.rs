@@ -317,6 +317,54 @@ async fn stop_phase_only_stops() {
     done(r);
 }
 
+/// The control sends the stop alone when the successor was started by an earlier plan.
+#[tokio::test]
+async fn stop_phase_waits_for_what_the_node_keeps() {
+    let fake = FakeHost::default();
+    let new = dep("new", 8300, false);
+    fake.add(running(&new, "c-new", "fleet-a"));
+    fake.add(running(&dep("old", 8301, false), "c-old", "fleet-a"));
+    let (r, c, me) = rig("apply-kept", fake, true, |_| {}).await;
+    r.probe.up.store(false, Ordering::SeqCst);
+    let (conn, mut evs) = connect(c.as_ref().unwrap(), &me).await;
+    let stop = || {
+        apply(
+            Phase::Stop,
+            vec![item("old", Action::Delete, Some("c-old"))],
+            vec![new.clone()],
+        )
+    };
+    assert_eq!(put_desired(&conn, &stop()).await, StatusCode::ACCEPTED);
+    let last = steps_until(&mut evs, |s| s.name == n("old"))
+        .await
+        .pop()
+        .unwrap();
+    match last.outcome {
+        StepOutcome::Failed(Fail::NotStarted(why)) => assert!(why.contains("new"), "{why}"),
+        o => panic!("{o:?}"),
+    }
+    assert!(
+        !r.fake.calls().iter().any(|c| c == "stop c-old"),
+        "{:?}",
+        r.fake.calls()
+    );
+    // it answers: the same phase again stops the old one
+    r.probe.up.store(true, Ordering::SeqCst);
+    eventually("phase over", || !r.node.is_finished()).await;
+    let mut status = StatusCode::CONFLICT;
+    for _ in 0..200 {
+        status = put_desired(&conn, &stop()).await;
+        if status != StatusCode::CONFLICT {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(status, StatusCode::ACCEPTED);
+    steps_until(&mut evs, |s| s.outcome == StepOutcome::Stopped).await;
+    assert!(r.fake.calls().iter().any(|c| c == "stop c-old"));
+    done(r);
+}
+
 #[tokio::test]
 async fn whole_desired_set_is_refused_if_one_spec_fails_policy() {
     let (r, c, me) = rig("apply-refuse", FakeHost::default(), true, |_| {}).await;
