@@ -105,12 +105,6 @@ pub fn deployment_name(
     Ok(DeploymentName::try_new(name).expect("lowercase alphanumerics and dashes, at most 63"))
 }
 
-/// The service that a recipe names. A model server is asked for by its model, never so.
-fn kind_of(s: &str) -> Result<ServiceKind, DeriveError> {
-    let k = s.parse().ok().filter(|k| *k != ServiceKind::Vllm);
-    k.ok_or_else(|| DeriveError::UnknownService(s.into()))
-}
-
 pub fn derive(
     reqs: &[RecipeReqs],
     cat: &Catalogue,
@@ -136,7 +130,11 @@ pub fn derive(
         }
         for s in r.services.keys() {
             needs
-                .entry((kind_of(s)?, None))
+                .entry((
+                    s.parse()
+                        .map_err(|_| DeriveError::UnknownService(s.clone()))?,
+                    None,
+                ))
                 .or_default()
                 .1
                 .insert(&r.recipe);

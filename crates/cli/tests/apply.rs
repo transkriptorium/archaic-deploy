@@ -1012,11 +1012,7 @@ struct SlowProbe {
 impl Probe for SlowProbe {
     async fn probe(&self, u: &Url, k: ServiceKind) -> Observed {
         let one = std::sync::atomic::Ordering::SeqCst;
-        if self
-            .slow
-            .fetch_update(one, one, |n| n.checked_sub(1))
-            .is_ok()
-        {
+        if self.slow.try_update(one, one, |n| n.checked_sub(1)).is_ok() {
             return Observed::default();
         }
         {
