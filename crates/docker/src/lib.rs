@@ -1,6 +1,7 @@
 //! Docker access for archaic-deploy.
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -171,6 +172,37 @@ impl DockerRuntime {
         }
         self.network_ready.store(true, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// A container's state, and the port it was made to publish, whether it runs or not.
+    #[allow(clippy::type_complexity)]
+    async fn look(
+        &self,
+        id: &ContainerId,
+    ) -> Result<(ContainerState, Option<(u16, Option<IpAddr>)>), HostError> {
+        let r = match self.docker.inspect_container(&id.0, None).await {
+            Err(e) if is_404(&e) => return Ok((ContainerState::Missing, None)),
+            Err(e) => return Err(host_err(e)),
+            Ok(r) => r,
+        };
+        let s = r.state.unwrap_or_default();
+        let state = if s.running.unwrap_or(false) {
+            ContainerState::Running
+        } else if s.status == Some(ContainerStateStatusEnum::CREATED) {
+            // Never ran: not a clean exit. The core enum has no "starting".
+            ContainerState::Exited { code: -1 }
+        } else {
+            ContainerState::Exited {
+                code: s.exit_code.unwrap_or(0),
+            }
+        };
+        let bound = r.host_config.and_then(|h| h.port_bindings);
+        let port = bound.into_iter().flatten().find_map(|(_, b)| {
+            let b = b?.into_iter().next()?;
+            let ip = b.host_ip.as_deref().and_then(|s| s.parse().ok());
+            Some((b.host_port?.parse().ok()?, ip))
+        });
+        Ok((state, port))
     }
 
     async fn remove(&self, id: &str) -> Result<(), HostError> {
@@ -375,25 +407,8 @@ impl ContainerRuntime for DockerRuntime {
     }
 
     async fn state(&self, id: &ContainerId) -> Result<ContainerState, HostError> {
-        match self.docker.inspect_container(&id.0, None).await {
-            Err(e) if is_404(&e) => Ok(ContainerState::Missing),
-            Err(e) => Err(host_err(e)),
-            Ok(r) => {
-                let s = r.state.unwrap_or_default();
-                Ok(if s.running.unwrap_or(false) {
-                    ContainerState::Running
-                } else if s.status == Some(ContainerStateStatusEnum::CREATED) {
-                    // Never ran: not a clean exit. The core enum has no "starting".
-                    ContainerState::Exited { code: -1 }
-                } else {
-                    ContainerState::Exited {
-                        code: s.exit_code.unwrap_or(0),
-                    }
-                })
-            }
-        }
+        Ok(self.look(id).await?.0)
     }
-
     async fn logs(&self, id: &ContainerId, tail: usize) -> Result<Vec<String>, HostError> {
         let opts = LogsOptionsBuilder::new()
             .stdout(true)
@@ -438,12 +453,14 @@ impl ContainerRuntime for DockerRuntime {
                 .map(|n| n.trim_start_matches('/').to_string())
                 .unwrap_or_default();
             let id = ContainerId(id);
-            let state = self.state(&id).await?;
+            let (state, made_with) = self.look(&id).await?;
             let published = c.ports.as_ref().and_then(|p| {
                 p.iter().find_map(|p| {
                     Some((p.public_port?, p.ip.as_deref().and_then(|s| s.parse().ok())))
                 })
             });
+            // the list names no port of a container that does not run
+            let published = published.or(made_with);
             out.push(ManagedContainer {
                 name,
                 id,

@@ -102,7 +102,7 @@ async fn serve() -> (DockerRuntime, Calls) {
                     .into_response()
             }
             ("GET", "/containers/dead/json") => {
-                axum::Json(json!({"Id": "dead", "State": {"Running": false, "ExitCode": 137}}))
+                axum::Json(json!({"Id": "dead", "State": {"Running": false, "ExitCode": 137}, "HostConfig": {"PortBindings": {"8000/tcp": [{"HostIp": "10.0.0.5", "HostPort": "8304"}]}}}))
                     .into_response()
             }
             ("GET", "/containers/json") => axum::Json(json!([
@@ -334,6 +334,9 @@ async fn docker_list_managed_fills_labels() {
     let (rt, _) = serve().await;
     let list = rt.list_managed().await.unwrap();
     assert_eq!(list[0].image, "img:1");
+    // it does not run, so Docker lists no port of it: this is the one it was made with
+    assert_eq!(list[1].port, Some(8304));
+    assert_eq!(list[1].port_ip, Some("10.0.0.5".parse().unwrap()));
     assert_eq!(list[0].labels["archaic-deploy.spec-hash"], "h1");
     assert!(list[1].labels.contains_key(LABEL_DEPLOYMENT) && list[1].image.is_empty());
 }

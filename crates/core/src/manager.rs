@@ -1099,7 +1099,8 @@ impl Manager {
         }
     }
 
-    /// Moves to Failed, optionally stopping the container, and keeps the last log lines.
+    /// Moves to Failed, optionally stopping the container. The reason says how to see the log and holds nothing of it: a reason
+    /// goes into answers and records, and a log can hold secrets.
     async fn fail(
         &self,
         name: &DeploymentName,
@@ -1109,7 +1110,6 @@ impl Manager {
         mut why: String,
         stop: bool,
     ) {
-        let tail = host.logs(cid, 20).await.unwrap_or_default();
         let mismatch = matches!(ev, Event::Mismatch(_));
         let left = stop && !self.with(name, |e| e.ours).unwrap_or(true);
         let mut stopped = false;
@@ -1124,9 +1124,15 @@ impl Manager {
                 Err(e) => why = format!("{why} (stop failed: {e})"),
             }
         }
-        if !tail.is_empty() {
-            why = format!("{why}\n{}", tail.join("\n"));
-        }
+        let own = format!("archaic-deploy-{name}");
+        why += &match (stopped, left) {
+            (true, _) => format!(
+                "; its log is gone with it; `docker logs -f {own}` shows it during the next start"
+            ),
+            // it may have another name
+            (_, true) => format!("; `docker logs {}` shows its log", cid.0),
+            _ => format!("; `docker logs {own}` shows its log"),
+        };
         let retry = (!mismatch && !left).then(|| self.clock.now() + self.timing.restart_delay_secs);
         self.react(name, cid, &ev, |e| {
             e.retry_at = retry;

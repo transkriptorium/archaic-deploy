@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    ContainerId, Deployment, DeploymentName, GpuInfo, HostName, Live, Placed, Placement,
-    PolicyKind, container_spec, requested_mib, spec_hash,
+    ContainerId, ContainerState, Deployment, DeploymentName, GpuInfo, HostName, Live, Placed,
+    Placement, PolicyKind, container_spec, requested_mib, spec_hash,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,6 +100,7 @@ pub fn make_plan(
     // (host, gpu) of deployments already running as planned, for the "before" budget
     let mut running = Vec::new();
     let mut unknown_port = Vec::new();
+    let mut dead = Vec::new();
     for (d, (_, hash)) in deps.iter().zip(&want) {
         let ours =
             |i: &usize| live[*i].is_ours(fleet) && live[*i].deployment == d.name && !taken[*i];
@@ -115,8 +116,7 @@ pub fn make_plan(
                             && l.spec_hash.is_none()
                             && !taken[*i]
                             && (l.deployment == d.name
-                                || (l.host == d.placement.host
-                                    && l.port == Some(d.placement.port.into_inner())
+                                || (l.holds(&d.placement.host, d.placement.port)
                                     && l.image == d.image.to_string()))
                     })
                     .map(|i| (i, true))
@@ -144,6 +144,11 @@ pub fn make_plan(
                 } else if moved {
                     (Action::Move, "placement differs")
                 } else if l.spec_hash.as_deref() == Some(hash) {
+                    if matches!(l.state, ContainerState::Exited { .. })
+                        && d.policy.kind == PolicyKind::AlwaysOn
+                    {
+                        dead.push(d.name.to_string());
+                    }
                     (Action::Keep, "unchanged")
                 } else {
                     (Action::Update, "spec differs")
@@ -189,6 +194,12 @@ pub fn make_plan(
     foreign.sort_by(|a, b| (&a.host, &a.deployment).cmp(&(&b.host, &b.deployment)));
 
     let mut warnings = Vec::new();
+    // no reason of an item: those are compared, and this may change at any time
+    for n in &dead {
+        warnings.push(format!(
+            "{n}: its container does not run; apply starts it again once, unless a server or a node looks after it"
+        ));
+    }
     for n in &unknown_port {
         warnings.push(format!(
             "{n}: port unknown (old agent), moves cannot be detected"
@@ -196,9 +207,10 @@ pub fn make_plan(
     }
     for it in items.iter().filter(|i| i.action == Action::Create) {
         let Some(to) = &it.to else { continue };
-        for f in foreign.iter().filter(|f| {
-            f.deployment == it.name || (f.host == to.host && f.port == Some(to.port.into_inner()))
-        }) {
+        for f in foreign
+            .iter()
+            .filter(|f| f.deployment == it.name || f.holds(&to.host, to.port))
+        {
             let owner = f
                 .fleet
                 .as_ref()

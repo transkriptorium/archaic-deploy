@@ -7,6 +7,7 @@ repository.workspace = true
 
 [dependencies]
 archaic-deploy-agent = { path = "../agent" }
+archaic-deploy-catalogue = { path = "../catalogue" }
 archaic-deploy-core = { path = "../core" }
 archaic-deploy-docker = { path = "../docker" }
 archaic-deploy-fleet = { path = "../fleet" }

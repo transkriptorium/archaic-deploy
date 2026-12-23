@@ -97,6 +97,25 @@ WantedBy=multi-user.target
 
 `docker run` without `-d` exits with the node's exit code, so `RestartPreventExitStatus=3` sees it. A node run from the binary takes the same unit with `ExecStart=/usr/local/bin/archaic-deploy-node run ...` and no `ExecStop`.
 
+## Models
+
+A service can need a model whose files the control hands over. The node takes them with a folder for them:
+
+```
+archaic-deploy-node run ... --model-root /srv/weights --weights-reserve-gb 100
+```
+
+- Each model lies in `<model root>/sha256-<digest>/`, mounted read-only. Two services with the same model mount the same folder.
+- `PUT /node/v1/weights/<digest>` with `{"files": [{"path", "size", "sha256"}]}` announces one and answers what is missing: `[{"path", "have"}]`, or `[]`. `PUT /node/v1/weights/<digest>/part?path=<path>&offset=<bytes>` brings the next bytes of a file, at most 64 MiB. 409 `go_on_at` says in `have` where the file goes on, for instance after a break. 408 `too_slow` ends a part of which nothing arrived for 30 seconds, or not all in ten minutes, as only one part is taken at a time; what arrived is kept.
+- The last part of a file is answered when the file was read again and its sha256 is right; for a big file that takes a while. A wrong file is removed and begins anew. If that answer gets lost, announce the model again: `[]` says that all of it is there. If a file is announced with all its bytes and still as missing, an empty part at its end has it checked. The folder has its name only when every file is right.
+- 507 `no_room` comes before the first byte, with the figures. `--weights-reserve-gb` stays free on the disk whatever is asked, `--weights-max-gb` limits all models together. If others fill the disk meanwhile, the model that is arriving is dropped.
+- A plan with a deployment that mounts a model that is not whole here is refused as a whole; nothing is pulled, started or stopped.
+- A model that no desired deployment mounts is removed 14 days after it was last wanted, or after one day when another needs the room, the oldest first. One that is wanted is never removed.
+
+The folder must not lie inside another mount root or hold one. As a container the node needs it at the same path, writable: `-v /srv/weights:/srv/weights`. On the machine of the control the folder may be the control's own: what is there is not sent again, only looked at (each file and its size; a file changed later without changing its size is not noticed).
+
+Models in pickle formats (`.pt`, `.bin`, `.pkl`) run code when they are loaded, inside the service's container.
+
 ## What a node tells about its machine
 
 `GET /node/v1/figures`, which only the paired control can ask, tells what is read every 10 s: the operating system, kernel, uptime, processor (model, cores, use), RAM, the disks of the mount roots, each NVIDIA card (name, use, memory, temperature), and for each running container of this fleet its name, published ports, start, RAM, processor and card memory. What can't be read is `null`, never 0. `cards: []` means that the machine has no card.

@@ -14,7 +14,7 @@ use crate::{
     Action, Catalogue, ContainerState, Deployment, DeploymentName, DeploymentsFile, Expect,
     FleetFile, GpuInfo, Host, HostName, LABEL_FLEET, Live, ManagedContainer, Manager, Placed, Plan,
     PlanItem, PolicyKind, Probe, Readiness, RecipeReqs, State, Status, SystemClock, Timing, Wanted,
-    check_fit, container_spec, current_from_live, derive, evaluate, place, requested_mib,
+    check_fit, container_spec, current_from_live, derive, evaluate, place_beside, requested_mib,
 };
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -25,6 +25,8 @@ pub struct ApplyOpts {
     pub force_leases: bool,
     /// What is kept or skipped and need not be ready before something is stopped.
     pub proceed_without: BTreeSet<DeploymentName>,
+    /// Those that somebody else starts again when their container dies: a node, a server.
+    pub looked_after: BTreeSet<DeploymentName>,
     pub wait: Duration,
     pub poll: Duration,
 }
@@ -203,17 +205,23 @@ pub fn derive_placed(
     live: &[Live],
 ) -> R<(DeploymentsFile, Placed)> {
     let wanted = derive(reqs, cat, fleet).map_err(|e| e.to_string())?;
-    place_checked(&wanted, fleet, &current_from_live(&wanted, fleet, live))
+    place_checked(
+        &wanted,
+        fleet,
+        &current_from_live(&wanted, fleet, live),
+        live,
+    )
 }
 
 /// `place` (keeping `current` where it still fits), then the per-card fit and file checks
-/// `derive_placed` runs: for a caller that narrows the wanted set first, as a control does.
+/// `derive_placed` runs: for a caller that narrows the wanted set first, as a control does. `live`: see `place_beside`.
 pub fn place_checked(
     wanted: &[Wanted],
     fleet: &FleetFile,
     current: &[Deployment],
+    live: &[Live],
 ) -> R<(DeploymentsFile, Placed)> {
-    let placed = place(wanted, fleet, current).map_err(|e| e.to_string())?;
+    let placed = place_beside(wanted, fleet, current, live).map_err(|e| e.to_string())?;
     // Each deployment must fit beside the other always-on ones on its card.
     for d in &placed.deployments {
         // a card-less slot has no budget; check_fit refuses it for vLLM or a MiB-asking service
@@ -401,17 +409,17 @@ fn not_ready(n: &DeploymentName, s: Option<&Standing>) -> String {
 }
 
 /// Waits until everything that stays is ready. An earlier apply may have started it and given up, and what is about to stop may
-/// be doing its work until then.
+/// be doing its work until then. The error names those that are not.
 ///
 /// An `on_demand` service without a running container sleeps, or crashed and starts when somebody needs it: it counts only when
 /// it is among `replaced`, the names that are about to stop elsewhere. No apply starts one under a new name.
-/// `restarted`: somebody brings a dead container back, as a node does. Otherwise there is nothing to wait for.
+/// `lost`: why nobody brings back a dead container of that name, and so there is nothing to wait for; `None` when somebody does.
 #[allow(clippy::too_many_arguments)]
 pub async fn wait_standing(
     file: &DeploymentsFile,
     leave: &(dyn Fn(&DeploymentName) -> bool + Send + Sync),
     replaced: &BTreeSet<DeploymentName>,
-    restarted: bool,
+    lost: &(dyn Fn(&DeploymentName) -> Option<&'static str> + Send + Sync),
     hosts: &BTreeMap<HostName, Arc<dyn Host>>,
     probe: &dyn Probe,
     poll: Duration,
@@ -419,6 +427,7 @@ pub async fn wait_standing(
     sink: &Sink,
 ) -> R<()> {
     let mut told: BTreeMap<DeploymentName, State> = BTreeMap::new();
+    let mut were_dead: BTreeSet<DeploymentName> = BTreeSet::new();
     loop {
         let mut all = standing(file, leave, hosts, probe).await;
         all.retain(|s| {
@@ -446,18 +455,112 @@ pub async fn wait_standing(
         }
         // one that serves something else than declared will not change its mind
         let dead = |s: &Standing| s.container.is_some() && !s.runs();
-        let never = all
-            .iter()
-            .any(|s| s.state == State::Failed || (!restarted && dead(s)));
+        let now_dead = all.iter().filter(|s| dead(s));
+        let now_dead: BTreeSet<_> = now_dead.map(|s| s.deployment.name.clone()).collect();
+        let mut never = false;
+        for s in &mut all {
+            never |= s.state == State::Failed;
+            if let Some(more) = lost(&s.deployment.name)
+                .filter(|_| dead(s) && were_dead.contains(&s.deployment.name))
+            {
+                never = true;
+                s.why = s.why.take().map(|w| format!("{w}, {more}"));
+            }
+        }
         if never || tokio::time::Instant::now() >= deadline {
             let names = all.iter().map(|s| not_ready(&s.deployment.name, Some(s)));
-            return Err(format!(
-                "nothing more was stopped: kept and not ready: {}",
-                names.collect::<Vec<_>>().join(", ")
-            ));
+            return Err(names.collect::<Vec<_>>().join(", "));
         }
+        // twice in a row: somebody may be replacing it this moment
+        were_dead = now_dead;
         tokio::time::sleep(poll).await;
     }
+}
+
+/// Starts what the plan keeps and what does not run, once, and names them. That is no change of the plan, which compares what is
+/// wanted: it needs no lease count, as a dead container holds none, and no failure of it stops anything else. An `on_demand` one
+/// sleeps on until somebody needs it, unless it is to take over from one of its name.
+async fn start_dead(
+    plan: &Plan,
+    file: &DeploymentsFile,
+    hosts: &BTreeMap<HostName, Arc<dyn Host>>,
+    o: &ApplyOpts,
+    deletes: &[&PlanItem],
+    sink: &Sink,
+) -> BTreeMap<DeploymentName, Option<String>> {
+    let mut again = BTreeMap::new();
+    for it in plan.items.iter().filter(|i| i.action == Action::Keep) {
+        let Some(d) = file.deployments.iter().find(|d| d.name == it.name) else {
+            continue;
+        };
+        let needed =
+            d.policy.kind == PolicyKind::AlwaysOn || deletes.iter().any(|x| x.name == d.name);
+        let Some(host) = hosts.get(&d.placement.host).filter(|_| needed) else {
+            continue;
+        };
+        if o.looked_after.contains(&d.name) {
+            continue;
+        }
+        // as it is now: it may have come back since the plan was made
+        let now = host.list_managed().await.unwrap_or_default();
+        let own = |c: &&ManagedContainer| {
+            c.deployment == d.name && c.labels.get(LABEL_FLEET) == Some(&plan.fleet)
+        };
+        let Some((id, code)) = now.iter().find(own).and_then(|c| match c.state {
+            ContainerState::Exited { code } => Some((&c.id, code)),
+            _ => None,
+        }) else {
+            continue;
+        };
+        let mut failed = None;
+        let mut why = format!("its container exited with code {code} and is started again");
+        let r: Result<(), String> = async {
+            let spec = container_spec(d, Some(&plan.fleet)).map_err(|e| e.to_string())?;
+            why += &format!("; if it exits again, `docker logs {}` says why", spec.name);
+            // the same look at the card as before any other start
+            let gpus = host.gpus().await.map_err(|e| e.to_string())?;
+            check_fit(d, &gpus).map_err(|e| e.to_string())?;
+            host.start(&spec).await.map_err(|e| e.to_string())?;
+            Ok(())
+        }
+        .await;
+        let state = match r {
+            Ok(()) => State::Starting,
+            Err(e) => {
+                // another container of its name: another apply made it, and may be starting it this moment
+                let mut theirs = false;
+                for _ in 0..5 {
+                    let now = host.list_managed().await.unwrap_or_default();
+                    let c = now.iter().find(own);
+                    theirs = c.is_some_and(|c| c.state == ContainerState::Running);
+                    if theirs || c.is_none_or(|c| c.id == *id) {
+                        break;
+                    }
+                    tokio::time::sleep(o.poll).await;
+                }
+                if theirs {
+                    why = format!(
+                        "its container exited with code {code}, and another apply started it again"
+                    );
+                    State::Starting
+                } else {
+                    why = format!(
+                        "its container exited with code {code} and could not be started again: {e}"
+                    );
+                    failed = Some(e);
+                    State::Failed
+                }
+            }
+        };
+        let why = Some(why);
+        let _ = sink.send(step(
+            it,
+            &d.placement.host,
+            StepOutcome::Progress { state, why },
+        ));
+        again.insert(d.name.clone(), failed);
+    }
+    again
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -538,7 +641,7 @@ pub async fn apply_items(
         if let Some(f) = plan.foreign.iter().find(|f| {
             f.deployment == it.name
                 || cname.as_deref().is_some_and(|n| n == f.name)
-                || (f.host == to.host && f.port == Some(to.port.into_inner()))
+                || f.holds(&to.host, to.port)
         }) {
             return Err(format!(
                 "refused: {} on {}:{} collides with foreign container {} ({}); nothing was changed",
@@ -546,6 +649,17 @@ pub async fn apply_items(
             ));
         }
     }
+    let tried = start_dead(plan, file, hosts, o, &deletes, sink).await;
+    let started_again: BTreeSet<DeploymentName> = tried.keys().cloned().collect();
+    // the real reason, behind how its old container ended
+    let and_why = |mut e: String| {
+        for (n, w) in tried.iter().filter(|(n, _)| !o.proceed_without.contains(n)) {
+            if let Some(w) = w {
+                e += &format!("; {n} could not be started again: {w}");
+            }
+        }
+        e
+    };
     // A move to another host starts beside the old container; everything else shares the old
     // container's name, so the old one must go first.
     let cross = |i: &&PlanItem| {
@@ -678,7 +792,15 @@ pub async fn apply_items(
     let mut dead = Vec::new();
     for it in moved.into_iter().filter(|i| victim(live, i).is_some()) {
         let others = |n: &DeploymentName| *n != it.name;
-        let now = standing(file, &others, hosts, &*ask).await;
+        // one answer can be slow, and with its source left here the next plan sees a deletion
+        let mut now = standing(file, &others, hosts, &*ask).await;
+        for _ in 0..4 {
+            if past(&it.name) || !now.iter().any(|s| s.runs() && s.state != State::Ready) {
+                break;
+            }
+            tokio::time::sleep(o.poll).await;
+            now = standing(file, &others, hosts, &*ask).await;
+        }
         if past(&it.name) || now.iter().any(|s| s.state == State::Ready) {
             stop_items(&[it], plan, live, hosts, &mut stopped, sink).await?;
         } else {
@@ -704,13 +826,35 @@ pub async fn apply_items(
             ));
         }
         // what was started just now among them: it is looked at again
+        let lost = |n: &DeploymentName| {
+            (!o.looked_after.contains(n)).then_some("and nobody starts it again")
+        };
         let replaced = deleted.iter().map(|i| i.name.clone()).collect();
         wait_standing(
-            file, &past, &replaced, false, hosts, &*ask, o.poll, deadline, sink,
+            file, &past, &replaced, &lost, hosts, &*ask, o.poll, deadline, sink,
         )
-        .await?;
+        .await
+        .map_err(|e| and_why(format!("nothing more was stopped: kept and not ready: {e}")))?;
     }
     stop_items(&deleted, plan, live, hosts, &mut stopped, sink).await?;
+    if !started_again.is_empty() {
+        let leave = |n: &DeploymentName| past(n) || !started_again.contains(n);
+        let lost = |_: &DeploymentName| Some("and nobody starts it again");
+        let probe = &*ask;
+        wait_standing(
+            file,
+            &leave,
+            &started_again,
+            &lost,
+            hosts,
+            probe,
+            o.poll,
+            deadline,
+            sink,
+        )
+        .await
+        .map_err(|e| and_why(format!("started again and not ready: {e}")))?;
+    }
     Ok(ApplySummary {
         skipped,
         ready: true,

@@ -430,7 +430,12 @@ async fn one_slow_answer_after_the_wait_does_not_fail_a_stop() {
     fake.add(running(&new, "c-new", "fleet-a"));
     fake.add(running(&dep("old", 8301, false), "c-old", "fleet-a"));
     let (r, c, me) = rig("apply-slow", fake, true, |_| {}).await;
-    r.probe.next.lock().unwrap().extend([true, false, false]);
+    // the last two after the node held still and found it well
+    r.probe
+        .next
+        .lock()
+        .unwrap()
+        .extend([true, true, false, false]);
     let (conn, mut evs) = connect(c.as_ref().unwrap(), &me).await;
     let stop = apply(
         Phase::Stop,
@@ -440,6 +445,113 @@ async fn one_slow_answer_after_the_wait_does_not_fail_a_stop() {
     assert_eq!(put_desired(&conn, &stop).await, StatusCode::ACCEPTED);
     let last = steps_until(&mut evs, |s| s.name == n("old")).await.pop();
     assert_eq!(last.unwrap().outcome, StepOutcome::Stopped);
+    done(r);
+}
+
+/// The control saw the move's target ready; who takes over from the other, nobody knows.
+#[tokio::test]
+async fn a_moves_source_does_not_wait_for_a_deletion_in_the_same_phase() {
+    let fake = FakeHost::default();
+    let dead = dep("dead", 8300, false);
+    fake.add(running(&dead, "c-dead", "fleet-a"));
+    fake.add(running(&dep("moved", 8302, false), "c-moved", "fleet-a"));
+    fake.add(running(&dep("old", 8301, false), "c-old", "fleet-a"));
+    let (r, c, me) = rig("apply-mixed", fake, true, |_| {}).await;
+    r.probe.up.store(false, Ordering::SeqCst);
+    let (conn, mut evs) = connect(c.as_ref().unwrap(), &me).await;
+    let mut moved = item("moved", Action::Move, Some("c-moved"));
+    moved.host = HostName::try_new("node2").unwrap();
+    moved.from = Some(dep("moved", 8302, false).placement);
+    let old = item("old", Action::Delete, Some("c-old"));
+    let a = apply(Phase::Stop, vec![old, moved], vec![dead]);
+    assert_eq!(put_desired(&conn, &a).await, StatusCode::ACCEPTED);
+    let steps = steps_until(&mut evs, |s| s.name == n("old")).await;
+    let of = |name: &str| steps.iter().find(|s| s.name == n(name)).unwrap();
+    assert_eq!(of("moved").outcome, StepOutcome::Stopped);
+    assert_eq!(of("moved").action, Action::Move);
+    assert!(matches!(
+        of("old").outcome,
+        StepOutcome::Failed(Fail::NotStarted(_))
+    ));
+    assert_eq!(r.fake.calls(), ["stop c-moved"]);
+    // what is gone is forgotten, and what stayed is not
+    let kept = || -> Desired {
+        serde_json::from_slice(&std::fs::read(r.dir.join(DESIRED_FILE)).unwrap()).unwrap()
+    };
+    eventually("the set is written", || r.dir.join(DESIRED_FILE).exists()).await;
+    assert!(kept().deployments.iter().all(|d| d.name != n("moved")));
+    done(r);
+}
+
+/// Nothing brings back what somebody stopped, so waiting for it would last until the time is over.
+#[tokio::test]
+async fn a_wait_ends_when_somebody_stops_what_it_waits_for() {
+    let fake = FakeHost::default();
+    let new = dep("new", 8300, false);
+    fake.add(running(&new, "c-new", "fleet-a"));
+    fake.add(running(&dep("old", 8301, false), "c-old", "fleet-a"));
+    let set = vec![new.clone(), dep("old", 8301, false)];
+    let (r, c, me) = rig("apply-held", fake, true, |dir| write_desired(dir, set)).await;
+    r.probe.up.store(false, Ordering::SeqCst);
+    let (conn, mut evs) = connect(c.as_ref().unwrap(), &me).await;
+    let stop = apply(
+        Phase::Stop,
+        vec![item("old", Action::Delete, Some("c-old"))],
+        vec![new],
+    );
+    assert_eq!(put_desired(&conn, &stop).await, StatusCode::ACCEPTED);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let begun = std::time::Instant::now();
+    let by_hand = send(
+        &conn,
+        "POST",
+        "/node/v1/deployments/new/stop",
+        serde_json::json!({}),
+    );
+    assert_eq!(by_hand.await, StatusCode::OK);
+    let last = steps_until(&mut evs, |s| s.name == n("old"))
+        .await
+        .pop()
+        .unwrap();
+    // the whole wait is 3 s here
+    assert!(
+        begun.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        begun.elapsed()
+    );
+    match last.outcome {
+        StepOutcome::Failed(Fail::NotStarted(why)) => {
+            assert!(why.contains("stopped by someone"), "{why}")
+        }
+        o => panic!("{o:?}"),
+    }
+    done(r);
+}
+
+/// A service that answers every second time: the node lets go and takes hold, and pauses each time.
+#[tokio::test]
+async fn a_wavering_service_is_not_asked_without_a_pause() {
+    let fake = FakeHost::default();
+    let new = dep("new", 8300, false);
+    fake.add(running(&new, "c-new", "fleet-a"));
+    fake.add(running(&dep("old", 8301, false), "c-old", "fleet-a"));
+    let (r, c, me) = rig("apply-waver", fake, true, |_| {}).await;
+    r.probe
+        .next
+        .lock()
+        .unwrap()
+        .extend([true, false].into_iter().cycle().take(100_000));
+    let (conn, mut evs) = connect(c.as_ref().unwrap(), &me).await;
+    let stop = apply(
+        Phase::Stop,
+        vec![item("old", Action::Delete, Some("c-old"))],
+        vec![new],
+    );
+    assert_eq!(put_desired(&conn, &stop).await, StatusCode::ACCEPTED);
+    steps_until(&mut evs, |s| s.name == n("old")).await;
+    // 3 s, a pause of 10 ms and two questions each time
+    let asked = r.probe.asked.load(Ordering::SeqCst);
+    assert!(asked < 700, "{asked}");
     done(r);
 }
 
