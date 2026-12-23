@@ -5,7 +5,7 @@ use std::pin::Pin;
 use archaic_deploy_core::{ModelError, ModelFile, ModelVersion, VersionAsk};
 use async_trait::async_trait;
 use bytes::Bytes;
-use futures_util::Stream;
+use futures_util::{Stream, StreamExt, stream};
 use serde::{Deserialize, Serialize};
 
 use crate::Problem;
@@ -54,11 +54,37 @@ pub trait ModelSource: Send + Sync {
     async fn resolve(&self, name: &str, ask: &VersionAsk) -> Result<ModelVersion, SourceError>;
     /// Its files, each with its sum where the source knows it.
     async fn files(&self, m: &ModelVersion) -> Result<Vec<ModelFile>, SourceError>;
-    /// One file, from this byte on.
+    /// One of its files, as `files` listed it, from this byte on: exactly the rest of it, or an error.
     async fn read(
         &self,
         m: &ModelVersion,
-        path: &str,
+        f: &ModelFile,
         from: u64,
     ) -> Result<ByteStream, SourceError>;
+}
+
+/// `from` without its first `skip` bytes, and with exactly `want` after them. A file that changed since it was listed ends in
+/// an error, never in fewer or more bytes that pass for it.
+pub(crate) fn exactly(from: ByteStream, skip: u64, want: u64) -> ByteStream {
+    let changed =
+        || SourceError::Other("the file is not as long as it was listed: it changed".into());
+    Box::pin(stream::try_unfold(
+        (from, skip, want),
+        move |(mut s, mut skip, mut want)| async move {
+            while let Some(c) = s.next().await {
+                let mut c = c?;
+                let cut = skip.min(c.len() as u64);
+                skip -= cut;
+                let rest = c.split_off(cut as usize);
+                want = want.checked_sub(rest.len() as u64).ok_or_else(changed)?;
+                if !rest.is_empty() {
+                    return Ok(Some((rest, (s, skip, want))));
+                }
+            }
+            match (skip, want) {
+                (0, 0) => Ok(None),
+                _ => Err(changed()),
+            }
+        },
+    ))
 }

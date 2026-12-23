@@ -1,5 +1,6 @@
 //! Models that stand in a folder of this machine: `<root>/<name>/<version>/` with the model's files and `SHA256SUMS`, as
-//! `sha256sum` writes it, over all of them.
+//! `sha256sum` writes it, over all of them. The sums are taken as they stand: whoever fetches the files compares them
+//! (`Store` does), and a list of many models would take hours otherwise.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -8,7 +9,7 @@ use archaic_deploy_core::{ModelFacts, ModelFile, ModelVersion, VersionAsk, check
 use async_trait::async_trait;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
-use crate::{ByteStream, ModelListing, ModelSource, Problem, SourceError};
+use crate::{ByteStream, ModelListing, ModelSource, Problem, SourceError, source::exactly};
 
 const SUMS: &str = "SHA256SUMS";
 const PIECE: usize = 1 << 20;
@@ -121,6 +122,7 @@ impl Folder {
             source: self.id().into(),
             name: name.into(),
             version: version.into(),
+            ready: true,
             aliases: vec![],
             facts: ModelFacts {
                 size_bytes: Some(files.iter().map(|f| f.size).sum()),
@@ -141,7 +143,14 @@ impl ModelSource for Folder {
     async fn list(&self) -> Result<ModelListing, SourceError> {
         let (mut models, mut problems) = (vec![], vec![]);
         for name in folders(&self.root).map_err(other)? {
-            for version in folders(&self.root.join(&name)).map_err(other)? {
+            let versions = folders(&self.root.join(&name)).unwrap_or_else(|e| {
+                problems.push(Problem {
+                    what: name.clone(),
+                    why: e.to_string(),
+                });
+                vec![]
+            });
+            for version in versions {
                 match self.model(&name, &version) {
                     Ok(m) => models.push(m),
                     Err(e) => problems.push(Problem {
@@ -168,29 +177,32 @@ impl ModelSource for Folder {
     async fn read(
         &self,
         m: &ModelVersion,
-        path: &str,
+        f: &ModelFile,
         from: u64,
     ) -> Result<ByteStream, SourceError> {
+        let path = &f.path;
         // only what the sums name, so no link and nothing outside
         if !self
             .whole(&m.name, &m.version)?
             .iter()
-            .any(|f| f.path == path)
+            .any(|f| f.path == *path)
         {
             return Err(SourceError::NotThere(format!("{} {}", m.name, m.version)));
         }
+        let want = f
+            .size
+            .checked_sub(from)
+            .ok_or_else(|| SourceError::Other(format!("{path} has only {} bytes", f.size)))?;
         let at = self.at(&m.name, &m.version)?.join(path);
-        let mut f = tokio::fs::File::open(at).await.map_err(other)?;
-        f.seek(std::io::SeekFrom::Start(from))
+        let mut file = tokio::fs::File::open(at).await.map_err(other)?;
+        file.seek(std::io::SeekFrom::Start(from))
             .await
             .map_err(other)?;
-        Ok(Box::pin(futures_util::stream::try_unfold(
-            f,
-            |mut f| async move {
-                let mut b = bytes::BytesMut::with_capacity(PIECE);
-                let n = f.read_buf(&mut b).await.map_err(other)?;
-                Ok((n > 0).then(|| (b.freeze(), f)))
-            },
-        )))
+        let read = futures_util::stream::try_unfold(file, |mut f| async move {
+            let mut b = bytes::BytesMut::with_capacity(PIECE);
+            let n = f.read_buf(&mut b).await.map_err(other)?;
+            Ok((n > 0).then(|| (b.freeze(), f)))
+        });
+        Ok(exactly(Box::pin(read), 0, want))
     }
 }

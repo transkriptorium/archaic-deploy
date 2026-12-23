@@ -96,6 +96,8 @@ pub struct ModelVersion {
     pub source: String,
     pub name: String,
     pub version: String,
+    /// False while its source still takes it in, or failed to: it can't be deployed.
+    pub ready: bool,
     /// The aliases that mean this version now.
     pub aliases: Vec<String>,
     pub facts: ModelFacts,

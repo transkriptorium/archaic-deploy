@@ -2,9 +2,10 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use archaic_deploy_catalogue::{ByteStream, ModelSource, SourceError};
-use archaic_deploy_core::{Commercial, ModelVersion, Said, VersionAsk, digest_of};
+use archaic_deploy_core::{Commercial, ModelFile, ModelVersion, Said, VersionAsk, digest_of};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Request, State};
@@ -85,21 +86,28 @@ pub async fn is_as_seeded(s: &dyn ModelSource) {
     for (m, first) in [(&one, b'1'), (&two, b'2')] {
         let mut f = s.files(m).await.unwrap();
         f.sort_by(|a, b| a.path.cmp(&b.path));
-        let f: Vec<_> = f.iter().map(|f| (f.path.as_str(), f.size)).collect();
-        assert_eq!(f, [("model.pt", 9000), ("sub/config.json", 2)]);
-        let whole = all(s.read(m, "model.pt", 0).await.unwrap()).await.unwrap();
+        let of: Vec<_> = f.iter().map(|f| (f.path.as_str(), f.size)).collect();
+        assert_eq!(of, [("model.pt", 9000), ("sub/config.json", 2)]);
+        let whole = all(s.read(m, &f[0], 0).await.unwrap()).await.unwrap();
         assert_eq!((whole.len(), whole[0]), (9000, first));
         // on from where a broken transfer stopped
-        let rest = all(s.read(m, "model.pt", 8990).await.unwrap())
-            .await
-            .unwrap();
+        let rest = all(s.read(m, &f[0], 8990).await.unwrap()).await.unwrap();
         assert_eq!(rest, whole[8990..]);
-        let deep = all(s.read(m, "sub/config.json", 0).await.unwrap()).await;
+        let deep = all(s.read(m, &f[1], 0).await.unwrap()).await;
         assert_eq!(deep.unwrap(), b"{}");
-        assert!(s.read(m, "nothing.pt", 0).await.is_err());
-        assert!(s.read(m, "../x", 0).await.is_err());
+        for bad in ["nothing.pt", "../x"] {
+            assert!(s.read(m, &file(bad, 1), 0).await.is_err(), "{bad}");
+        }
         // MLflow gives no sums: not pinned until somebody read it once
-        assert!(digest_of(&s.files(m).await.unwrap()).is_err());
+        assert!(digest_of(&f).is_err());
+    }
+}
+
+pub fn file(path: &str, size: u64) -> ModelFile {
+    ModelFile {
+        path: path.into(),
+        size,
+        sha256: None,
     }
 }
 
@@ -124,6 +132,12 @@ pub struct Shelf {
     pub metrics: Value,
     pub redirect_files: Option<String>,
     pub hang: bool,
+    /// Every answer of the API is this instead.
+    pub raw: Option<String>,
+    /// How long the answer about a run takes.
+    pub slow_runs: Duration,
+    /// What stands in `Content-Range` instead of the truth.
+    pub wrong_range: Option<String>,
 }
 
 pub fn version(v: &str, source: &str, run: &str) -> Value {
@@ -170,6 +184,9 @@ impl Fake {
             metrics: json!([{"key": "val_cer", "value": 0.05, "timestamp": 1, "step": 0}]),
             redirect_files: None,
             hang: false,
+            raw: None,
+            slow_runs: Duration::ZERO,
+            wrong_range: None,
         };
         let shelf = Arc::new(Mutex::new(shelf));
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -251,11 +268,13 @@ async fn answer(State(shelf): State<Arc<Mutex<Shelf>>>, req: Request) -> Respons
         url::form_urlencoded::parse(req.uri().query().unwrap_or_default().as_bytes())
             .into_owned()
             .collect();
-    let hang = {
+    let (hang, slow) = {
         let mut s = shelf.lock().unwrap();
         s.asked.push(format!("{} {}", req.method(), req.uri()));
-        s.hang
+        let run = req.uri().path().ends_with("runs/get");
+        (s.hang, if run { s.slow_runs } else { Duration::ZERO })
     };
+    tokio::time::sleep(slow).await;
     if hang {
         std::future::pending::<()>().await;
     }
@@ -288,6 +307,9 @@ async fn answer(State(shelf): State<Arc<Mutex<Shelf>>>, req: Request) -> Respons
     };
     let sick = |id: &str| s.sick.iter().any(|x| x == id);
     let api = path.strip_prefix("/api/2.0/mlflow/").unwrap_or_default();
+    if let (Some(raw), false) = (&s.raw, api.is_empty()) {
+        return say(200, raw.clone());
+    }
     if let Some((id, "artifacts/directories")) = api
         .strip_prefix("logged-models/")
         .and_then(|r| r.split_once('/'))
@@ -386,6 +408,7 @@ async fn answer(State(shelf): State<Arc<Mutex<Shelf>>>, req: Request) -> Respons
         Some(from) if !s.no_ranges => {
             let mut r = say(206, b[from..].to_vec());
             let of = format!("bytes {from}-{}/{}", b.len() - 1, b.len());
+            let of = s.wrong_range.clone().unwrap_or(of);
             r.headers_mut()
                 .insert(header::CONTENT_RANGE, of.parse().unwrap());
             r

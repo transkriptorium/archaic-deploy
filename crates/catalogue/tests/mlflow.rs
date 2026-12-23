@@ -6,7 +6,7 @@ use std::time::Duration;
 use archaic_deploy_catalogue::{Account, Mlflow, MlflowCfg, ModelSource, SourceError};
 use archaic_deploy_core::{ModelVersion, VersionAsk};
 use serde_json::json;
-use support::{Fake, LOGGED, RUN, all, exact, is_as_seeded, version, weights};
+use support::{Fake, LOGGED, RUN, all, exact, file, is_as_seeded, version, weights};
 
 fn cfg(f: &Fake) -> MlflowCfg {
     MlflowCfg {
@@ -134,7 +134,7 @@ async fn a_server_that_ignores_ranges_is_read_from_the_right_place() {
         w[8999] = b'!';
         s.files.insert(format!("{RUN}/model/model.pt"), w);
     });
-    let rest = all(m.read(&v, "model.pt", 8998).await.unwrap()).await;
+    let rest = all(m.read(&v, &file("model.pt", 9000), 8998).await.unwrap()).await;
     assert_eq!(rest.unwrap(), b"1!");
 }
 
@@ -145,7 +145,7 @@ async fn a_file_is_fetched_from_no_other_host() {
     f.set(|s| s.redirect_files = Some(format!("{}/x", other.url())));
     let m = mlflow(&f);
     let v = m.resolve("lines-htr", &exact("1")).await.unwrap();
-    assert!(m.read(&v, "model.pt", 0).await.is_err());
+    assert!(m.read(&v, &file("model.pt", 9000), 0).await.is_err());
     assert!(other.asked().is_empty());
 }
 
@@ -230,4 +230,213 @@ async fn a_silent_or_missing_server_is_an_error_in_time() {
     };
     let e = Mlflow::new(gone).unwrap().list().await.unwrap_err();
     assert!(matches!(e, SourceError::Other(_)), "{e:?}");
+}
+
+#[tokio::test]
+async fn an_answer_that_is_no_object_is_an_error_and_no_panic() {
+    for raw in [
+        "[]",
+        "\"x\"",
+        "7",
+        "null",
+        "{",
+        "",
+        "[[1]]",
+        r#"{"model_versions": 3}"#,
+    ] {
+        let f = Fake::start().await;
+        f.set(|s| s.raw = Some(raw.into()));
+        let m = mlflow(&f);
+        let l = m.list().await;
+        assert!(matches!(l, Err(SourceError::Other(_))), "{raw}: {l:?}");
+        assert!(m.resolve("lines-htr", &exact("1")).await.is_err(), "{raw}");
+    }
+}
+
+#[tokio::test]
+async fn an_odd_entry_is_a_problem_and_the_others_stay() {
+    let f = Fake::start().await;
+    f.set(|s| {
+        // these say the same in another way
+        s.versions[1]["creation_timestamp"] = json!("1798047334031");
+        let mut no_run = version("3", &format!("models:/{LOGGED}"), "");
+        no_run["run_id"] = json!(null);
+        no_run["tags"] = json!(null);
+        // and these say nothing that can be read
+        let mut no_name = version("4", "x", "");
+        no_name["name"] = json!({"a": 1});
+        s.versions.extend([no_run, no_name, json!(7), json!("x")]);
+        s.models.push(json!([1]));
+        s.models[1]["description"] = json!(null);
+        s.metrics = json!([{"key": null, "value": 1.0}, 7, {"key": "val_cer", "value": 0.05}]);
+    });
+    let l = mlflow(&f).list().await.unwrap();
+    let v: Vec<_> = l.models.iter().map(|m| m.version.as_str()).collect();
+    assert_eq!(v, ["3", "2", "1"], "{:?}", l.problems);
+    assert_eq!(l.models[2].created, Some(1_798_047_334));
+    assert_eq!(l.models[2].measures.len(), 1);
+    assert_eq!(l.problems.len(), 4, "{:?}", l.problems);
+}
+
+#[tokio::test]
+async fn a_file_that_is_not_as_listed_is_an_error() {
+    let f = Fake::start().await;
+    let m = mlflow(&f);
+    let v = m.resolve("lines-htr", &exact("1")).await.unwrap();
+    let key = format!("{RUN}/model/model.pt");
+    let read = async |from: u64| match m.read(&v, &file("model.pt", 9000), from).await {
+        Ok(s) => all(s).await.map(|b| b.len()),
+        Err(e) => Err(e),
+    };
+    assert_eq!(read(10).await.unwrap(), 8990);
+    // grown, shrunk, gone to nothing, since it was listed
+    for len in [9001, 8999, 20, 0] {
+        for ranges in [true, false] {
+            f.set(|s| {
+                s.no_ranges = !ranges;
+                s.files.insert(key.clone(), vec![b'1'; len]);
+            });
+            for from in [0, 10] {
+                if len >= from as usize {
+                    assert!(read(from).await.is_err(), "{len} from {from}, {ranges}");
+                }
+            }
+        }
+    }
+    f.set(|s| {
+        s.no_ranges = false;
+        s.files.insert(key.clone(), weights(b'1'));
+    });
+    // the wrong part of the right file
+    for range in [
+        "bytes 11-8999/9000",
+        "bytes 10-8999/9001",
+        "bytes 0-8989/9000",
+        "nonsense",
+    ] {
+        f.set(|s| s.wrong_range = Some(range.into()));
+        assert!(read(10).await.is_err(), "{range}");
+    }
+    f.set(|s| s.wrong_range = Some("bytes 10-8999/*".into()));
+    assert_eq!(read(10).await.unwrap(), 8990);
+    assert!(read(9001).await.is_err());
+}
+
+#[tokio::test]
+async fn a_version_is_looked_at_once_and_its_names_each_time() {
+    let f = Fake::start().await;
+    let m = mlflow(&f);
+    m.list().await.unwrap();
+    let first = f.asked().len();
+    f.set(|s| {
+        s.models[1]["aliases"] = json!([{"alias": "inference", "version": "2"}]);
+        s.versions[0]["tags"] = json!([{"key": "archaic.format", "value": "safetensors"}]);
+    });
+    let l = m.list().await.unwrap();
+    // the two lists and nothing else
+    assert_eq!(f.asked().len() - first, 2);
+    assert_eq!(l.models[0].aliases, ["inference"]);
+    assert_eq!(
+        l.models[0].facts.format.as_ref().unwrap().value,
+        "safetensors"
+    );
+    assert_eq!(l.models[0].facts.size_bytes, Some(9002));
+    assert_eq!(l.models[0].measures.len(), 1);
+    // one that could not be read is asked again
+    let g = Fake::start().await;
+    g.set(|s| s.sick = vec![RUN.into()]);
+    let m = mlflow(&g);
+    assert_eq!(m.list().await.unwrap().problems.len(), 2);
+    g.set(|s| s.sick.clear());
+    let l = m.list().await.unwrap();
+    assert!(l.problems.is_empty(), "{:?}", l.problems);
+    assert!(l.models.iter().all(|m| m.facts.size_bytes == Some(9002)));
+}
+
+#[tokio::test]
+async fn a_reading_that_runs_out_of_time_keeps_what_it_has_and_goes_on_next_time() {
+    let f = Fake::start().await;
+    f.set(|s| {
+        s.versions = (1..=100)
+            .map(|n| version(&n.to_string(), &format!("runs:/{RUN}/model"), RUN))
+            .collect();
+        s.slow_runs = Duration::from_millis(50);
+    });
+    let mut c = cfg(&f);
+    c.timeout = Duration::from_millis(300);
+    let m = Mlflow::new(c).unwrap();
+    let mut known = 0;
+    for _ in 0..40 {
+        let l = m.list().await.unwrap();
+        assert_eq!(l.models.len(), 100, "every version is listed each time");
+        let now = l
+            .models
+            .iter()
+            .filter(|m| m.facts.size_bytes.is_some())
+            .count();
+        if now == 100 {
+            assert!(l.problems.is_empty(), "{:?}", l.problems);
+            assert!(known > 0, "it took more than one time");
+            return;
+        }
+        assert!(now > known, "{now} after {known}");
+        assert_eq!(l.problems.len(), 1, "{:?}", l.problems);
+        assert!(
+            l.problems[0].why.contains(&format!("{} ", 100 - now)),
+            "{:?}",
+            l.problems
+        );
+        known = now;
+    }
+    panic!("never done");
+}
+
+#[tokio::test]
+async fn the_files_of_another_run_are_not_this_versions() {
+    let f = Fake::start().await;
+    let other = "0123456789abcdef0123456789abcdef";
+    f.set(|s| {
+        s.files.insert(format!("{other}/model/x"), b"x".to_vec());
+        s.versions = vec![
+            version("1", &format!("runs:/{other}/model"), RUN),
+            // one that names no run of its own has the one of its source
+            version("2", &format!("runs:/{RUN}/model"), ""),
+        ];
+    });
+    let m = mlflow(&f);
+    let l = m.list().await.unwrap();
+    assert!(matches!(
+        m.files(&l.models[1]).await,
+        Err(SourceError::Unusable(_))
+    ));
+    assert_eq!(m.files(&l.models[0]).await.unwrap().len(), 2);
+    assert!(!f.asked().iter().any(|a| a.contains(other)));
+}
+
+#[tokio::test]
+async fn a_version_that_is_not_ready_is_marked_and_latest_passes_it_over() {
+    let f = Fake::start().await;
+    f.set(|s| s.versions[0]["status"] = json!("PENDING_REGISTRATION"));
+    let m = mlflow(&f);
+    let l = m.list().await.unwrap();
+    let ready: Vec<_> = l
+        .models
+        .iter()
+        .map(|m| (m.version.as_str(), m.ready))
+        .collect();
+    assert_eq!(ready, [("2", false), ("1", true)]);
+    let latest = m
+        .resolve("lines-htr", &VersionAsk::Alias("latest".into()))
+        .await;
+    assert_eq!(latest.unwrap().version, "1");
+    // its files may still be arriving: looked at again until it is ready
+    f.set(|s| {
+        s.versions[0]["status"] = json!("READY");
+        s.files.insert(format!("{LOGGED}/more"), vec![0; 98]);
+    });
+    let l = m.list().await.unwrap();
+    assert_eq!(
+        (l.models[0].ready, l.models[0].facts.size_bytes),
+        (true, Some(9100))
+    );
 }
