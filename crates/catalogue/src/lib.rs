@@ -6,12 +6,14 @@ mod http;
 pub mod mlflow;
 pub mod registry;
 pub mod source;
+pub mod store;
 
 pub use folder::Folder;
 pub use http::Account;
 pub use mlflow::{Mlflow, MlflowCfg};
 pub use registry::*;
 pub use source::*;
+pub use store::*;
 
 /// Something of a source that could not be read; the rest of the reading stands.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

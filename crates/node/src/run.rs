@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use archaic_deploy_agent::Sampler;
+use archaic_deploy_catalogue::Store;
 use archaic_deploy_core::types::HostName;
 use archaic_deploy_core::{Clock, Host, Probe, ReadContainers, Timing};
 use archaic_deploy_fleet::wire::{Heartbeat, NodeEvent, RotateRequest};
@@ -24,6 +25,9 @@ use crate::state::{ControlPin, KEY_STEM, NEXT_STEM, NodeState, remove_next, save
 
 /// A node key this old rotates by itself.
 pub const MAX_KEY_AGE_DAYS: u32 = 365;
+
+/// How often models are marked as in use and old ones removed.
+const CLEAN_EVERY: Duration = Duration::from_secs(3600);
 
 /// `archaic-deploy-node rotate`: the pending next key's fingerprint, made now
 /// when there is none. The running daemon announces it on its next heartbeat.
@@ -70,6 +74,8 @@ pub struct RunCfg {
     pub svc_timeout: Duration,
     /// The most bytes a proxied request or response body may carry.
     pub svc_max_body: usize,
+    /// Where models lie on this machine. Its folder must be one of the policy's read-only roots.
+    pub weights: Option<Arc<Store>>,
 }
 
 impl RunCfg {
@@ -90,6 +96,7 @@ impl RunCfg {
             pull_timeout: Duration::from_secs(30 * 60),
             svc_timeout: Duration::from_secs(10 * 60),
             svc_max_body: 1 << 30,
+            weights: None,
         }
     }
 }
@@ -306,8 +313,22 @@ pub async fn run<H: Host + 'static>(
             cfg.poll,
             cfg.pull_timeout,
         )
-        .await,
+        .await
+        .with_weights(cfg.weights),
     );
+    let clean = {
+        let node = node.clone();
+        async move {
+            while let Some(s) = node.weights() {
+                match s.clean(&node.wanted_models(), node.now()).await {
+                    Ok(0) => {}
+                    Ok(n) => eprintln!("models: {n} removed that nobody wanted for 14 days"),
+                    Err(e) => eprintln!("models: {e}"),
+                }
+                tokio::time::sleep(CLEAN_EVERY).await;
+            }
+        }
+    };
     let reconcile = {
         let node = node.clone();
         async move {
@@ -391,7 +412,7 @@ pub async fn run<H: Host + 'static>(
             wait = (wait * 2).min(cfg.backoff_max);
         }
     };
-    let mut main = std::pin::pin!(async { tokio::join!(reconcile, connect, figures.run()) });
+    let mut main = std::pin::pin!(async { tokio::join!(reconcile, connect, figures.run(), clean) });
     tokio::select! {
         _ = &mut main => {}
         // The control unpaired this node: its pin is gone. Keep the tunnel up a moment
