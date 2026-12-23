@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use archaic_deploy_catalogue::{Folder, MAX_PART, Missing, ModelSource, Store, StoreError};
 use archaic_deploy_core::{ModelFile, digest_of};
 use bytes::Bytes;
-use futures_util::{Stream, stream};
+use futures_util::{Stream, StreamExt, stream};
 use sha2::{Digest, Sha256};
 
 const DAY: u64 = 86_400;
@@ -448,4 +448,99 @@ fn a_store_needs_its_folder() {
     let free = || Some(1000);
     assert!(Store::new(Path::new("/does/not/exist"), 0, None, Box::new(free)).is_err());
     assert!(Store::new(Path::new("relative"), 0, None, Box::new(free)).is_err());
+}
+
+/// Between the list of what could go and its going, a deployment that needs one of them is accepted.
+#[tokio::test]
+async fn a_model_claimed_while_room_is_made_does_not_go() {
+    let r = rig("claimed", Some(100));
+    let old = put_all(&r, &[("m", &[b'o'; 80])], NOW - 9 * DAY).await;
+    let (dir, d) = (r.dir.clone(), old.clone());
+    // asked for its free room after the list was made
+    let other = Store::new(&dir, 100, None, Box::new(|| Some(1000))).unwrap();
+    let free = move || {
+        other.claim(&d, NOW).unwrap();
+        Some(1000)
+    };
+    let s = Store::new(&r.dir, 100, Some(100), Box::new(free)).unwrap();
+    let (new, f) = model(&[("m", &[b'n'; 40])]);
+    let e = s.begin(&new, &f, &none(), NOW).await.unwrap_err();
+    assert!(matches!(e, StoreError::OverLimit { .. }), "{e:?}");
+    assert!(s.whole(&old).is_some());
+    // what is not here cannot be claimed
+    assert!(!s.claim(&new, NOW).unwrap());
+    assert!(s.claim("sha256:../x", NOW).is_err());
+}
+
+#[tokio::test]
+async fn free_room_that_cannot_be_read_once_costs_nothing_that_arrived() {
+    let r = rig("unread", None);
+    let (d, f) = model(&[("a", b"0123456789")]);
+    r.s.begin(&d, &f, &none(), NOW).await.unwrap();
+    r.s.put(&d, "a", 0, body(b"01234"), NOW).await.unwrap();
+    let blind = Store::new(&r.dir, 100, None, Box::new(|| None)).unwrap();
+    let e = blind
+        .put(&d, "a", 5, body(b"56789"), NOW)
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("cannot be told"), "{e}");
+    assert_eq!(
+        r.s.begin(&d, &f, &none(), NOW).await.unwrap(),
+        [miss("a", 5)]
+    );
+    assert!(
+        r.s.put(&d, "a", 5, body(b"56789"), NOW)
+            .await
+            .unwrap()
+            .whole
+    );
+}
+
+/// Whoever sends holds the only turn: one that stalls, or only trickles, must let the others in.
+#[tokio::test]
+async fn a_part_that_stalls_or_trickles_ends_in_time() {
+    let r = rig("stalls", None);
+    let limits = |stall: u64, whole: u64| {
+        let ms = std::time::Duration::from_millis;
+        let s = Store::new(&r.dir, 100, None, Box::new(|| Some(1000))).unwrap();
+        s.with_limits(ms(stall), ms(whole))
+    };
+    let (d, f) = model(&[("a", b"0123456789")]);
+    let first = || stream::iter([Ok::<_, String>(Bytes::from_static(b"01"))]);
+    let s = limits(50, 60_000);
+    s.begin(&d, &f, &none(), NOW).await.unwrap();
+    let stalls = first().chain(stream::pending());
+    let begun = std::time::Instant::now();
+    let e = s.put(&d, "a", 0, Box::pin(stalls), NOW).await.unwrap_err();
+    assert!(e.to_string().contains("in time"), "{e}");
+    // what arrived stays
+    assert_eq!(s.begin(&d, &f, &none(), NOW).await.unwrap(), [miss("a", 2)]);
+    let s = limits(60_000, 80);
+    let trickles = stream::unfold((), |()| async {
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        Some((Ok::<_, String>(Bytes::from_static(b"x")), ()))
+    });
+    let e = s
+        .put(&d, "a", 2, Box::pin(trickles), NOW)
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("in time"), "{e}");
+    assert!(begun.elapsed().as_secs() < 5);
+}
+
+/// The disk says so only when the last bytes are written out.
+#[tokio::test]
+async fn a_disk_found_full_at_the_end_of_a_part_is_no_room() {
+    let r = rig("flush", None);
+    let (d, f) = model(&[("a", b"0123456789")]);
+    r.s.begin(&d, &f, &none(), NOW).await.unwrap();
+    let open = r.dir.join(d.replace("sha256:", ".part-")).join("open");
+    std::fs::create_dir_all(&open).unwrap();
+    std::os::unix::fs::symlink("/dev/full", open.join("a")).unwrap();
+    let e =
+        r.s.put(&d, "a", 0, body(b"0123456789"), NOW)
+            .await
+            .unwrap_err();
+    assert!(matches!(e, StoreError::NoRoom { .. }), "{e:?}");
+    assert_eq!(r.s.held().unwrap(), [], "no half model stays");
 }

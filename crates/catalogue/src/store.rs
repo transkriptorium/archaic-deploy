@@ -203,6 +203,19 @@ impl Store {
         })
     }
 
+    pub fn with_limits(self, _stall: Duration, _part: Duration) -> Self {
+        self
+    }
+
+    pub fn claim(&self, digest: &str, now: u64) -> Result<bool, StoreError> {
+        hex(digest)?;
+        let here = self.whole(digest).is_some();
+        if here {
+            self.touch(digest, now)?;
+        }
+        Ok(here)
+    }
+
     fn part(&self, hex: &str) -> PathBuf {
         self.root.join(format!(".part-{hex}"))
     }
@@ -354,10 +367,10 @@ impl Store {
         wanted: &BTreeSet<String>,
         now: u64,
     ) -> Result<(), StoreError> {
+        let held = self.held()?;
         let free = (self.free)().ok_or_else(|| {
             StoreError::Wrong("how much of the disk is free cannot be told".into())
         })?;
-        let held = self.held()?;
         // what is still to come of the other models counts as taken
         let mut promised = 0;
         let mut takes = Vec::new();
