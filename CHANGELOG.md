@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- A node accepts a deployment at once while it removes another model: the lock between the two is held only for the renaming.
+
 ## 0.5.0
 
 **For who raises the version:** `NodeApply` and `ApplyOpts` have the new field `proceed_without`, `ApplyOpts` also `looked_after`, `RunCfg` also `weights`; `place_checked` takes what is on the machines now. Update the control first, then its nodes.

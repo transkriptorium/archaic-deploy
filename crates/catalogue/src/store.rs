@@ -241,7 +241,7 @@ impl Store {
 
     /// Removes a model that nobody wants, unless somebody claimed it since it was looked at. Whether it went.
     fn drop_unused(&self, seen: &Held) -> Result<bool, StoreError> {
-        let _claims = self.claims();
+        let claims = self.claims();
         let mark = std::fs::metadata(self.mark(hex(&seen.digest)?));
         if mark
             .and_then(|m| m.modified())
@@ -249,6 +249,9 @@ impl Store {
         {
             return Ok(false);
         }
+        self.hide(&seen.digest)?;
+        // nobody can claim it any more, and removing a big one takes time
+        drop(claims);
         self.drop_model(&seen.digest)?;
         Ok(true)
     }
@@ -319,14 +322,19 @@ impl Store {
         Ok(all)
     }
 
-    fn drop_model(&self, digest: &str) -> Result<(), StoreError> {
-        let h = hex(digest)?;
-        // first out of its real name, so that a half removed one never passes for whole
+    /// Takes a model out of its real name, so that a half removed one never passes for whole.
+    fn hide(&self, digest: &str) -> Result<(), StoreError> {
         if let Some(at) = self.whole(digest) {
-            let gone = self.part(h);
+            let gone = self.part(hex(digest)?);
             remove(&gone)?;
             std::fs::rename(at, gone)?;
         }
+        Ok(())
+    }
+
+    fn drop_model(&self, digest: &str) -> Result<(), StoreError> {
+        let h = hex(digest)?;
+        self.hide(digest)?;
         remove(&self.part(h))?;
         match std::fs::remove_file(self.mark(h)) {
             Err(e) if e.kind() != ErrorKind::NotFound => Err(e.into()),
