@@ -558,3 +558,23 @@ async fn a_file_with_all_its_bytes_is_checked_by_an_empty_part() {
     assert_eq!(again, [miss("a", 10)]);
     assert!(r.s.put(&d, "a", 10, body(b""), NOW).await.unwrap().whole);
 }
+
+/// The node stopped while a model was being removed: what is left takes room until it is cleared, and is no start of a new one.
+#[tokio::test]
+async fn what_is_left_of_a_removed_model_counts_and_goes() {
+    let r = rig("left", Some(100));
+    let d = put_all(&r, &[("m", &[b'o'; 80]), ("sub/n", &[b'p'; 10])], NOW).await;
+    let hex = d.strip_prefix("sha256:").unwrap();
+    let part = r.dir.join(format!(".part-{hex}"));
+    std::fs::rename(r.dir.join(format!("sha256-{hex}")), &part).unwrap();
+    let held = r.s.held().unwrap();
+    assert_eq!((held[0].bytes, held[0].whole), (90, false));
+    let (new, f) = model(&[("m", &[b'n'; 40])]);
+    let e = r.s.begin(&new, &f, &none(), NOW).await.unwrap_err();
+    assert!(matches!(e, StoreError::OverLimit { held: 90, .. }), "{e:?}");
+    // the same model again: from the beginning, and nothing of the old lies beside it
+    let (d, f) = model(&[("m", &[b'o'; 80]), ("sub/n", &[b'p'; 10])]);
+    assert_eq!(r.s.begin(&d, &f, &none(), NOW).await.unwrap().len(), 2);
+    assert!(!part.join("m").exists());
+    assert_eq!(r.s.held().unwrap()[0].bytes, 0);
+}

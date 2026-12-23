@@ -309,7 +309,8 @@ impl Store {
                 r => r,
             };
             all.push(Held {
-                bytes: match whole {
+                bytes: match whole || self.announced(h).is_err() {
+                    // or what is left of a removed one
                     true => of("")?,
                     false => of("open")? + of("done")?,
                 },
@@ -375,6 +376,10 @@ impl Store {
             return Ok(vec![]);
         }
         let part = self.part(h);
+        // what is left of a removed one is no beginning
+        if self.announced(h).is_err() {
+            remove(&part)?;
+        }
         let mut missing = Vec::new();
         let mut needs = 0u64;
         for f in files {
