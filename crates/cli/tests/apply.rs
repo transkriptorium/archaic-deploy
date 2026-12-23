@@ -1576,3 +1576,21 @@ async fn a_dead_one_of_before_comes_back_once() {
     let (code, out, err) = apply(&["--force-leases"], &f).await;
     assert_eq!((code, f.calls().len()), (0, 2), "{out}{err}");
 }
+
+/// Its log is all that says why it died, so it stays when the new one could not start.
+#[tokio::test]
+async fn a_dead_one_stays_when_its_image_is_gone() {
+    let mut live = applied();
+    let own = pinned();
+    let c = live.iter_mut().find(|c| c.deployment == own.name).unwrap();
+    c.name = format!("archaic-deploy-{}", own.name);
+    c.state = ContainerState::Exited { code: 137 };
+    let f = Arc::new(Fake {
+        st: made((live, vec![])),
+        refuses: true,
+        ..Fake::default()
+    });
+    let (code, out, err) = apply(&["--force-leases"], &f).await;
+    assert_eq!(code, 1, "{out}{err}");
+    assert!(f.calls().is_empty(), "{:?}", f.calls());
+}

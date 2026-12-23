@@ -1348,3 +1348,30 @@ async fn a_control_started_again_in_the_middle_finds_the_phase_done() {
     assert_eq!(r.fake.calls(), before);
     done(r);
 }
+
+/// Only what really stops is written down before: one that is left alone, as calls are going on, keeps its declaration.
+#[tokio::test]
+async fn the_list_before_the_stop_has_only_what_stops() {
+    let (busy, idle) = (dep("busy", 8300, false), dep("idle", 8301, false));
+    let (busy_new, mut a) = change(&busy, "c-busy", 8300);
+    let (idle_new, b) = change(&idle, "c-idle", 8301);
+    a.leases = Some(1);
+    let fake = FakeHost::default();
+    fake.add(running(&busy, "c-busy", "fleet-a"));
+    fake.add(running(&idle, "c-idle", "fleet-a"));
+    let list = vec![busy.clone(), idle.clone()];
+    let (r, c, me) = rig("apply-list", fake.clone(), true, |dir| {
+        write_desired(dir, list)
+    })
+    .await;
+    let (conn, _evs) = connect(c.as_ref().unwrap(), &me).await;
+    fake.stall(false, true);
+    let start = apply(Phase::Start, vec![a, b], vec![busy_new, idle_new.clone()]);
+    assert_eq!(put_desired(&conn, &start).await, StatusCode::ACCEPTED);
+    eventually("it is in the middle", || {
+        fake.calls().contains(&"stalled".into())
+    })
+    .await;
+    assert!(kept(&r) == [busy, idle_new]);
+    done(r);
+}
