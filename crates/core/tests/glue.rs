@@ -461,3 +461,40 @@ fn the_publishers_own_entry_is_the_one_that_is_made() {
     let made = glue_entry(e.function.as_ref().unwrap(), &e.image, &s).unwrap();
     assert_eq!((name, e), (&made.0, &made.1));
 }
+
+/// A change is never a publication: not one that starts beside the old container, and not one that stops it first.
+#[test]
+fn no_change_of_a_service_passes_beside_or_first() {
+    let whys = [
+        Value::Null,
+        json!({"why": "same_port"}),
+        json!({"why": "no_room", "missing_mib": 1}),
+        json!({"why": "asked"}),
+    ];
+    for why in whys {
+        for n in [0, 1, 2] {
+            let r = Case::with(|c| {
+                let i = &mut c.plan["items"][n];
+                i["action"] = json!("update");
+                i["container"] = json!("c-old");
+                i["from"] = i["to"].clone();
+                i["from"]["port"] = json!(8399);
+                if !why.is_null() {
+                    i["interrupts"] = why.clone();
+                }
+                let read: PlanItem = serde_json::from_value(i.clone()).unwrap();
+                assert_eq!(read.beside(), why.is_null());
+            });
+            let e = r.unwrap_err();
+            assert!(e.contains("something else"), "{n} {why}: {e}");
+        }
+    }
+    // and none that clears an old container of a service that stays
+    let r = Case::with(|c| {
+        let mut i = c.plan["items"][0].clone();
+        i["action"] = json!("delete");
+        i["container"] = json!("c-old");
+        c.plan["items"].as_array_mut().unwrap().push(i);
+    });
+    assert!(r.is_err());
+}
