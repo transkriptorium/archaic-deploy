@@ -257,3 +257,20 @@ fn gpu_change_is_update() {
         [Action::Update]
     );
 }
+
+/// A plan compares what is wanted. One that dies and comes back must not turn a plan somebody has read into a stale one.
+#[test]
+fn whether_a_container_runs_changes_no_plan() {
+    let p = placed("v/v:1", 8300, "0.5");
+    let mut live = live_of(&p, Some(F));
+    let before = plan(&p, &live);
+    live[0].state = ContainerState::Exited { code: 128 };
+    let now = plan(&p, &live);
+    assert_eq!(actions(&now), [Action::Keep]);
+    let said = &now.warnings[..];
+    assert!(
+        matches!(said, [w] if w.contains("does not run")),
+        "{said:?}"
+    );
+    check_fresh(&before, &now).unwrap();
+}

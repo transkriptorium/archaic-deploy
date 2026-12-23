@@ -16,7 +16,7 @@ use std::time::Duration;
 use archaic_deploy_catalogue::Store;
 use archaic_deploy_core::{
     Action, ApplyOpts, ApplyStep, BoxFuture, Clock, ContainerSpec, Deployment, DeploymentName,
-    DeploymentsFile, Fail, Host, HostName, HostSpec, Lease, Live, Manager, Plan, Probe,
+    DeploymentsFile, Fail, Host, HostName, HostSpec, Lease, Live, Manager, Plan, PlanItem, Probe,
     StepOutcome, Timing, apply_items, container_spec, wait_standing,
 };
 use archaic_deploy_fleet::wire::{ApplyEvent, Leases, NodeApply, NodeEvent, Phase};
@@ -354,10 +354,10 @@ impl Node {
     fn local_item(
         &self,
         phase: Phase,
-        it: &archaic_deploy_core::PlanItem,
+        it: &PlanItem,
         names: &BTreeSet<&DeploymentName>,
         live: &[Live],
-    ) -> Result<archaic_deploy_core::PlanItem, String> {
+    ) -> Result<PlanItem, String> {
         let mut it = it.clone();
         let from_here = it.from.as_ref().is_none_or(|f| f.host == self.me);
         let ok = match (phase, it.action) {
@@ -399,6 +399,46 @@ impl Node {
             return Err(format!("{}: a stop names no container", it.name));
         }
         Ok(it)
+    }
+
+    /// Waits until everything that stays is ready, and holds the node still then. Reconcile goes on meanwhile, so what has just
+    /// crashed comes back, and a service can be woken.
+    async fn hold_when_ready(
+        &self,
+        given: &DeploymentsFile,
+        past: &BTreeSet<DeploymentName>,
+        hosts: &BTreeMap<HostName, Arc<dyn Host>>,
+    ) -> Result<OwnedMutexGuard<()>, String> {
+        // The steps of what is kept are not the control's.
+        let (quiet, _) = tokio::sync::mpsc::unbounded_channel();
+        let leave = |n: &DeploymentName| past.contains(n);
+        let lost = |n: &DeploymentName| {
+            let held = self.m.status(n).is_some_and(|s| s.held);
+            held.then_some("stopped by someone")
+        };
+        // a name that stops here stays on another machine, if at all
+        let none = BTreeSet::new();
+        let probe = &*self.probe;
+        let ready = |until| {
+            wait_standing(
+                given, &leave, &none, &lost, hosts, probe, self.poll, until, &quiet,
+            )
+        };
+        let until = tokio::time::Instant::now() + self.wait;
+        loop {
+            self.waits.store(true, Ordering::SeqCst);
+            let r = ready(until).await;
+            self.waits.store(false, Ordering::SeqCst);
+            r.map_err(|e| format!("nothing more was stopped: kept and not ready: {e}"))?;
+            let busy = self.busy.clone().lock_owned().await;
+            // looked at once more with the node held still; whoever died meanwhile can only come back when it is let go
+            let now = tokio::time::Instant::now();
+            if now >= until || ready(now).await.is_ok() {
+                return Ok(busy);
+            }
+            drop(busy);
+            tokio::time::sleep(self.poll).await;
+        }
     }
 
     async fn run_phase(
@@ -459,51 +499,6 @@ impl Node {
         }
         let hosts = [(self.me.clone(), self.host.clone())].into();
         let given = self.file(a.deployments.clone());
-        let mut wait = self.wait;
-        // a move's source runs here as a delete, and the control saw its target ready: then nothing here is asked
-        let past: BTreeSet<DeploymentName> =
-            match a.items.iter().any(|i| i.action == Action::Delete) {
-                true => a.proceed_without.clone(),
-                false => a.deployments.iter().map(|d| d.name.clone()).collect(),
-            };
-        let mut still = None;
-        if a.phase == Phase::Stop {
-            // The steps of what is kept are not the control's.
-            let (quiet, _) = tokio::sync::mpsc::unbounded_channel();
-            let leave = |n: &DeploymentName| past.contains(n);
-            // a name that stops here stays on another machine, if at all
-            let none = BTreeSet::new();
-            let probe = &*self.probe;
-            let ready = |until| {
-                wait_standing(
-                    &given, &leave, &none, true, &hosts, probe, self.poll, until, &quiet,
-                )
-            };
-            let until = tokio::time::Instant::now() + self.wait;
-            still = loop {
-                // Reconcile goes on meanwhile, so what has just crashed comes back, and a service can be woken.
-                self.waits.store(true, Ordering::SeqCst);
-                let r = ready(until).await;
-                self.waits.store(false, Ordering::SeqCst);
-                if let Err(e) = r {
-                    eprintln!("plan {} phase {:?}: {e}", a.plan_id, a.phase);
-                    not_started(&e, &BTreeSet::new());
-                    return;
-                }
-                let busy = self.busy.clone().lock_owned().await;
-                // looked at once more with the node held still; whoever died meanwhile can only come back when it is let go
-                let now = tokio::time::Instant::now();
-                if now >= until || ready(now).await.is_ok() {
-                    break Some(busy);
-                }
-            };
-            wait = self.poll * 5;
-        }
-        // From here the phase changes containers: no reconcile pass runs beside it.
-        let _busy = match still {
-            Some(busy) => busy,
-            None => self.busy.clone().lock_owned().await,
-        };
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ApplyStep>();
         let forward = {
             let (tell, a) = (tell.clone(), a.clone());
@@ -531,13 +526,6 @@ impl Node {
                 (touched, started, stopped)
             })
         };
-        let opts = ApplyOpts {
-            allow_moves: a.allow_moves,
-            force_leases: a.force_leases,
-            proceed_without: past,
-            wait,
-            poll: self.poll,
-        };
         let m = self.m.clone();
         let late = move || -> BoxFuture<'static, Result<BTreeMap<DeploymentName, u32>, String>> {
             let held = m
@@ -547,17 +535,64 @@ impl Node {
                 .collect();
             Box::pin(async move { Ok(held) })
         };
-        let res = apply_items(
-            &plan,
-            &given,
-            &live,
-            &hosts,
-            self.probe.clone(),
-            &opts,
-            &late,
-            &tx,
-        )
-        .await;
+        // A move's source runs here as a delete. The control saw its target ready, so nothing here is asked; who takes over from
+        // what is deleted, nobody knows.
+        let everything: BTreeSet<DeploymentName> =
+            a.deployments.iter().map(|d| d.name.clone()).collect();
+        let moves = |i: &&PlanItem| original(&a, i) == Action::Move;
+        let (moved, rest): (Vec<_>, Vec<_>) = match a.phase {
+            Phase::Start => (vec![], plan.items.clone()),
+            Phase::Stop => {
+                let (m, r): (Vec<_>, Vec<_>) = plan.items.iter().partition(moves);
+                (
+                    m.into_iter().cloned().collect(),
+                    r.into_iter().cloned().collect(),
+                )
+            }
+        };
+        let of = |items| Plan {
+            items,
+            ..plan.clone()
+        };
+        let run = async |plan: Plan, past: &BTreeSet<DeploymentName>, wait: Duration| {
+            let opts = ApplyOpts {
+                allow_moves: a.allow_moves,
+                force_leases: a.force_leases,
+                proceed_without: past.clone(),
+                // this node's own Manager does
+                looked_after: everything.clone(),
+                wait,
+                poll: self.poll,
+            };
+            let probe = self.probe.clone();
+            apply_items(&plan, &given, &live, &hosts, probe, &opts, &late, &tx).await
+        };
+        // From where a lock on `busy` is held the phase changes containers: no reconcile pass runs beside it.
+        let mut res = Ok(());
+        if !moved.is_empty() {
+            let _busy = self.busy.lock().await;
+            res = run(of(moved), &everything, self.wait).await.map(drop);
+        }
+        let mut wait = self.wait;
+        let mut still = None;
+        if a.phase == Phase::Stop && !rest.is_empty() && res.is_ok() {
+            match self
+                .hold_when_ready(&given, &a.proceed_without, &hosts)
+                .await
+            {
+                Ok(busy) => still = Some(busy),
+                Err(e) => res = Err(e),
+            }
+            // looked at once more, with the node held still: some tries, as one answer can be slow, and no long wait
+            wait = self.poll * 5;
+        }
+        let _busy = match still {
+            Some(busy) => busy,
+            None => self.busy.clone().lock_owned().await,
+        };
+        if res.is_ok() && !rest.is_empty() {
+            res = run(of(rest), &a.proceed_without, wait).await.map(drop);
+        }
         drop(tx);
         let (touched, started, stopped) = forward.await.unwrap_or_default();
         if let Err(e) = &res {
@@ -611,7 +646,7 @@ impl Node {
 }
 
 /// The action the control sent for `it` (a stop phase runs a move's source as a delete).
-fn original(a: &NodeApply, it: &archaic_deploy_core::PlanItem) -> Action {
+fn original(a: &NodeApply, it: &PlanItem) -> Action {
     a.items
         .iter()
         .find(|i| i.name == it.name)

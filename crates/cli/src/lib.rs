@@ -78,8 +78,12 @@ enum Cmd {
         #[arg(long, default_value_t = 0)]
         wait_secs: u64,
     },
-    /// Derive deployments.yaml from recipes and a hosts file; prints it to stdout.
+    /// Derive deployments.yaml from recipes and a hosts file; prints it to stdout. Without --live no machine is asked, and what
+    /// runs already may have another port or card than the file says.
     Render {
+        /// Ask the machines first, so that what is there keeps its port and card. Use this for the file of a server.
+        #[arg(long)]
+        live: bool,
         #[arg(long, num_args = 1.., required = true)]
         recipes: Vec<PathBuf>,
         #[arg(long)]
@@ -379,6 +383,25 @@ struct Computed {
 }
 
 /// Derive, read every host, and diff: the path `plan` and `apply` share.
+/// The first lines of a file that was derived without asking any machine.
+const NOT_LOOKED: &str = "\
+# Derived without asking the machines. A service that is there already may have another port or card than here, and a server
+# started on this file would replace it. `render --live` asks them first.
+";
+
+fn hosts_of(
+    given: &Hosts,
+    file: &std::path::Path,
+) -> R<std::collections::BTreeMap<HostName, std::sync::Arc<dyn Host>>> {
+    match given {
+        Some(h) => Ok(h.clone()),
+        None => archaic_deploy_server::build_hosts(&fleet::load_fleet(file)?.hosts_map(), &|k| {
+            std::env::var(k).ok()
+        })
+        .map_err(|e| e.to_string()),
+    }
+}
+
 async fn compute(
     cli: &Cli,
     hosts: &Hosts,
@@ -387,15 +410,7 @@ async fn compute(
     catalogue: &[PathBuf],
     engine: &str,
 ) -> R<Computed> {
-    let hosts = match hosts {
-        Some(h) => h.clone(),
-        None => {
-            archaic_deploy_server::build_hosts(&fleet::load_fleet(hosts_file)?.hosts_map(), &|k| {
-                std::env::var(k).ok()
-            })
-            .map_err(|e| e.to_string())?
-        }
-    };
+    let hosts = hosts_of(hosts, hosts_file)?;
     // Live first: a running deployment keeps its card, so best fit moves nothing that fits.
     let live = live::read_live(&hosts).await?;
     let d = fleet::derive_all(recipes, hosts_file, catalogue, engine, &live)?;
@@ -438,13 +453,21 @@ async fn exec(cli: &Cli, hosts: Hosts, probe: Probe, out: &mut dyn Write) -> R<i
     let w = |e: std::io::Error| e.to_string();
     match &cli.cmd {
         Cmd::Render {
+            live,
             recipes,
-            hosts,
+            hosts: hosts_file,
             catalogue,
             engine,
         } => {
-            let d = fleet::derive_all(recipes, hosts, catalogue, engine, &[])?;
+            let there = match live {
+                true => live::read_live(&hosts_of(&hosts, hosts_file)?).await?,
+                false => vec![],
+            };
+            let d = fleet::derive_all(recipes, hosts_file, catalogue, engine, &there)?;
             let yaml = serde_yaml::to_string(&d.file).map_err(|e| e.to_string())?;
+            if !live {
+                write!(out, "{NOT_LOOKED}").map_err(w)?;
+            }
             write!(out, "{yaml}").map_err(w)?;
         }
         Cmd::Plan {

@@ -20,6 +20,12 @@
 
 - **A second `apply` no longer stops the old service before its successor is ready.** After an apply that gave up waiting, the next one took the containers that were still loading for unchanged, waited for nothing, stopped what they replace and ended with 0. Now everything that stays must run and answer before anything is deleted, on a node too; a move's source goes when its own target runs and answers. An apply that stops nothing doesn't wait for what it keeps. Nothing is deleted either when something was skipped (`--allow-moves`, leases), as that may be the successor. `--proceed-without <name>` goes past one that is kept or was skipped; the output names it. An apply without changes says what does not answer. A dead on-demand service holds up only the container of its own name. While a node waits before a stop, crashes are repaired and services can be woken. `ApplyOpts` and `NodeApply` have the new field `proceed_without`; a node of before is only sent it when it is used.
 - `archaic-deploy apply` says how to stop a container that did not get ready: it keeps its card's memory.
+- **A replacement under a new name goes through in one apply.** It got the port of the service it replaces, and Docker can't start a container on a port that another one still has. A new name now gets a port that no other container of this fleet has, and a service whose container is there keeps its port, whatever else changes. A port that is pinned stays pinned. When the range is full the plan says so.
+- A kept service whose container does not run is started again, once and without lease counts, if its card has room. The plan says "keep" as before, with a warning.
+- `render --live` asks the machines first, so that the file names the ports and cards in use. Without it the file's first lines say that nobody looked.
+- A host tells the port of a container that does not run, too.
+- A node stops a move's source without waiting for a deletion in the same phase, ends its wait at once when somebody stops what it waits for, and pauses between its looks. A move's target gets some tries before its source is left running.
+- API: `place_beside` is `place` with what is on the machines now, and `place_checked` takes that too. `ApplyOpts` has `looked_after`.
 
 ### Registry
 

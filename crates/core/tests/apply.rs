@@ -100,6 +100,7 @@ fn opts() -> ApplyOpts {
         allow_moves: false,
         force_leases: false,
         proceed_without: Default::default(),
+        looked_after: Default::default(),
         wait: Duration::from_secs(5),
         poll: Duration::from_millis(1),
     }
@@ -246,10 +247,11 @@ async fn a_start_does_not_wait_for_what_is_kept_when_it_stops_nothing() {
     assert!(s.unwrap().ready);
 }
 
-/// Two moves and a deletion. Both new containers got ready, and one dies before its source is stopped.
+/// Two moves and a deletion. Both new containers got ready, and one dies before its source is stopped. Or: a move and a deletion,
+/// and another service that is kept and does not answer. Each time the living move's source goes, and nothing else.
 #[tokio::test]
 async fn of_two_moves_only_the_one_whose_target_still_lives_stops_its_source() {
-    for on_demand in [false, true] {
+    for (on_demand, kept) in [(false, false), (true, false), (false, true)] {
         let mut r = rig();
         let a = r.p.deployments[0].clone();
         let mut b = a.clone();
@@ -258,10 +260,13 @@ async fn of_two_moves_only_the_one_whose_target_still_lives_stops_its_source() {
         if on_demand {
             b.policy.kind = PolicyKind::OnDemand;
         }
-        r.probe.set(
-            "http://10.0.0.5:8301",
-            r.probe.probe(&a.placement.url(), a.service).await,
-        );
+        if kept {
+            r.host.run_outside("c-b-0", &b);
+            r.host.set_container_label("c-b-0", LABEL_FLEET, F);
+        } else {
+            let well = r.probe.probe(&a.placement.url(), a.service).await;
+            r.probe.set("http://10.0.0.5:8301", well);
+        }
         // each half of the card
         r.file.deployments = vec![a.clone(), b.clone()];
         let source = Arc::new(FakeHost::new());
@@ -269,7 +274,7 @@ async fn of_two_moves_only_the_one_whose_target_still_lives_stops_its_source() {
         r.hosts.insert(elsewhere.clone(), source.clone());
         let mut live = Vec::new();
         let mut items = Vec::new();
-        for d in [&a, &b] {
+        for d in [&a, &b].into_iter().take(if kept { 1 } else { 2 }) {
             source.run_outside(&format!("src-{}", d.name), d);
             let mut from = d.placement.clone();
             from.host = elsewhere.clone();
@@ -325,7 +330,9 @@ async fn of_two_moves_only_the_one_whose_target_still_lives_stops_its_source() {
         // asked for after every start was ready and before anything is stopped
         let target = r.host.clone();
         let dies = move || -> BoxFuture<'static, Result<BTreeMap<DeploymentName, u32>, String>> {
-            target.set_container_state("c-b-0", ContainerState::Exited { code: 1 });
+            if !kept {
+                target.set_container_state("c-b-0", ContainerState::Exited { code: 1 });
+            }
             Box::pin(async { Ok(BTreeMap::new()) })
         };
         let res = apply_items(
@@ -340,7 +347,11 @@ async fn of_two_moves_only_the_one_whose_target_still_lives_stops_its_source() {
         )
         .await;
         let e = res.err().expect("not a success");
-        assert!(e.contains("b-0 (its container exited with code 1)"), "{e}");
+        let why = match kept {
+            true => "b-0 (starting)",
+            false => "b-0 (its container exited with code 1)",
+        };
+        assert!(e.contains(why), "{e}");
         assert_eq!(
             source.calls(),
             [format!("stop src-{}", a.name)],
@@ -425,4 +436,95 @@ async fn a_dead_on_demand_service_holds_up_only_what_has_its_name() {
             "{gone}: {calls:?}"
         );
     }
+}
+
+/// One answer that does not come is no reason to leave a source running: the next plan would take it for a deletion.
+#[tokio::test]
+async fn a_moves_target_is_asked_more_than_once() {
+    let mut r = rig();
+    let d = r.p.deployments[0].clone();
+    let source = Arc::new(FakeHost::new());
+    source.run_outside("src", &d);
+    let elsewhere = HostName::try_new("gpu2").unwrap();
+    r.hosts.insert(elsewhere.clone(), source.clone());
+    let mut live = live_of(&r.p).remove(0);
+    live.host = elsewhere.clone();
+    live.id = ContainerId("src".into());
+    let mut from = d.placement.clone();
+    from.host = elsewhere;
+    let plan = Plan {
+        fleet: F.into(),
+        items: vec![PlanItem {
+            name: d.name.clone(),
+            action: Action::Move,
+            host: d.placement.host.clone(),
+            from: Some(from),
+            to: Some(d.placement.clone()),
+            container: Some(live.id.clone()),
+            leases: Some(0),
+            reason: String::new(),
+        }],
+        budgets: vec![],
+        foreign: vec![],
+        warnings: vec![],
+        derived_hash: String::new(),
+        live_hash: String::new(),
+    };
+    let o = ApplyOpts {
+        allow_moves: true,
+        poll: Duration::from_millis(50),
+        ..opts()
+    };
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    // after it was ready it is slow for a moment
+    let (probe, url) = (r.probe.clone(), d.placement.url().to_string());
+    let well = r.probe.probe(&d.placement.url(), d.service).await;
+    let slow = move || -> BoxFuture<'static, Result<BTreeMap<DeploymentName, u32>, String>> {
+        probe.set(&url, Observed::default());
+        let (probe, url, well) = (probe.clone(), url.clone(), well.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(70)).await;
+            probe.set(&url, well);
+        });
+        Box::pin(async { Ok(BTreeMap::new()) })
+    };
+    let live = [live];
+    let res = apply_items(
+        &plan,
+        &r.file,
+        &live,
+        &r.hosts,
+        r.probe.clone(),
+        &o,
+        &slow,
+        &tx,
+    )
+    .await;
+    assert!(res.is_ok(), "{:?}", res.err());
+    assert_eq!(source.calls(), ["stop src"]);
+}
+
+/// Another apply that replaces a container removes it first and makes the new one: for a moment it does not run.
+#[tokio::test]
+async fn a_container_that_is_being_replaced_is_not_given_up() {
+    let r = rig();
+    let d = r.p.deployments[0].clone();
+    r.host.run_outside("c", &d);
+    r.host.set_container_label("c", LABEL_FLEET, F);
+    r.host
+        .set_container_state("c", ContainerState::Exited { code: -1 });
+    let h = r.host.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        h.set_container_state("c", ContainerState::Running);
+    });
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let one = |n: &DeploymentName| *n != d.name;
+    let lost = |_: &DeploymentName| Some("and nobody starts it again");
+    let until = tokio::time::Instant::now() + Duration::from_secs(5);
+    let poll = Duration::from_millis(60);
+    let none = Default::default();
+    let ask = &*r.probe;
+    let w = wait_standing(&r.file, &one, &none, &lost, &r.hosts, ask, poll, until, &tx).await;
+    assert_eq!(w, Ok(()));
 }
