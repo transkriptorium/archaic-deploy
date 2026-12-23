@@ -55,7 +55,7 @@ All three take `--recipes <r>...`, `--hosts <file>`, optional `--catalogue <file
 
 - `apply` stops or replaces only containers that carry this fleet's `archaic-deploy.fleet` label, and only the exact container the plan recorded. Anything else is reported as foreign and left alone. A container of a planned name that is not this fleet's stops the apply.
 - A move to another card or host, and the one-time adoption of a pre-existing container (it is recreated with labels, a brief outage), happen only with `--allow-moves`. A move across hosts starts the new container first, then stops the old one.
-- Nothing is deleted, and no move's source stopped, before everything that stays answers: what this apply started and also what an earlier one did. So a second `apply` after one that gave up waits again.
+- Nothing is deleted, and no move's source stopped, before everything that stays answers: what this apply started and also what an earlier one did. So a second `apply` after one that gave up waits again. A service that stays and will never answer holds this up: repair it, stop it first, or name it with `--proceed-without <name>`.
 - A deployment with active leases is not touched; the plan says so. `--force-leases` overrides this. With `--server`, lease counts come from the server; if they cannot be read, `apply` refuses everything except creating new deployments.
 - Images are never pulled: pull them on each host first. Nothing running is stopped to make room.
 - Containers that are already right (same spec hash) are kept.

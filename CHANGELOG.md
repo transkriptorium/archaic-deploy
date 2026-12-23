@@ -8,7 +8,7 @@
 
 ### apply
 
-- **A second `apply` no longer stops the old service before its successor is ready.** After an apply that gave up waiting, the next one took the containers that were still loading for unchanged, waited for nothing, stopped what they replace and ended with 0. Now everything that stays must answer before anything is deleted or a move's source is stopped, on a node too. An apply that stops nothing doesn't wait for what it keeps.
+- **A second `apply` no longer stops the old service before its successor is ready.** After an apply that gave up waiting, the next one took the containers that were still loading for unchanged, waited for nothing, stopped what they replace and ended with 0. Now everything that stays must answer before anything is deleted or a move's source is stopped, on a node too. An apply that stops nothing doesn't wait for what it keeps. `--proceed-without <name>` goes past a service that stays and is not ready; the output names it. `ApplyOpts` and `NodeApply` have the new field `proceed_without`; a node of before is only sent it when it is used.
 - `archaic-deploy apply` says how to stop a container that did not get ready: it keeps its card's memory.
 
 ## 0.4.0

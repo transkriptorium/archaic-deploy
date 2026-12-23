@@ -91,6 +91,7 @@ fn apply(phase: Phase, items: Vec<PlanItem>, deployments: Vec<Deployment>) -> No
         deployments,
         allow_moves: false,
         force_leases: false,
+        proceed_without: Default::default(),
     }
 }
 
@@ -317,6 +318,18 @@ async fn stop_phase_only_stops() {
     done(r);
 }
 
+/// As a control does: asked again while an earlier phase still ends.
+async fn put_when_free(conn: &NodeConn, a: &NodeApply) -> StatusCode {
+    for _ in 0..200 {
+        let s = put_desired(conn, a).await;
+        if s != StatusCode::CONFLICT {
+            return s;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    StatusCode::CONFLICT
+}
+
 /// The control sends the stop alone when the successor was started by an earlier plan.
 #[tokio::test]
 async fn stop_phase_waits_for_what_the_node_keeps() {
@@ -324,6 +337,7 @@ async fn stop_phase_waits_for_what_the_node_keeps() {
     let new = dep("new", 8300, false);
     fake.add(running(&new, "c-new", "fleet-a"));
     fake.add(running(&dep("old", 8301, false), "c-old", "fleet-a"));
+    fake.add(running(&dep("older", 8302, false), "c-older", "fleet-a"));
     let (r, c, me) = rig("apply-kept", fake, true, |_| {}).await;
     r.probe.up.store(false, Ordering::SeqCst);
     let (conn, mut evs) = connect(c.as_ref().unwrap(), &me).await;
@@ -348,17 +362,19 @@ async fn stop_phase_waits_for_what_the_node_keeps() {
         "{:?}",
         r.fake.calls()
     );
+    // named, it holds up nothing
+    let mut past = stop();
+    past.proceed_without = [n("new")].into();
+    past.items = vec![item("older", Action::Delete, Some("c-older"))];
+    let status = put_when_free(&conn, &past).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    steps_until(&mut evs, |s| {
+        s.name == n("older") && s.outcome == StepOutcome::Stopped
+    })
+    .await;
     // it answers: the same phase again stops the old one
     r.probe.up.store(true, Ordering::SeqCst);
-    eventually("phase over", || !r.node.is_finished()).await;
-    let mut status = StatusCode::CONFLICT;
-    for _ in 0..200 {
-        status = put_desired(&conn, &stop()).await;
-        if status != StatusCode::CONFLICT {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    let status = put_when_free(&conn, &stop()).await;
     assert_eq!(status, StatusCode::ACCEPTED);
     steps_until(&mut evs, |s| s.outcome == StepOutcome::Stopped).await;
     assert!(r.fake.calls().iter().any(|c| c == "stop c-old"));

@@ -99,6 +99,7 @@ fn opts() -> ApplyOpts {
     ApplyOpts {
         allow_moves: false,
         force_leases: false,
+        proceed_without: Default::default(),
         wait: Duration::from_secs(5),
         poll: Duration::from_millis(1),
     }

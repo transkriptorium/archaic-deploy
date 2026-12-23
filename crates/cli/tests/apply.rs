@@ -390,6 +390,45 @@ async fn a_second_apply_stops_nothing_before_the_successor_is_ready() {
     assert!(!out.contains("docker rm"), "{out}");
 }
 
+/// The way past a service that stays and will not answer: by its name, and only by that.
+#[tokio::test]
+async fn an_apply_proceeds_without_a_kept_one_that_is_named() {
+    let mut gone = derived().remove(0);
+    gone.name = DeploymentName::try_new("old-0").unwrap();
+    let mut live = applied();
+    live.push(mc(&gone, Some("example"), true));
+    let f = Fake::with(live);
+    let names: Vec<String> = derived().iter().map(|d| d.name.to_string()).collect();
+    let go = async |without: &[String]| {
+        let mut extra = vec!["--wait-secs", "1", "--force-leases"];
+        extra.extend(without.iter().flat_map(|n| ["--proceed-without", n]));
+        run("apply", "transcribe-pages", &extra, &f, false).await
+    };
+    // all but one: that one still holds it up, and the output has the word for it
+    let (code, out, err) = go(&names[1..]).await;
+    assert_eq!(code, 1, "{out}{err}");
+    assert!(f.calls().is_empty(), "{:?}", f.calls());
+    assert!(
+        out.contains(&format!("--proceed-without {}", names[0])),
+        "{out}"
+    );
+    assert!(
+        !out.contains(&format!("--proceed-without {}", names[1])),
+        "{out}"
+    );
+    // a name that keeps nothing up is a mistake, and nothing is done
+    let (code, _, err) = go(&["pero-9".into()]).await;
+    assert_eq!(code, 1);
+    assert!(err.contains("pero-9"), "{err}");
+    let (code, _, err) = go(&["old-0".into()]).await;
+    assert_eq!(code, 1);
+    assert!(err.contains("old-0"), "{err}");
+    assert!(f.calls().is_empty());
+    let (code, out, err) = go(&names).await;
+    assert_eq!(code, 0, "{out}{err}");
+    assert_eq!(f.calls(), ["stop c-old-0"]);
+}
+
 /// The same for a move to another host: there the old one is a second container of the same name.
 #[tokio::test]
 async fn a_second_apply_of_a_move_leaves_the_source_until_the_target_is_ready() {

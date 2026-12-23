@@ -17,6 +17,7 @@ pub(crate) struct Opts<'a> {
     pub saved: Option<&'a Path>,
     pub allow_moves: bool,
     pub force_leases: bool,
+    pub proceed_without: &'a [String],
     pub wait: Duration,
     pub poll: Duration,
 }
@@ -67,9 +68,24 @@ pub(crate) async fn apply(c: Computed, probe: Probe, o: &Opts<'_>, out: &mut dyn
         ));
     }
     let probe = probe.unwrap_or_else(|| Arc::new(archaic_deploy_agent::HttpProbe::new()));
+    // a mistyped name would only be noticed when the wait is over
+    let mut proceed_without = BTreeSet::new();
+    for n in o.proceed_without {
+        let kept = plan
+            .items
+            .iter()
+            .find(|i| i.action == Action::Keep && i.name.as_ref() as &str == n);
+        let kept = kept.ok_or_else(|| {
+            format!(
+                "--proceed-without {n}: the plan keeps nothing of that name; nothing was changed"
+            )
+        })?;
+        proceed_without.insert(kept.name.clone());
+    }
     let ao = ApplyOpts {
         allow_moves: o.allow_moves,
         force_leases: o.force_leases,
+        proceed_without,
         wait: o.wait,
         poll: o.poll,
     };
@@ -93,9 +109,19 @@ pub(crate) async fn apply(c: Computed, probe: Probe, o: &Opts<'_>, out: &mut dyn
     // what was seen running and not ready, last time it was heard of
     let mut loading = BTreeMap::new();
     let mut started = BTreeSet::new();
+    // what stays and holds the stops up
+    let mut kept = BTreeSet::new();
     let print = async {
         let mut res = Ok(());
         while let Some(s) = rx.recv().await {
+            if s.action == Action::Keep
+                && let StepOutcome::Progress { state, .. } = &s.outcome
+            {
+                match state {
+                    State::Ready => drop(kept.remove(&s.name)),
+                    _ => drop(kept.insert(s.name.clone())),
+                }
+            }
             match &s.outcome {
                 StepOutcome::Started => {
                     started.insert(s.name.clone());
@@ -126,6 +152,10 @@ pub(crate) async fn apply(c: Computed, probe: Probe, o: &Opts<'_>, out: &mut dyn
     for (n, host) in loading.iter().filter(|(n, h)| runs(n, h)) {
         writeln!(out, "{n} still runs on {host} and holds its memory; to stop it, on {host}: docker rm -f archaic-deploy-{n}")
                 .map_err(w)?;
+    }
+    for n in &kept {
+        writeln!(out, "{n} stays and is not ready, so nothing more was stopped; to stop the rest all the same: --proceed-without {n}")
+            .map_err(w)?;
     }
     let sum = r?;
     if !sum.ready {

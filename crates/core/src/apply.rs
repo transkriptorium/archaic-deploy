@@ -1,7 +1,7 @@
 //! `apply`: the step that changes machines. Only this fleet's containers are ever stopped.
 //! The CLI and the node both call it; neither prints from here, they get an `ApplyStep` per change.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -23,6 +23,8 @@ type R<T> = Result<T, String>;
 pub struct ApplyOpts {
     pub allow_moves: bool,
     pub force_leases: bool,
+    /// Services that stay and need not be ready before something is stopped.
+    pub proceed_without: BTreeSet<DeploymentName>,
     pub wait: Duration,
     pub poll: Duration,
 }
@@ -572,7 +574,9 @@ pub async fn apply_items(
                     && l.state == ContainerState::Running
                     && l.is_ours(fleet)
             });
-            !plan.items.iter().any(changes) && (runs || d.policy.kind == PolicyKind::AlwaysOn)
+            !o.proceed_without.contains(&d.name)
+                && !plan.items.iter().any(changes)
+                && (runs || d.policy.kind == PolicyKind::AlwaysOn)
         });
         let say = |d: &Deployment, state: State, why: Option<String>| {
             tell(ApplyStep {

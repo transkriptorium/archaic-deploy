@@ -409,6 +409,7 @@ impl Node {
         let opts = ApplyOpts {
             allow_moves: a.allow_moves,
             force_leases: a.force_leases,
+            proceed_without: a.proceed_without.clone(),
             wait: self.wait,
             poll: self.poll,
         };
