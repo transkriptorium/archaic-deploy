@@ -616,10 +616,9 @@ pub async fn apply_items(
             Some(Skip::HoldsLeases {
                 n: it.leases.unwrap_or(0),
             })
-        } else if let Some(why) = it.interrupts.filter(|_| !o.stop_first.contains(&it.name)) {
-            Some(Skip::WouldInterrupt { why })
         } else {
-            None
+            let why = it.interrupts.filter(|_| !o.stop_first.contains(&it.name));
+            why.map(|why| Skip::WouldInterrupt { why })
         };
         match why {
             Some(why) => {

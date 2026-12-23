@@ -231,21 +231,23 @@ impl AgentPolicy {
 
     /// Makes `<rw root>/<dep>` when `p` names it and it is missing; refuses a
     /// symlink or a non-directory there.
-    fn own_rw_dir(&self, p: &FsPath, dep: &str, made: &mut Vec<PathBuf>) -> Result<(), String> {
-        // `<rw root>/<deployment>`, or a scratch folder of one container in it
-        let Some(own) = self.rw_roots.iter().map(|r| r.join(dep)).find(|own| {
-            p == own
-                || p.parent() == Some(own)
-                    && p.file_name()
-                        .is_some_and(|n| is_digits(&n.to_string_lossy()))
-        }) else {
+    fn own_rw_dir(
+        &self,
+        p: &FsPath,
+        dep: &str,
+        container: &str,
+        made: &mut Vec<PathBuf>,
+    ) -> Result<(), String> {
+        // `<rw root>/<deployment>`, or in it the scratch folder of this one container
+        let mut roots = self.rw_roots.iter().map(|r| r.join(dep));
+        let Some(own) = roots.find(|own| p == own || is_scratch(p, own, container)) else {
             return Err(format!(
                 "writable mount {} is not <rw root>/{dep}",
                 p.display()
             ));
         };
         if p != own {
-            self.own_rw_dir(&own, dep, made)?;
+            self.own_rw_dir(&own, dep, container, made)?;
         }
         match std::fs::create_dir(p) {
             Ok(()) => made.push(p.into()),
@@ -366,7 +368,7 @@ impl AgentPolicy {
                 && p.components()
                     .all(|c| !matches!(c, Component::ParentDir | Component::CurDir));
             if self.node && lexical && !m.read_only {
-                self.own_rw_dir(p, &dep, made)?;
+                self.own_rw_dir(p, &dep, &spec.name, made)?;
             }
             // A path that does not exist is refused; symlinks are resolved before any check.
             let real = if lexical { p.canonicalize().ok() } else { None };
@@ -382,7 +384,7 @@ impl AgentPolicy {
                 } else {
                     self.rw_roots.iter().any(|root| {
                         let own = root.join(&dep);
-                        r == own || r.parent() == Some(&own)
+                        r == own || is_scratch(r, &own, &spec.name)
                     })
                 }
             };
@@ -414,6 +416,12 @@ impl AgentPolicy {
         }
         Ok(spec)
     }
+}
+
+/// Whether `p` is the scratch folder of this container in its deployment's folder: called by the container's digits.
+fn is_scratch(p: &FsPath, own: &FsPath, container: &str) -> bool {
+    let digits = container.rsplit('-').next().unwrap_or_default();
+    is_digits(digits) && p == own.join(digits)
 }
 
 /// Removes the directories a refused `check_making` made; only empty ones go,

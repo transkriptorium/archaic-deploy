@@ -225,7 +225,7 @@ fn a_containers_name_ends_in_digits_of_what_runs() {
     let mut other_port = d.clone();
     other_port.placement.port = Port::try_new(8301).unwrap();
     assert_eq!(name(&other_port), own);
-    let mut changes = vec![d.clone(), d.clone(), d.clone()];
+    let mut changes = [d.clone(), d.clone(), d.clone()];
     changes[0].image = ImageRef::try_new("v/v:2").unwrap();
     changes[1].placement.gpu = 0;
     changes[2] = dep("vllm", &VLLM.replace("49152", "49153"));
@@ -246,4 +246,22 @@ fn a_containers_name_ends_in_digits_of_what_runs() {
     ] {
         assert_eq!(deployment_in(n, "d"), None, "{n}");
     }
+}
+
+#[test]
+fn a_scratch_folder_is_the_containers_own() {
+    let one = |v: &str| {
+        let mounts = format!(
+            "mounts: [{{host_path: /w/d/, container_path: /w, read_only: false, scratch: true}}], env: {{V: \"{v}\"}}, limit_mm"
+        );
+        cs(&dep("vllm", &VLLM.replace("limit_mm", &mounts)))
+    };
+    let (a, b) = (one("1"), one("2"));
+    let digits = |s: &ContainerSpec| s.name.rsplit('-').next().unwrap().to_owned();
+    assert_eq!(a.mounts[0].host_path, format!("/w/d/{}", digits(&a)));
+    assert_ne!(a.mounts[0].host_path, b.mounts[0].host_path);
+    // an agent of before does not know the word, and need not
+    assert!(!serde_json::to_string(&a).unwrap().contains("scratch"));
+    // the same content has the same folder and the same hash, which its label has
+    assert_eq!(one("1"), a);
 }

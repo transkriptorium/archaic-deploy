@@ -7,8 +7,8 @@ use std::sync::Arc;
 use archaic_deploy_agent::AgentPolicy;
 use archaic_deploy_core::{
     ContainerId, ContainerRuntime, ContainerSpec, ContainerState, DeploymentName, DeploymentsFile,
-    Host, HostName, HostSpec, LABEL_DEPLOYMENT, LABEL_FLEET, Manager, Mount, Observed, Probe,
-    ServiceKind, Timing,
+    Host, HostError, HostName, HostSpec, LABEL_DEPLOYMENT, LABEL_FLEET, Manager, Mount, Observed,
+    Probe, ServiceKind, Timing,
 };
 use archaic_deploy_fleet::wire::NodeApply;
 use archaic_deploy_node::PolicyHost;
@@ -449,4 +449,38 @@ async fn a_refused_start_leaves_no_writable_dir_behind() {
     assert!(host.start(&s).await.is_err());
     assert!(rw("other").is_dir());
     assert!(fake.calls.lock().unwrap().is_empty());
+}
+
+/// `<rw root>/<deployment>/<digits>`: made for the container with these digits, and gone with it.
+#[tokio::test]
+async fn a_scratch_folder_is_made_for_one_container_and_goes_with_it() {
+    // one that lists what it started
+    let policy = AgentPolicy::for_node("reg.test", vec![ro("")], vec![rw("")]).unwrap();
+    let fake = support::fake::FakeHost::default();
+    let host = PolicyHost::new(fake, policy, "fleet-a".into()).unwrap();
+    let with = |digits: &str, folder: &str| {
+        let mut s = good();
+        s.name = format!("archaic-deploy-scr-{digits}");
+        s.labels.insert(LABEL_DEPLOYMENT.into(), "scr".into());
+        s.mounts[1].host_path = rw(&format!("scr/{folder}")).to_string_lossy().into_owned();
+        s
+    };
+    for (digits, folder) in [
+        ("0123abcd", "0123abce"),
+        ("0123abcd", "data"),
+        ("0123abcd", "0123abcd/deeper"),
+        ("0123abcd", "../qwen/0123abcd"),
+    ] {
+        let r = host.start(&with(digits, folder)).await;
+        assert!(matches!(r, Err(HostError::Refused(_))), "{folder}: {r:?}");
+    }
+    let id = host.start(&with("0123abcd", "0123abcd")).await.unwrap();
+    let (own, other) = (rw("scr/0123abcd"), rw("scr/kept"));
+    assert!(own.is_dir());
+    std::fs::write(own.join("x"), "1").unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    host.stop(&id).await.unwrap();
+    assert!(!own.exists());
+    // the deployment's own folder, and what else lies in it, is nobody's to remove
+    assert!(other.is_dir());
 }
