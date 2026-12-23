@@ -34,8 +34,8 @@ pub struct RegistryCfg {
     pub repositories: Vec<String>,
     /// Besides the registry itself, who may be sent its account for a token. https only.
     pub token_origins: Vec<Url>,
-    /// The most tags read of one repository: versions first, the highest first, then the others by name. A registry does not
-    /// say how old a tag is.
+    /// The most tags read of one repository: `latest`, then versions, the highest first, then the others by name. A
+    /// registry does not say how old a tag is.
     pub max_tags: usize,
     /// How long one whole reading may take.
     pub timeout: Duration,
@@ -66,6 +66,9 @@ pub enum RegistryError {
     Silent,
     #[error("the registry cannot be read: {0}")]
     Other(String),
+    /// It answers, and nothing of it could be used: no list is better than an empty one.
+    #[error("nothing in the registry could be read, {} problems", .0.len())]
+    Nothing(Vec<Problem>),
 }
 
 /// One image: a digest, under every tag that names it now.
@@ -91,6 +94,15 @@ pub struct Listing {
     /// By repository, then newest first.
     pub images: Vec<Image>,
     pub problems: Vec<Problem>,
+}
+
+/// `Whole` replaces an earlier reading. Of one that is `Partly` read, what stands in `problems` is missing though it may be there:
+/// an earlier reading of it is still the best there is.
+#[derive(Debug, Clone, PartialEq)]
+#[must_use]
+pub enum Reading {
+    Whole(Listing),
+    Partly(Listing),
 }
 
 #[derive(Clone)]
@@ -189,6 +201,12 @@ fn is_tag(t: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
+/// What signing tools put beside an image, `sha256-<digest>` with or without `.sig` and the like: no image.
+fn is_signature(t: &str) -> bool {
+    let hex = t.strip_prefix("sha256-").and_then(|h| h.get(..64));
+    hex.is_some_and(|h| h.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 /// `v0.11.0-rc1` as its numbers and whether it is a release; `None` for a tag that is no version.
 fn version(tag: &str) -> Option<(Vec<u64>, bool)> {
     let t = tag.strip_prefix('v').unwrap_or(tag);
@@ -280,7 +298,7 @@ impl Registry {
     }
 
     /// Everything the settings name, as it is now. What fails for one image stands in `problems`; an error is of the whole registry.
-    pub async fn read(&self) -> Result<Listing, RegistryError> {
+    pub async fn read(&self) -> Result<Reading, RegistryError> {
         tokio::time::timeout(self.cfg.timeout, self.read_all())
             .await
             .unwrap_or(Err(RegistryError::Silent))
@@ -386,7 +404,11 @@ impl Registry {
             let next = next.and_then(|l| l.split_once('<')?.1.split('>').next());
             let Some(next) = next.and_then(|n| url.join(n).ok()) else {
                 let odd = listed - all.len();
-                all.sort_by_cached_key(|t| (std::cmp::Reverse(version(t)), t.clone()));
+                all.retain(|t| !is_signature(t));
+                // `latest` first: it is what most deployments of an image without versions follow
+                all.sort_by_cached_key(|t| {
+                    (t != "latest", std::cmp::Reverse(version(t)), t.clone())
+                });
                 all.dedup();
                 return Ok((all, odd));
             };
@@ -507,10 +529,11 @@ impl Registry {
         Ok((digest, k))
     }
 
-    async fn read_all(&self) -> Result<Listing, RegistryError> {
+    async fn read_all(&self) -> Result<Reading, RegistryError> {
         let mut problems = Vec::new();
         let mut asks = Vec::new();
         let mut trouble = None;
+        let mut failed = false;
         let mut elsewhere = false;
         let max = self.cfg.max_tags;
         for repo in &self.cfg.repositories {
@@ -523,6 +546,7 @@ impl Registry {
                 Err(e) if e.whole() => return Err(e.into()),
                 Err(e) => {
                     say(e.why());
+                    failed = true;
                     if e.trouble() {
                         trouble.get_or_insert(e);
                     }
@@ -572,6 +596,7 @@ impl Registry {
                         _ => format!("{repo}:{tag}"),
                     };
                     problems.push(Problem { what, why: e.why() });
+                    failed = true;
                     if e.trouble() {
                         trouble.get_or_insert(e);
                     }
@@ -581,7 +606,15 @@ impl Registry {
         if let (true, Some(e)) = (images.is_empty(), trouble) {
             return Err(e.into());
         }
+        if images.is_empty() && failed {
+            problems.sort_by(|a, b| a.what.cmp(&b.what));
+            return Err(RegistryError::Nothing(problems));
+        }
         let mut images: Vec<_> = images.into_values().collect();
+        for i in &mut images {
+            i.tags
+                .sort_by_cached_key(|t| (std::cmp::Reverse(version(t)), t.clone()));
+        }
         images.sort_by(|a, b| {
             (&a.repository, &b.created, &a.tags).cmp(&(&b.repository, &a.created, &b.tags))
         });
@@ -589,6 +622,10 @@ impl Registry {
         // what no tag read now names; one that failed just now is read again next time
         let seen: HashSet<&str> = images.iter().map(|i| i.digest.as_str()).collect();
         lock(&self.known).retain(|d, _| seen.contains(d.as_str()));
-        Ok(Listing { images, problems })
+        let l = Listing { images, problems };
+        Ok(match failed {
+            true => Reading::Partly(l),
+            false => Reading::Whole(l),
+        })
     }
 }

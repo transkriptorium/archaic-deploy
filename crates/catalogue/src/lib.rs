@@ -14,7 +14,7 @@ pub use registry::*;
 pub use source::*;
 
 /// Something of a source that could not be read; the rest of the reading stands.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Problem {
     /// A repository, `repository:tag`, a model and its version, or the source's host.
     pub what: String,

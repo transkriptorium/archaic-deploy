@@ -10,6 +10,10 @@
 
 - New: models behind one interface, `ModelSource` (list, resolve a version or an alias, files, read from an offset), for MLflow and for a folder with `SHA256SUMS`. `fits` says whether a service can serve a model and names each reason; a fact that nobody states is a reason. `digest_of` pins a model by all its files. `OurFacts` adds facts from a file of ours where the model has no tag.
 
+### Registry
+
+- `Registry::read` gives a `Reading`, `Whole` or `Partly`, and an error when it could read nothing, so that whoever keeps the last reading cannot overlook it. `latest` is always among the tags that are read, and signatures (`sha256-....sig`) are not taken for images.
+
 ## 0.4.0
 
 - New: `GET /node/v1/figures` on a node: what the machine and this fleet's containers use, read every 10 s. The heartbeat is as before, so nodes and controls of either version work together. `archaic-deploy-node run --tell-all-containers` tells the machine's other containers too.
