@@ -1002,7 +1002,8 @@ async fn move_to_another_host_starts_first_and_stops_the_old_one_after() {
 
 /// Not ready for its first probes, then ready: the wait sees "starting" before "ready".
 struct SlowProbe {
-    begun: std::time::Instant,
+    /// So many answers are not good yet: not a time, which is over before the first question on a busy machine.
+    slow: std::sync::atomic::AtomicUsize,
     /// The hosts' own log: here goes the first good answer, among what the hosts were told to do.
     log: Log,
 }
@@ -1010,7 +1011,12 @@ struct SlowProbe {
 #[async_trait]
 impl Probe for SlowProbe {
     async fn probe(&self, u: &Url, k: ServiceKind) -> Observed {
-        if self.begun.elapsed() < std::time::Duration::from_millis(200) {
+        let one = std::sync::atomic::Ordering::SeqCst;
+        if self
+            .slow
+            .fetch_update(one, one, |n| n.checked_sub(1))
+            .is_ok()
+        {
             return Observed::default();
         }
         {
@@ -1076,7 +1082,7 @@ async fn apply_prints_each_line_as_it_happens_and_stops_the_old_one_after_ready(
         args,
         Some(hosts),
         Some(Arc::new(SlowProbe {
-            begun: std::time::Instant::now(),
+            slow: 3.into(),
             log: log.clone(),
         })),
         &mut tap,

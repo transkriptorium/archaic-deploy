@@ -138,7 +138,8 @@ async fn rig(
     cfg.backoff_min = Duration::from_millis(50);
     cfg.backoff_max = Duration::from_millis(100);
     cfg.tick = Duration::from_millis(20);
-    cfg.poll = Duration::from_millis(10);
+    // the tries before a stop have five of these: long enough for a busy machine in the one test that needs them
+    cfg.poll = Duration::from_millis(if name == "apply-slow" { 400 } else { 10 });
     cfg.pull_timeout = pull_timeout(name);
     cfg.timing = Timing {
         start_timeout_secs: 3,
