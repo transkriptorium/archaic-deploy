@@ -345,14 +345,10 @@ impl AgentPolicy {
                 spec.name
             ));
         };
-        if self.node {
-            if let Some(l) = spec
-                .labels
-                .keys()
-                .find(|k| ![LABEL_DEPLOYMENT, LABEL_FLEET, LABEL_SPEC_HASH].contains(&k.as_str()))
-            {
-                return Err(format!("label {l} is not allowed"));
-            }
+        let ours = [LABEL_DEPLOYMENT, LABEL_FLEET, LABEL_SPEC_HASH];
+        let mut other = spec.labels.keys().filter(|k| !ours.contains(&k.as_str()));
+        if let Some(l) = other.next().filter(|_| self.node) {
+            return Err(format!("label {l} is not allowed"));
         }
         if let Some((ip, host_port, _)) = spec.publish {
             if BindAddr::new(ip).is_err() || (self.node && ip != std::net::Ipv4Addr::LOCALHOST) {
