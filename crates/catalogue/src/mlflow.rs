@@ -23,8 +23,10 @@ use crate::{
 
 /// Versions whose run and files are looked at at once.
 const AT_ONCE: usize = 8;
-/// The most pages of one list, at up to 1000 a page.
-const MAX_PAGES: usize = 50;
+/// Entries asked for at once: each may bring a long description, and an answer has its limit.
+const PAGE: &str = "200";
+/// The most pages of one list.
+const MAX_PAGES: usize = 250;
 /// The most files and folders of one model.
 const MAX_FILES: usize = 10_000;
 /// The most measures shown of one model.
@@ -58,6 +60,8 @@ pub struct Mlflow {
     http: reqwest::Client,
     cfg: MlflowCfg,
     known: Mutex<HashMap<Which, Known>>,
+    /// How often each version that is not known yet was asked for.
+    tried: Mutex<HashMap<Which, u32>>,
 }
 
 type R<T> = Result<T, SourceError>;
@@ -153,12 +157,13 @@ struct Known {
     measures: Vec<Measure>,
 }
 
-/// A version, and where it says its files are: a name used again after it was deleted is another one.
-type Which = (String, String, String, String);
+/// A version, where it says its files are, and when it was made: a name used again after it was deleted is another one.
+type Which = (String, String, String, String, String);
 
 fn which(v: &Version) -> Which {
     let (source, run) = (v.source.clone(), v.run_id.clone());
-    (v.name.clone(), word(&v.version), source, run)
+    let made = word(&v.creation_timestamp);
+    (v.name.clone(), word(&v.version), source, run, made)
 }
 
 /// Where a version's files are.
@@ -213,7 +218,12 @@ impl Mlflow {
             .build()
             .map_err(|e| SourceError::Settings(e.to_string()))?;
         let known = Mutex::default();
-        Ok(Self { http, cfg, known })
+        Ok(Self {
+            http,
+            cfg,
+            known,
+            tried: Mutex::default(),
+        })
     }
 
     async fn in_time<T>(&self, f: impl Future<Output = R<T>> + Send) -> R<T> {
@@ -327,8 +337,10 @@ impl Mlflow {
         }
         if let Some(r) = v.source.strip_prefix("runs:/") {
             let (id, folder) = r.split_once('/').unwrap_or((r, ""));
-            if !v.run_id.is_empty() && v.run_id != id {
-                return unusable("its files are said to be those of another run than its own");
+            if v.run_id != id {
+                return unusable(
+                    "its files are said to be those of a run that it does not name as its own",
+                );
             }
             return of(id, folder);
         }
@@ -543,7 +555,7 @@ impl Mlflow {
             // MLflow keeps this word for the highest version
             VersionAsk::Alias(a) if a == "latest" => {
                 let filter = format!("name='{name}'");
-                let q = [("filter", filter.as_str()), ("max_results", "1000")];
+                let q = [("filter", filter.as_str()), ("max_results", PAGE)];
                 let all = self
                     .pages("model-versions/search", "model_versions", &q)
                     .await?;
@@ -591,7 +603,7 @@ impl ModelSource for Mlflow {
 
     async fn list(&self) -> R<ModelListing> {
         let deadline = tokio::time::Instant::now() + self.cfg.timeout;
-        let many = [("max_results", "1000")];
+        let many = [("max_results", PAGE)];
         let (models, versions) = self
             .in_time(async {
                 let m = self.pages("registered-models/search", "registered_models", &many);
@@ -614,11 +626,27 @@ impl ModelSource for Mlflow {
         // what is gone is forgotten, and what is new is looked at, as far as the time goes
         let there: HashSet<Which> = fine.iter().map(|v| which(v)).collect();
         self.known().retain(|w, _| there.contains(w));
+        let tried = || self.tried.lock().unwrap_or_else(PoisonError::into_inner);
+        tried().retain(|w, _| there.contains(w));
         let new: Vec<_> = {
             let known = self.known();
             let new = fine.iter().filter(|v| !known.contains_key(&which(v)));
+            let mut new: Vec<&&Version> = new.collect();
+            // those that were asked for most often in vain come last, or they would use up the time every time
+            let tried = tried();
+            new.sort_by_key(|v| tried.get(&which(v)).copied().unwrap_or(0));
             // a list of its own, or the compiler cannot tell how long each lives
-            new.map(|v| async move { (which(v), v.ready(), self.look(v).await) })
+            new.into_iter()
+                .map(|v| async move {
+                    let w = which(v);
+                    *self
+                        .tried
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .entry(w.clone())
+                        .or_default() += 1;
+                    (w, v.ready(), self.look(v).await)
+                })
                 .collect()
         };
         let mut left = new.len();
@@ -629,8 +657,11 @@ impl ModelSource for Mlflow {
         {
             left -= 1;
             match failed {
-                None if ready => drop(self.known().insert(w, k)),
-                // its files may still be arriving
+                None if ready && k.size.is_some() => {
+                    tried().remove(&w);
+                    self.known().insert(w, k);
+                }
+                // its files may still be arriving, or MLflow does not know them now
                 None => drop(partly.insert(w, k)),
                 Some(e) => {
                     problems.push(Problem {

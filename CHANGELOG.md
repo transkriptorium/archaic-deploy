@@ -16,6 +16,10 @@
 - New: `archaic_deploy_catalogue::Store`, the folder of models by digest, for a node and for a control; both may use one folder.
 - `RunCfg` has the new public field `weights`, so code that builds it field by field needs it.
 
+### Registry
+
+- `Registry::read` gives a `Reading`, `Whole` or `Partly`, and an error when it could read nothing, so that whoever keeps the last reading cannot overlook it. `latest` is always among the tags that are read, and signatures (`sha256-....sig`) are not taken for images.
+
 ## 0.4.0
 
 - New: `GET /node/v1/figures` on a node: what the machine and this fleet's containers use, read every 10 s. The heartbeat is as before, so nodes and controls of either version work together. `archaic-deploy-node run --tell-all-containers` tells the machine's other containers too.

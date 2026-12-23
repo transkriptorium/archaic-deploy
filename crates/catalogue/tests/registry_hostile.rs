@@ -2,9 +2,9 @@
 
 mod support;
 
-use archaic_deploy_catalogue::{Image, RegistryCfg};
+use archaic_deploy_catalogue::{Image, Reading, RegistryCfg, RegistryError};
 use serde_json::{Value, json};
-use support::{Fake, LABEL, description, digest, image, registry};
+use support::{All, Fake, LABEL, description, digest, image, registry};
 
 fn cfg(f: &Fake) -> RegistryCfg {
     RegistryCfg {
@@ -45,7 +45,7 @@ async fn of_several_for_amd64_the_plain_one_is_taken_and_named() {
     // two that nothing tells apart: a machine could run the other one
     let twice = index(vec![amd64(&v3, None), amd64(&plain, None)]);
     f.manifest("archaic/lines", "twice", twice);
-    let l = registry(cfg(&f)).read().await.unwrap();
+    let l = registry(cfg(&f)).all().await.unwrap();
     let of = |t: &str| l.images.iter().find(|i| i.tags == [t]).unwrap();
     assert_eq!(of("both").image_digest, plain);
     assert_eq!(of("both").platform, "linux/amd64");
@@ -62,7 +62,7 @@ async fn an_image_for_another_machine_is_not_ours() {
     f.tag("archaic/lines", "1", &arm);
     // an index that lies about it
     f.manifest("archaic/lines", "2", index(vec![amd64(&arm, None)]));
-    let l = registry(cfg(&f)).read().await.unwrap();
+    let l = registry(cfg(&f)).all().await.unwrap();
     assert!(l.images.is_empty(), "{:?}", l.images);
     assert_eq!(l.problems.len(), 2);
     for p in &l.problems {
@@ -88,7 +88,7 @@ async fn a_manifest_that_is_two_things_is_refused() {
         )
     });
     f.manifest("archaic/lines", "deep", index(vec![amd64(&inner, None)]));
-    let l = registry(cfg(&f)).read().await.unwrap();
+    let l = registry(cfg(&f)).all().await.unwrap();
     assert!(l.images.is_empty(), "{:?}", l.images);
     assert_eq!(l.problems.len(), 2);
 }
@@ -112,20 +112,82 @@ async fn the_newest_versions_are_kept_when_there_are_too_many() {
     let mut c = cfg(&f);
     c.max_tags = 5;
     let r = registry(c.clone());
-    let l = r.read().await.unwrap();
+    let l = r.all().await.unwrap();
     assert_eq!(
         tags(&l.images),
-        ["0.10.0", "0.11.0-rc1", "0.9.0", "1.0", "v0.11.0"]
+        ["0.10.0", "0.11.0-rc1", "1.0", "latest", "v0.11.0"]
     );
     assert!(l.problems[0].why.contains("3 of 8"), "{:?}", l.problems);
     c.max_tags = 2;
-    let l = registry(c).read().await.unwrap();
-    assert_eq!(tags(&l.images), ["1.0", "v0.11.0"]);
+    let l = registry(c).all().await.unwrap();
+    assert_eq!(tags(&l.images), ["1.0", "latest"]);
     // what is gone is forgotten, also in a repository that is always over the limit
     assert_eq!(r.remembered(), 5);
     f.image("archaic/lines", "1.0", &[("n", "another")]);
-    r.read().await.unwrap();
+    r.all().await.unwrap();
     assert_eq!(r.remembered(), 5);
+}
+
+#[tokio::test]
+async fn latest_is_always_read_and_signatures_never() {
+    let f = Fake::start().await;
+    for t in ["3.0", "2.0", "1.0", "latest", "main-0a1b"] {
+        f.image("archaic/lines", t, &[("n", t)]);
+    }
+    let of = "a".repeat(64);
+    for end in ["", ".sig", ".att", ".sbom"] {
+        // no images, and read as ones each would be a problem
+        f.manifest(
+            "archaic/lines",
+            &format!("sha256-{of}{end}"),
+            b"{}".to_vec(),
+        );
+    }
+    let mut c = cfg(&f);
+    c.max_tags = 3;
+    let l = registry(c).all().await.unwrap();
+    assert_eq!(tags(&l.images), ["2.0", "3.0", "latest"]);
+    assert_eq!(l.problems.len(), 1, "{:?}", l.problems);
+    assert!(l.problems[0].why.contains("2 of 5"), "{:?}", l.problems);
+}
+
+/// Whoever keeps the last reading must not put half of one, or none, in its place without knowing.
+#[tokio::test]
+async fn a_reading_says_whether_it_is_whole() {
+    let f = Fake::start().await;
+    for t in ["1", "2"] {
+        f.image("archaic/lines", t, &[("n", t)]);
+    }
+    let mut c = cfg(&f);
+    let whole = registry(c.clone()).read().await;
+    assert!(matches!(whole, Ok(Reading::Whole(_))), "{whole:?}");
+    // tags left out by the limit are no failure
+    c.max_tags = 1;
+    let whole = registry(c.clone()).read().await;
+    assert!(
+        matches!(&whole, Ok(Reading::Whole(l)) if l.problems.len() == 1),
+        "{whole:?}"
+    );
+    c.max_tags = 500;
+    f.manifest("archaic/lines", "3", b"rubbish".to_vec());
+    let part = registry(c.clone()).read().await;
+    assert!(
+        matches!(&part, Ok(Reading::Partly(l)) if l.images.len() == 2),
+        "{part:?}"
+    );
+    // nothing at all could be read: no empty list
+    f.set(|s| s.blobs_at = Some("http://blobs.registry.example/x".into()));
+    match registry(c.clone()).read().await {
+        Err(RegistryError::Nothing(p)) => assert_eq!(p.len(), 2, "{p:?}"),
+        r => panic!("{r:?}"),
+    }
+    // a repository that is really empty is read whole
+    f.set(|s| s.tags.get_mut("archaic/lines").unwrap().clear());
+    let whole = registry(c).read().await;
+    assert!(
+        matches!(&whole, Ok(Reading::Whole(l)) if l.images.is_empty()),
+        "{whole:?}"
+    );
 }
 
 #[tokio::test]
@@ -148,7 +210,7 @@ async fn a_tag_that_is_a_path_reads_nothing() {
     f.set(|s| {
         s.tags_without_manifest = bad.map(|t| ("archaic/lines".into(), t.into())).to_vec();
     });
-    let l = registry(cfg(&f)).read().await.unwrap();
+    let l = registry(cfg(&f)).all().await.unwrap();
     assert_eq!(tags(&l.images), ["1"]);
     assert_eq!(f.asked("secret"), 0);
     assert_eq!(f.asked("/manifests/"), 2, "of the good one alone");
@@ -166,14 +228,14 @@ async fn one_sick_tag_does_not_hide_the_others() {
         f.set(|s| {
             s.sick_tags.insert("2".into(), status);
         });
-        let l = registry(cfg(&f)).read().await.unwrap();
+        let l = registry(cfg(&f)).all().await.unwrap();
         assert_eq!(tags(&l.images), ["1"]);
         assert_eq!(l.problems[0].what, "archaic/lines:2");
         // when it asks for patience the rest would only be refused as well
         f.set(|s| {
             s.sick_tags.insert("2".into(), 429);
         });
-        assert!(registry(cfg(&f)).read().await.is_err());
+        assert!(registry(cfg(&f)).all().await.is_err());
     }
 }
 
@@ -185,7 +247,7 @@ async fn a_token_beyond_all_measure_is_not_read() {
         s.fat_token = 5 << 20;
     });
     f.image("archaic/lines", "1", &[]);
-    let e = registry(cfg(&f)).read().await.unwrap_err();
+    let e = registry(cfg(&f)).all().await.unwrap_err();
     assert!(e.to_string().contains("too big"), "{e}");
 }
 
@@ -199,7 +261,7 @@ async fn more_tags_than_can_be_are_not_gathered() {
             .map(|n| ("archaic/lines".into(), format!("t{n}")))
             .collect();
     });
-    let l = registry(cfg(&f)).read().await.unwrap();
+    let l = registry(cfg(&f)).all().await.unwrap();
     let why = &l.problems[0].why;
     assert!(why.contains("more than 20000"), "{why}");
     assert_eq!(f.asked("/tags/list"), 3, "no page after the limit");
@@ -212,7 +274,7 @@ async fn blobs_on_another_host_are_said_once() {
         f.image("archaic/lines", t, &[("n", t)]);
     }
     f.set(|s| s.blobs_at = Some("http://blobs.registry.example/x".into()));
-    let l = registry(cfg(&f)).read().await.unwrap();
+    let l = registry(cfg(&f)).all().await.unwrap();
     assert_eq!(l.problems.len(), 1, "{:?}", l.problems);
     assert_eq!(l.problems[0].what, f.host());
 }

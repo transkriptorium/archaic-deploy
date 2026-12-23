@@ -201,6 +201,10 @@ impl Fake {
     pub fn set(&self, f: impl FnOnce(&mut Shelf)) {
         f(&mut self.shelf.lock().unwrap());
     }
+    /// Takes a file away and gives it back.
+    pub fn taken(&self, path: &str) -> Vec<u8> {
+        self.shelf.lock().unwrap().files.remove(path).unwrap()
+    }
     pub fn asked(&self) -> Vec<String> {
         self.shelf.lock().unwrap().asked.clone()
     }
