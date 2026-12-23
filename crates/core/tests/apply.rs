@@ -353,3 +353,76 @@ async fn of_two_moves_only_the_one_whose_target_still_lives_stops_its_source() {
         );
     }
 }
+
+/// An on-demand service that crashed some time ago lies there until somebody needs it. No apply starts one under a new name, so it
+/// can take over from what is deleted only when that has its own name.
+#[tokio::test]
+async fn a_dead_on_demand_service_holds_up_only_what_has_its_name() {
+    let r = rig();
+    let always = r.p.deployments[0].clone();
+    let mut lazy = always.clone();
+    lazy.name = DeploymentName::try_new("lazy-0").unwrap();
+    lazy.placement.port = Port::try_new(8301).unwrap();
+    lazy.policy.kind = PolicyKind::OnDemand;
+    let file = DeploymentsFile {
+        deployments: vec![always.clone(), lazy.clone()],
+        ..r.file.clone()
+    };
+    for (gone, stops) in [("old-0", true), ("lazy-0", false)] {
+        r.host.run_outside("c-always", &always);
+        r.host.run_outside("c-lazy", &lazy);
+        for id in ["c-always", "c-lazy"] {
+            r.host.set_container_label(id, LABEL_FLEET, F);
+        }
+        r.host
+            .set_container_state("c-lazy", ContainerState::Exited { code: 1 });
+        let mut live = live_of(&r.p).remove(0);
+        live.deployment = DeploymentName::try_new(gone).unwrap();
+        live.id = ContainerId("c-gone".into());
+        let plan = Plan {
+            fleet: F.into(),
+            items: vec![PlanItem {
+                name: live.deployment.clone(),
+                action: Action::Delete,
+                host: live.host.clone(),
+                from: None,
+                to: None,
+                container: Some(live.id.clone()),
+                leases: Some(0),
+                reason: String::new(),
+            }],
+            budgets: vec![],
+            foreign: vec![],
+            warnings: vec![],
+            derived_hash: String::new(),
+            live_hash: String::new(),
+        };
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let o = ApplyOpts {
+            wait: Duration::from_secs(1),
+            ..opts()
+        };
+        let none = || -> BoxFuture<'static, Result<BTreeMap<DeploymentName, u32>, String>> {
+            Box::pin(async { Ok(BTreeMap::new()) })
+        };
+        let before = r.host.calls().len();
+        let res = apply_items(
+            &plan,
+            &file,
+            &[live],
+            &r.hosts,
+            r.probe.clone(),
+            &o,
+            &none,
+            &tx,
+        )
+        .await;
+        assert_eq!(res.is_ok(), stops, "{gone}: {:?}", res.err());
+        let calls = r.host.calls()[before..].to_vec();
+        assert_eq!(
+            calls.contains(&"stop c-gone".into()),
+            stops,
+            "{gone}: {calls:?}"
+        );
+    }
+}

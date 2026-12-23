@@ -7,8 +7,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use archaic_deploy_core::{
-    Action, ApplyOpts, ApplyStep, DeploymentName, Fail, HostName, Plan, PlanItem, Skip, State,
-    StepOutcome, apply_items, check_fresh, standing, state_line, state_str,
+    Action, ApplyOpts, ApplyStep, ContainerState, DeploymentName, Fail, HostName, Plan, PlanItem,
+    PolicyKind, Skip, Standing, State, StepOutcome, apply_items, check_fresh, standing, state_line,
+    state_str,
 };
 
 use crate::{Computed, Probe, R};
@@ -159,7 +160,11 @@ pub(crate) async fn apply(c: Computed, probe: Probe, o: &Opts<'_>, out: &mut dyn
             say(memory(n, host))?;
         }
     }
-    for s in now.iter().filter(|s| s.state != State::Ready) {
+    let asleep = |s: &&Standing| {
+        s.deployment.policy.kind != PolicyKind::AlwaysOn
+            && s.container == Some(ContainerState::Missing)
+    };
+    for s in now.iter().filter(|s| s.state != State::Ready && !asleep(s)) {
         let n = &s.deployment.name;
         let why = s.why.clone().unwrap_or_else(|| state_str(s.state));
         // the wait for it ended the apply
@@ -170,7 +175,7 @@ pub(crate) async fn apply(c: Computed, probe: Probe, o: &Opts<'_>, out: &mut dyn
         } else {
             say(format!("{n} is kept and is not ready ({why})"))?;
         }
-        if s.runs {
+        if s.runs() {
             say(memory(n, &s.deployment.placement.host))?;
         }
     }

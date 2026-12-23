@@ -316,12 +316,17 @@ pub struct Standing<'a> {
     pub deployment: &'a Deployment,
     pub state: State,
     pub why: Option<String>,
-    /// Its container runs, whatever it answers.
-    pub runs: bool,
+    /// What its machine says of its container, `Missing` when it has none; `None` when the machine does not answer.
+    pub container: Option<ContainerState>,
 }
 
-/// Those of `file` that stay, as they are now: an `always_on` one, and an `on_demand` one that has a container, running or not.
-/// Ready is only what runs and answers as declared. The container is looked at first, as an answer at its port can be that of
+impl Standing<'_> {
+    pub fn runs(&self) -> bool {
+        self.container == Some(ContainerState::Running)
+    }
+}
+
+/// Those of `file` that stay, as they are now. Ready is only what runs and answers as declared. The container is looked at first, as an answer at its port can be that of
 /// another one that still holds it. Nothing is started or stopped.
 pub async fn standing<'a>(
     file: &'a DeploymentsFile,
@@ -349,33 +354,38 @@ pub async fn standing<'a>(
         let own = |c: &&ManagedContainer| {
             c.deployment == d.name && c.labels.get(LABEL_FLEET) == file.fleet.as_ref()
         };
-        let (state, why, runs) = match &listed[&d.placement.host] {
-            Err(e) => (State::Pending, Some(e.clone()), false),
-            Ok(l) => match l.iter().find(own).map(|c| c.state) {
-                None if d.policy.kind != PolicyKind::AlwaysOn => continue,
-                None | Some(ContainerState::Missing) => {
-                    (State::Pending, Some("it has no container".into()), false)
+        let container = match &listed[&d.placement.host] {
+            Err(_) => None,
+            Ok(l) => Some(
+                l.iter()
+                    .find(own)
+                    .map_or(ContainerState::Missing, |c| c.state),
+            ),
+        };
+        let (state, why) = match (container, &listed[&d.placement.host]) {
+            (None, l) => (State::Pending, l.as_ref().err().cloned()),
+            (Some(ContainerState::Missing), _) => {
+                (State::Pending, Some("it has no container".into()))
+            }
+            (Some(ContainerState::Exited { code }), _) => {
+                let why = format!("its container exited with code {code}");
+                (State::Pending, Some(why))
+            }
+            (Some(ContainerState::Running), _) => {
+                let seen = probe.probe(&d.placement.url(), d.service).await;
+                match evaluate(&Expect::of(d), &seen) {
+                    Readiness::Ready => (State::Ready, None),
+                    Readiness::Loading => (State::Loading, None),
+                    Readiness::Down => (State::Starting, None),
+                    Readiness::Mismatch(m) => (State::Failed, Some(m)),
                 }
-                Some(ContainerState::Exited { code }) => {
-                    let why = format!("its container exited with code {code}");
-                    (State::Pending, Some(why), false)
-                }
-                Some(ContainerState::Running) => {
-                    let seen = probe.probe(&d.placement.url(), d.service).await;
-                    match evaluate(&Expect::of(d), &seen) {
-                        Readiness::Ready => (State::Ready, None, true),
-                        Readiness::Loading => (State::Loading, None, true),
-                        Readiness::Down => (State::Starting, None, true),
-                        Readiness::Mismatch(m) => (State::Failed, Some(m), true),
-                    }
-                }
-            },
+            }
         };
         all.push(Standing {
             deployment: d,
             state,
             why,
-            runs,
+            container,
         });
     }
     all
@@ -392,10 +402,16 @@ fn not_ready(n: &DeploymentName, s: Option<&Standing>) -> String {
 
 /// Waits until everything that stays is ready. An earlier apply may have started it and given up, and what is about to stop may
 /// be doing its work until then.
+///
+/// An `on_demand` service without a running container sleeps, or crashed and starts when somebody needs it: it counts only when
+/// it is among `replaced`, the names that are about to stop elsewhere. No apply starts one under a new name.
+/// `restarted`: somebody brings a dead container back, as a node does. Otherwise there is nothing to wait for.
 #[allow(clippy::too_many_arguments)]
 pub async fn wait_standing(
     file: &DeploymentsFile,
     leave: &(dyn Fn(&DeploymentName) -> bool + Send + Sync),
+    replaced: &BTreeSet<DeploymentName>,
+    restarted: bool,
     hosts: &BTreeMap<HostName, Arc<dyn Host>>,
     probe: &dyn Probe,
     poll: Duration,
@@ -405,6 +421,11 @@ pub async fn wait_standing(
     let mut told: BTreeMap<DeploymentName, State> = BTreeMap::new();
     loop {
         let mut all = standing(file, leave, hosts, probe).await;
+        all.retain(|s| {
+            let d = s.deployment;
+            let always = d.policy.kind == PolicyKind::AlwaysOn;
+            always || s.runs() || replaced.contains(&d.name)
+        });
         for s in &all {
             let d = s.deployment;
             if told.insert(d.name.clone(), s.state) != Some(s.state) {
@@ -424,7 +445,10 @@ pub async fn wait_standing(
             return Ok(());
         }
         // one that serves something else than declared will not change its mind
-        let never = all.iter().all(|s| s.state == State::Failed);
+        let dead = |s: &Standing| s.container.is_some() && !s.runs();
+        let never = all
+            .iter()
+            .any(|s| s.state == State::Failed || (!restarted && dead(s)));
         if never || tokio::time::Instant::now() >= deadline {
             let names = all.iter().map(|s| not_ready(&s.deployment.name, Some(s)));
             return Err(format!(
@@ -680,7 +704,11 @@ pub async fn apply_items(
             ));
         }
         // what was started just now among them: it is looked at again
-        wait_standing(file, &past, hosts, &*ask, o.poll, deadline, sink).await?;
+        let replaced = deleted.iter().map(|i| i.name.clone()).collect();
+        wait_standing(
+            file, &past, &replaced, false, hosts, &*ask, o.poll, deadline, sink,
+        )
+        .await?;
     }
     stop_items(&deleted, plan, live, hosts, &mut stopped, sink).await?;
     Ok(ApplySummary {

@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use archaic_deploy_catalogue::{Account, RegistryCfg, RegistryError};
 use archaic_deploy_core::Described;
-use support::{LABEL, description, digest, image, registry};
+use support::{All, LABEL, description, digest, image, registry};
 
 /// `registry:2` in a container of its own, gone when dropped.
 struct Real {
@@ -51,7 +51,7 @@ impl Real {
         let mut c = cfg(self, &["archaic/none"]);
         c.timeout = Duration::from_secs(1);
         !matches!(
-            registry(c).read().await,
+            registry(c).all().await,
             Err(RegistryError::Other(_) | RegistryError::Silent)
         )
     }
@@ -105,7 +105,7 @@ async fn a_real_registry_is_read() {
     r.push(None, "archaic/lines", "latest", &label).await;
     r.push(None, "archaic/plain", "1", &[]).await;
     let l = registry(cfg(&r, &["archaic/lines", "archaic/plain"]))
-        .read()
+        .all()
         .await
         .unwrap();
     assert!(l.problems.is_empty(), "{:?}", l.problems);
@@ -122,9 +122,9 @@ async fn a_real_registry_with_a_password() {
     r.push(Some("test-only"), "archaic/lines", "1", &[]).await;
     let mut c = cfg(&r, &["archaic/lines"]);
     assert!(matches!(
-        registry(c.clone()).read().await,
+        registry(c.clone()).all().await,
         Err(RegistryError::Refused)
     ));
     c.account = Some(Account::new("reader", "test-only"));
-    assert_eq!(registry(c).read().await.unwrap().images.len(), 1);
+    assert_eq!(registry(c).all().await.unwrap().images.len(), 1);
 }

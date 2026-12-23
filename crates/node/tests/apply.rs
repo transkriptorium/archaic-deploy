@@ -381,6 +381,68 @@ async fn stop_phase_waits_for_what_the_node_keeps() {
     done(r);
 }
 
+/// A stop can wait for many minutes: a call that needs an on-demand service must still be able to wake it.
+#[tokio::test]
+async fn an_on_demand_service_can_be_woken_while_a_stop_waits() {
+    let fake = FakeHost::default();
+    let new = dep("new", 8300, false);
+    let sleeper = dep("sleeper", 8302, true);
+    fake.add(running(&new, "c-new", "fleet-a"));
+    fake.add(running(&dep("old", 8301, false), "c-old", "fleet-a"));
+    let set = vec![new.clone(), dep("old", 8301, false), sleeper.clone()];
+    let (r, c, me) = rig("apply-wake", fake, true, |dir| write_desired(dir, set)).await;
+    r.probe.up.store(false, Ordering::SeqCst);
+    let (conn, mut evs) = connect(c.as_ref().unwrap(), &me).await;
+    let stop = apply(
+        Phase::Stop,
+        vec![item("old", Action::Delete, Some("c-old"))],
+        vec![new, sleeper],
+    );
+    assert_eq!(put_desired(&conn, &stop).await, StatusCode::ACCEPTED);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let wake = send(
+        &conn,
+        "POST",
+        "/node/v1/deployments/sleeper/start",
+        serde_json::json!({}),
+    );
+    assert_eq!(wake.await, StatusCode::OK);
+    assert!(
+        r.fake
+            .calls()
+            .contains(&"start archaic-deploy-sleeper".into())
+    );
+    // what would change the node's own state still has to wait
+    let unpair = send(&conn, "POST", "/node/v1/unpair", serde_json::json!({}));
+    assert_eq!(unpair.await, StatusCode::CONFLICT);
+    assert_eq!(put_desired(&conn, &stop).await, StatusCode::CONFLICT);
+    r.probe.up.store(true, Ordering::SeqCst);
+    let last = steps_until(&mut evs, |s| s.name == n("old")).await.pop();
+    assert_eq!(last.unwrap().outcome, StepOutcome::Stopped);
+    done(r);
+}
+
+/// After the wait it is looked at once more; one answer that does not come is not a dead service.
+#[tokio::test]
+async fn one_slow_answer_after_the_wait_does_not_fail_a_stop() {
+    let fake = FakeHost::default();
+    let new = dep("new", 8300, false);
+    fake.add(running(&new, "c-new", "fleet-a"));
+    fake.add(running(&dep("old", 8301, false), "c-old", "fleet-a"));
+    let (r, c, me) = rig("apply-slow", fake, true, |_| {}).await;
+    r.probe.next.lock().unwrap().extend([true, false, false]);
+    let (conn, mut evs) = connect(c.as_ref().unwrap(), &me).await;
+    let stop = apply(
+        Phase::Stop,
+        vec![item("old", Action::Delete, Some("c-old"))],
+        vec![new],
+    );
+    assert_eq!(put_desired(&conn, &stop).await, StatusCode::ACCEPTED);
+    let last = steps_until(&mut evs, |s| s.name == n("old")).await.pop();
+    assert_eq!(last.unwrap().outcome, StepOutcome::Stopped);
+    done(r);
+}
+
 /// The control saw the target ready on another machine: nothing here is asked.
 #[tokio::test]
 async fn a_moves_source_stops_though_something_else_here_is_dead() {

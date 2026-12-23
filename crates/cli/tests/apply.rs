@@ -405,14 +405,17 @@ async fn an_answer_at_the_port_of_a_container_that_does_not_run_is_not_its_own()
     let name = new.deployment.to_string();
     live.extend([exited(new), mc(&gone, Some("example"), true)]);
     let f = Fake::with(live);
+    // nobody restarts it on a host without a node, so there is nothing to wait for
+    let begun = std::time::Instant::now();
     let (code, out, err) = run(
         "apply",
         "transcribe-pages",
-        &["--wait-secs", "1", "--force-leases"],
+        &["--wait-secs", "60", "--force-leases"],
         &f,
         true,
     )
     .await;
+    assert!(begun.elapsed().as_secs() < 20, "{:?}", begun.elapsed());
     assert_eq!(code, 1, "{out}{err}");
     assert!(
         err.contains(&name) && err.contains("exited with code 128"),
