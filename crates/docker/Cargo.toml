@@ -10,6 +10,7 @@ archaic-deploy-core = { path = "../core" }
 async-trait.workspace = true
 bollard.workspace = true
 futures-util = "0.3"
+tokio.workspace = true
 
 [dev-dependencies]
 axum.workspace = true

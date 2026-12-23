@@ -21,7 +21,7 @@ hyper-util = { workspace = true, features = ["tokio"] }
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sysinfo = { version = "0.40", default-features = false, features = ["disk", "system"] }
+sysinfo.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
 

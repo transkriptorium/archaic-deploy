@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.0
+
+- New: `GET /node/v1/figures` on a node: what the machine and this fleet's containers use, read every 10 s. The heartbeat is as before, so nodes and controls of either version work together. `archaic-deploy-node run --tell-all-containers` tells the machine's other containers too.
+- New: `archaic_deploy_agent::Sampler`, the same for a program that wants to know its own machine.
+- `RunCfg` has the new public fields `containers` and `tell_all_containers`, so code that builds it field by field needs them.
+
 ## 0.3.1
 
 - **A running manager no longer undoes what someone else did to its containers.** A container that was gone was started again from the declaration read at start, so `archaic-deploy stop` was undone, and a container replaced with a new spec was replaced by the old one. Now a container that runs is adopted, one that was removed was stopped by someone, and the file is read again before a start (`Manager::set_source`; the server sets it). Nodes are unchanged: their control says what runs.

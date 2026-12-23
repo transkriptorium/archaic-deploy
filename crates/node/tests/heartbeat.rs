@@ -26,6 +26,73 @@ fn events_req() -> Request<Body> {
     Request::get("/node/v1/events").body(Body::empty()).unwrap()
 }
 
+/// One container, called as whatever was asked for.
+struct Asked;
+
+#[async_trait::async_trait]
+impl archaic_deploy_core::ReadContainers for Asked {
+    async fn readings(
+        &self,
+        fleet: Option<&str>,
+        _: bool,
+    ) -> Result<Vec<archaic_deploy_core::ContainerReading>, archaic_deploy_core::HostError> {
+        let mut r = archaic_deploy_core::ContainerReading::default();
+        r.figures.name = fleet.unwrap_or("all").into();
+        Ok(vec![r])
+    }
+}
+
+/// The figures have an answer of their own: a control of before them refuses a heartbeat with a field it does not know.
+#[tokio::test]
+async fn the_control_asks_for_the_figures_and_the_heartbeat_stays_as_it_was() {
+    let c = control().await;
+    let dir = temp_dir("figures");
+    let me = paired_state(&dir, &c);
+    let mut own = cfg(&dir, vec!["/".into()]);
+    own.containers = Some(Arc::new(Asked));
+    let node = tokio::spawn(run(
+        own,
+        policy_host(),
+        Arc::new(support::fake::SwitchProbe::up()),
+        Arc::new(FixedClock(1_000)),
+    ));
+    let conn = c.node_conn(&me, &Limits::default()).await;
+    let f = loop {
+        let req = Request::get("/node/v1/figures")
+            .body(Body::empty())
+            .unwrap();
+        let res = conn.send(req).await.unwrap();
+        if res.status().is_success() {
+            let body = axum::body::to_bytes(Body::new(res.into_body()), 1 << 20).await;
+            break serde_json::from_slice::<archaic_deploy_core::Figures>(&body.unwrap()).unwrap();
+        }
+        assert_eq!(res.status(), 503, "only before the first reading");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert!(f.ram_total_mib.unwrap() > 0);
+    assert_eq!(f.disks[0].root, "/");
+    // only this fleet's are asked for unless the operator says so
+    assert_eq!(f.containers.unwrap()[0].name, "fleet-a");
+    let res = conn.send(events_req()).await.unwrap();
+    let mut evs = Box::pin(sse_events(res.into_body(), 1 << 20));
+    let Some(Ok(NodeEvent::Heartbeat(hb))) = evs.next().await else {
+        panic!("no heartbeat")
+    };
+    let hb = serde_json::to_value(&hb.hardware).unwrap();
+    let keys: Vec<_> = hb.as_object().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(
+        keys,
+        [
+            "cpu_cores",
+            "disks",
+            "gpus",
+            "ram_free_mib",
+            "ram_total_mib"
+        ]
+    );
+    node.abort();
+}
+
 #[tokio::test]
 async fn heartbeats_arrive_on_the_interval_with_hardware() {
     let c = control().await;

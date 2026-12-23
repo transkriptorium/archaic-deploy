@@ -77,6 +77,24 @@ async fn serve() -> (DockerRuntime, Calls) {
             }
             ("GET", "/containers/archaic-deploy-ours/json") => axum::Json(json!({"Id": "x", "Config": {"Labels": {"archaic-deploy.deployment": "ours"}}, "State": {"Running": true}})).into_response(),
             ("GET", "/containers/fresh/json") => axum::Json(json!({"Id": "fresh", "State": {"Running": false, "ExitCode": 0, "Status": "created"}})).into_response(),
+            ("GET", "/containers/run1/stats") => axum::Json(json!({
+                "cpu_stats": {"cpu_usage": {"total_usage": 250}, "system_cpu_usage": 1000},
+                "memory_stats": {"usage": 300 * 1024 * 1024, "stats": {"inactive_file": 1, "total_inactive_file": 100 * 1024 * 1024}}
+            })).into_response(),
+            ("GET", "/containers/run1/top") => axum::Json(json!({"Titles": ["UID", "PID", "CMD"], "Processes": [["root", "4711", "serve"], ["root", "4712", "serve"]]})).into_response(),
+            ("GET", "/containers/run1/json") => axum::Json(json!({"Id": "run1", "State": {"Running": true, "StartedAt": "2024-02-29T12:30:01.5Z"}})).into_response(),
+            ("GET", "/containers/slow/stats") => {
+                tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+                StatusCode::OK.into_response()
+            }
+            ("GET", "/containers/json") if !q.contains("deployment") => axum::Json(json!([
+                {"Id": "run1", "Names": ["/pool-1"], "Labels": {}, "Ports": [
+                    {"IP": "127.0.0.1", "PrivatePort": 8000, "PublicPort": 8001, "Type": "tcp"},
+                    {"IP": "::1", "PrivatePort": 8000, "PublicPort": 8001, "Type": "tcp"},
+                    {"PrivatePort": 9000, "Type": "tcp"}]},
+                {"Id": "gone", "Names": ["/just-stopped"]},
+                {"Id": "slow", "Names": ["/slow"]}
+            ])).into_response(),
             ("POST", "/containers/abc/stop") => StatusCode::NO_CONTENT.into_response(),
             ("DELETE", "/containers/abc") => StatusCode::NO_CONTENT.into_response(),
             ("GET", "/containers/run/json") => {
@@ -444,4 +462,56 @@ async fn an_agent_restart_replaces_a_container_of_another_fleet_label() {
             .any(|c| c.0 == "DELETE" && c.1.starts_with("/containers/archaic-deploy-fleetb"))
     );
     assert!(calls.iter().any(|c| c.1.starts_with("/containers/create")));
+}
+
+#[tokio::test]
+async fn readings_tell_every_running_container_and_change_none() {
+    use archaic_deploy_core::ReadContainers;
+    let (d, calls) = serve().await;
+    let t = std::time::Instant::now();
+    let all = d.readings(None, true).await.unwrap();
+    assert!(t.elapsed().as_secs() < 8, "a slow one is left in time");
+    let r = &all[0];
+    assert_eq!((r.figures.name.as_str(), r.id.as_str()), ("pool-1", "run1"));
+    let ports: Vec<_> = r
+        .figures
+        .ports
+        .iter()
+        .map(|p| (p.ip.unwrap().to_string(), p.port, p.protocol.as_str()))
+        .collect();
+    assert_eq!(
+        ports,
+        [
+            ("127.0.0.1".into(), 8001, "tcp"),
+            ("::1".into(), 8001, "tcp")
+        ],
+        "published ones only"
+    );
+    assert_eq!(
+        r.figures.ram_mib,
+        Some(200),
+        "as docker stats: without files the kernel can drop"
+    );
+    assert_eq!(r.figures.started_at, Some(1_709_209_801));
+    assert_eq!(r.cpu, Some((250, 1_000)));
+    assert_eq!(r.pids.as_deref(), Some(&[4711, 4712][..]));
+    // it went away between the list and the questions, and the last one does not answer: their names, and the rest stays
+    for (r, name) in all[1..].iter().zip(["just-stopped", "slow"]) {
+        assert_eq!(r.figures.name, name);
+        assert_eq!((r.figures.ram_mib, r.cpu, &r.pids), (None, None, &None));
+    }
+    assert_eq!(
+        d.readings(Some("fleet-a"), false).await.unwrap()[0].pids,
+        None
+    );
+    let calls = calls.lock().unwrap();
+    assert!(calls.iter().all(|c| c.0 == "GET"));
+    let lists: Vec<_> = calls
+        .iter()
+        .filter(|c| c.1.starts_with("/containers/json"))
+        .collect();
+    assert!(
+        !lists[0].1.contains("fleet") && lists[1].1.contains("archaic-deploy.fleet%3Dfleet-a"),
+        "{lists:?}"
+    );
 }
