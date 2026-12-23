@@ -154,6 +154,8 @@ struct Metric {
 #[derive(Clone, Default)]
 struct Known {
     size: Option<u64>,
+    /// Its files are not in MLflow at all, so no later reading will know their size.
+    outside: bool,
     measures: Vec<Measure>,
 }
 
@@ -444,6 +446,8 @@ impl Mlflow {
             },
             Err(_) => None,
         };
+        // of a run that is not there one cannot tell yet
+        let outside = Self::place(v, run.as_ref()).is_err() && (run.is_some() || v.run_id.is_empty());
         let metrics = run.iter().flat_map(|r| those::<Metric>(&r.data.metrics));
         let mut measures: Vec<Measure> = metrics
             .filter_map(|m| {
@@ -454,7 +458,14 @@ impl Mlflow {
             .collect();
         measures.sort_by(|a, b| a.name.cmp(&b.name));
         measures.truncate(MAX_MEASURES);
-        (Known { size, measures }, failed)
+        (
+            Known {
+                size,
+                outside,
+                measures,
+            },
+            failed,
+        )
     }
 
     /// The version with what its tags and its model's say now.
@@ -657,7 +668,7 @@ impl ModelSource for Mlflow {
         {
             left -= 1;
             match failed {
-                None if ready && k.size.is_some() => {
+                None if ready && (k.size.is_some() || k.outside) => {
                     tried().remove(&w);
                     self.known().insert(w, k);
                 }
