@@ -14,6 +14,8 @@ reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+# in the tree already, for TLS; here for the sum that git has of a small file
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 thiserror.workspace = true
 tokio.workspace = true
 url.workspace = true

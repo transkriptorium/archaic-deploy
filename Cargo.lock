@@ -79,6 +79,7 @@ version = "0.5.0"
 dependencies = [
  "archaic-deploy-core",
  "async-trait",
+ "aws-lc-rs",
  "axum",
  "base64 0.22.1",
  "bytes",

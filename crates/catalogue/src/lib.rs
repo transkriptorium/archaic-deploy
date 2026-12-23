@@ -1,15 +1,17 @@
-//! Reads what can be deployed: services from an image registry, models from MLflow or a folder. Reading only, and only
+//! Reads what can be deployed: services from an image registry, models from MLflow, Hugging Face or a folder. Reading only, and only
 //! the hosts its settings name.
 
 pub mod folder;
 mod http;
+pub mod huggingface;
 pub mod mlflow;
 pub mod registry;
 pub mod source;
 pub mod store;
 
 pub use folder::Folder;
-pub use http::Account;
+pub use http::{Account, Token};
+pub use huggingface::{FORMATS, HfCfg, HfModel, HuggingFace};
 pub use mlflow::{Mlflow, MlflowCfg};
 pub use registry::*;
 pub use source::*;

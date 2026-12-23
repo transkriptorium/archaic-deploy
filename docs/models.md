@@ -5,6 +5,7 @@ A model is one version of one name in one source. `archaic-deploy-catalogue` rea
 | Source | Version | Files | Sums |
 |---|---|---|---|
 | `mlflow` | the number in its registry; `@inference` is what that alias means now, `@latest` the highest that is ready | of its own run (`runs:/...`, which the version must name as its run) or of the logged model (`models:/m-...`), always through MLflow | MLflow has none: known once somebody read the files |
+| `huggingface` | the commit, all 40 digits, of a model the settings name; the Hub is not searched, and a branch or a tag is refused because it can move | what its format needs, at that commit | of big files; the small ones are known once somebody read them, and are compared with git's own sum |
 | `folder` | `<root>/<name>/<version>/` | everything in it | `SHA256SUMS` beside them, as `sha256sum` writes it, over every file; without it the model is not given. A list takes them as they stand; whoever fetches the files compares each one |
 
 A version's size and measures are asked for until its size is known, or its files turn out to lie outside of MLflow, and then kept, as a version does not change; its aliases and tags are read each time. A reading that runs out of time lists every version, says how many it has not looked at yet, and the next one goes on with them. A run that gets measures after its model was registered shows them only after a restart.
@@ -26,7 +27,11 @@ In MLflow as tags, on the version or else on the model:
 | `archaic.commercial` | `yes` or `no`: whether paid hosting is allowed. Without it Apache-2.0, MIT, BSD and ISC count as yes, a licence with NC as no, all others as not known |
 | `archaic.data` | what it was trained on, in words |
 
-A model nobody has tagged gets its facts from a list of ours. A tag wins, fact by fact:
+A model of Hugging Face says it in its card: task, licence (of its own: by its name) and architecture; the format is told by its files. A big file comes from another host, so those are on a list (`.hf.co`), and the token goes to the Hub alone.
+
+Only the files that one format needs are handed over: its weights, and settings, words and texts beside them. With several formats it is the first of safetensors, gguf, onnx, paddle and torch, or the one the settings name for that model. All weights of that format come, also when a repository has the same model in several sizes. Two things can run code where a model is loaded, and the facts say so: weights that are pickle files (`pickle`, all of torch's), and code of its own (`own_code`). That code comes along only when the settings allow it for that model by name. A model whose authors ask for something first is `gated`.
+
+A list of ours adds facts, and corrects what a card says or what the files show. A tag wins over the list, fact by fact. The list changes what is said of a model, not which files are handed over:
 
 ```yaml
 - {source: mlflow, name: lines-htr, task: line-reading, licence: Apache-2.0}

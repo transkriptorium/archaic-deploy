@@ -23,6 +23,8 @@ pub enum Said {
     File,
     /// The model's card.
     Card,
+    /// The names of its files.
+    Files,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,7 +52,27 @@ pub struct ModelFacts {
     pub commercial: Option<Fact>,
     /// What it was trained on.
     pub data: Option<Fact>,
+    /// Of what is handed over.
     pub size_bytes: Option<u64>,
+    /// The weights are pickle files, which can run code when they are loaded. `None`, here and below: nobody looked.
+    #[serde(default)]
+    pub pickle: Option<bool>,
+    #[serde(default)]
+    pub own_code: Option<OwnCode>,
+    /// Its authors ask for something before they give it, as that their terms are accepted.
+    #[serde(default)]
+    pub gated: Option<bool>,
+}
+
+/// Code that a model brings and that a program may run when it loads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OwnCode {
+    None,
+    /// It has some, and it is not handed over: the model may not load without it.
+    LeftOut,
+    /// Our settings allow it for this model.
+    HandedOver,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -296,7 +318,7 @@ impl OurFacts {
         Ok(Self(all))
     }
 
-    /// Adds what is missing; what the model says itself stays.
+    /// Adds what is missing, and wins over a card and over what the files show. A tag in the registry stays.
     pub fn fill(&self, source: &str, name: &str, version: &str, facts: &mut ModelFacts) {
         // the entry for this very version first
         let mine = |v: Option<&str>| {
@@ -313,7 +335,8 @@ impl OurFacts {
                 (&mut facts.commercial, &o.commercial),
                 (&mut facts.data, &o.data),
             ] {
-                if to.is_none() {
+                let stays = |f: &Fact| matches!(f.from, Said::Tag | Said::File);
+                if !to.as_ref().is_some_and(stays) && from.is_some() {
                     *to = from.as_deref().and_then(|v| Fact::new(v, Said::File));
                 }
             }
