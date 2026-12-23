@@ -83,6 +83,7 @@ async fn the_control_unpairing_a_node_makes_it_forget_its_pin_and_stop_dialing()
         deployments: vec![],
         allow_moves: false,
         force_leases: false,
+        proceed_without: Default::default(),
     };
     let put = Request::put("/node/v1/desired")
         .header("content-type", "application/json")

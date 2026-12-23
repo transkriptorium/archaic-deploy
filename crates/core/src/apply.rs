@@ -1,7 +1,7 @@
 //! `apply`: the step that changes machines. Only this fleet's containers are ever stopped.
 //! The CLI and the node both call it; neither prints from here, they get an `ApplyStep` per change.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -11,10 +11,10 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Action, Catalogue, Deployment, DeploymentName, DeploymentsFile, FleetFile, GpuInfo, Host,
-    HostName, Live, Manager, Placed, Plan, PlanItem, PolicyKind, Probe, RecipeReqs, State, Status,
-    SystemClock, Timing, Wanted, check_fit, container_spec, current_from_live, derive, place,
-    requested_mib,
+    Action, Catalogue, ContainerState, Deployment, DeploymentName, DeploymentsFile, Expect,
+    FleetFile, GpuInfo, Host, HostName, LABEL_FLEET, Live, ManagedContainer, Manager, Placed, Plan,
+    PlanItem, PolicyKind, Probe, Readiness, RecipeReqs, State, Status, SystemClock, Timing, Wanted,
+    check_fit, container_spec, current_from_live, derive, evaluate, place, requested_mib,
 };
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -23,6 +23,8 @@ type R<T> = Result<T, String>;
 pub struct ApplyOpts {
     pub allow_moves: bool,
     pub force_leases: bool,
+    /// What is kept or skipped and need not be ready before something is stopped.
+    pub proceed_without: BTreeSet<DeploymentName>,
     pub wait: Duration,
     pub poll: Duration,
 }
@@ -309,6 +311,155 @@ async fn stop_items(
     Ok(())
 }
 
+/// How one of the deployments that stay stands now.
+pub struct Standing<'a> {
+    pub deployment: &'a Deployment,
+    pub state: State,
+    pub why: Option<String>,
+    /// What its machine says of its container, `Missing` when it has none; `None` when the machine does not answer.
+    pub container: Option<ContainerState>,
+}
+
+impl Standing<'_> {
+    pub fn runs(&self) -> bool {
+        self.container == Some(ContainerState::Running)
+    }
+}
+
+/// Those of `file` that stay, as they are now. Ready is only what runs and answers as declared. The container is looked at first, as an answer at its port can be that of
+/// another one that still holds it. Nothing is started or stopped.
+pub async fn standing<'a>(
+    file: &'a DeploymentsFile,
+    leave: &(dyn Fn(&DeploymentName) -> bool + Send + Sync),
+    hosts: &BTreeMap<HostName, Arc<dyn Host>>,
+    probe: &dyn Probe,
+) -> Vec<Standing<'a>> {
+    let stay: Vec<&Deployment> = file
+        .deployments
+        .iter()
+        .filter(|d| !leave(&d.name))
+        .collect();
+    let mut listed = BTreeMap::new();
+    for h in stay.iter().map(|d| &d.placement.host) {
+        if !listed.contains_key(h) {
+            let l = match hosts.get(h) {
+                Some(x) => x.list_managed().await.map_err(|e| format!("host {h}: {e}")),
+                None => Err(format!("host {h}: not configured")),
+            };
+            listed.insert(h, l);
+        }
+    }
+    let mut all = Vec::new();
+    for d in stay {
+        let own = |c: &&ManagedContainer| {
+            c.deployment == d.name && c.labels.get(LABEL_FLEET) == file.fleet.as_ref()
+        };
+        let container = match &listed[&d.placement.host] {
+            Err(_) => None,
+            Ok(l) => Some(
+                l.iter()
+                    .find(own)
+                    .map_or(ContainerState::Missing, |c| c.state),
+            ),
+        };
+        let (state, why) = match (container, &listed[&d.placement.host]) {
+            (None, l) => (State::Pending, l.as_ref().err().cloned()),
+            (Some(ContainerState::Missing), _) => {
+                (State::Pending, Some("it has no container".into()))
+            }
+            (Some(ContainerState::Exited { code }), _) => {
+                let why = format!("its container exited with code {code}");
+                (State::Pending, Some(why))
+            }
+            (Some(ContainerState::Running), _) => {
+                let seen = probe.probe(&d.placement.url(), d.service).await;
+                match evaluate(&Expect::of(d), &seen) {
+                    Readiness::Ready => (State::Ready, None),
+                    Readiness::Loading => (State::Loading, None),
+                    Readiness::Down => (State::Starting, None),
+                    Readiness::Mismatch(m) => (State::Failed, Some(m)),
+                }
+            }
+        };
+        all.push(Standing {
+            deployment: d,
+            state,
+            why,
+            container,
+        });
+    }
+    all
+}
+
+/// `pero-0 (its container exited with code 1)`.
+fn not_ready(n: &DeploymentName, s: Option<&Standing>) -> String {
+    let why = s.map(|s| s.why.clone().unwrap_or_else(|| state_str(s.state)));
+    format!(
+        "{n} ({})",
+        why.unwrap_or_else(|| "it has no container".into())
+    )
+}
+
+/// Waits until everything that stays is ready. An earlier apply may have started it and given up, and what is about to stop may
+/// be doing its work until then.
+///
+/// An `on_demand` service without a running container sleeps, or crashed and starts when somebody needs it: it counts only when
+/// it is among `replaced`, the names that are about to stop elsewhere. No apply starts one under a new name.
+/// `restarted`: somebody brings a dead container back, as a node does. Otherwise there is nothing to wait for.
+#[allow(clippy::too_many_arguments)]
+pub async fn wait_standing(
+    file: &DeploymentsFile,
+    leave: &(dyn Fn(&DeploymentName) -> bool + Send + Sync),
+    replaced: &BTreeSet<DeploymentName>,
+    restarted: bool,
+    hosts: &BTreeMap<HostName, Arc<dyn Host>>,
+    probe: &dyn Probe,
+    poll: Duration,
+    deadline: tokio::time::Instant,
+    sink: &Sink,
+) -> R<()> {
+    let mut told: BTreeMap<DeploymentName, State> = BTreeMap::new();
+    loop {
+        let mut all = standing(file, leave, hosts, probe).await;
+        all.retain(|s| {
+            let d = s.deployment;
+            let always = d.policy.kind == PolicyKind::AlwaysOn;
+            always || s.runs() || replaced.contains(&d.name)
+        });
+        for s in &all {
+            let d = s.deployment;
+            if told.insert(d.name.clone(), s.state) != Some(s.state) {
+                let _ = sink.send(ApplyStep {
+                    name: d.name.clone(),
+                    host: d.placement.host.clone(),
+                    action: Action::Keep,
+                    outcome: StepOutcome::Progress {
+                        state: s.state,
+                        why: s.why.clone(),
+                    },
+                });
+            }
+        }
+        all.retain(|s| s.state != State::Ready);
+        if all.is_empty() {
+            return Ok(());
+        }
+        // one that serves something else than declared will not change its mind
+        let dead = |s: &Standing| s.container.is_some() && !s.runs();
+        let never = all
+            .iter()
+            .any(|s| s.state == State::Failed || (!restarted && dead(s)));
+        if never || tokio::time::Instant::now() >= deadline {
+            let names = all.iter().map(|s| not_ready(&s.deployment.name, Some(s)));
+            return Err(format!(
+                "nothing more was stopped: kept and not ready: {}",
+                names.collect::<Vec<_>>().join(", ")
+            ));
+        }
+        tokio::time::sleep(poll).await;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn apply_items(
     plan: &Plan,
@@ -324,6 +475,7 @@ pub async fn apply_items(
         let _ = sink.send(s);
     };
     let fleet = plan.fleet.as_str();
+    let deadline = tokio::time::Instant::now() + o.wait;
     let changing = |i: &&PlanItem| !matches!(i.action, Action::Keep | Action::Create);
     let unknown: Vec<String> = plan
         .items
@@ -339,6 +491,7 @@ pub async fn apply_items(
         ));
     }
     let mut skipped = false;
+    let mut left_alone = Vec::new();
     let (mut starts, mut deletes): (Vec<&PlanItem>, Vec<&PlanItem>) = (vec![], vec![]);
     for it in plan.items.iter().filter(|i| i.action != Action::Keep) {
         let why = if matches!(it.action, Action::Move | Action::Adopt) && !o.allow_moves {
@@ -353,6 +506,9 @@ pub async fn apply_items(
         match why {
             Some(why) => {
                 skipped = true;
+                if it.action != Action::Delete {
+                    left_alone.push(it.name.clone());
+                }
                 tell(step(it, &it.host, StepOutcome::Skipped(why)));
             }
             None if it.action == Action::Delete => deletes.push(it),
@@ -406,6 +562,7 @@ pub async fn apply_items(
         .partition(cross);
     let mut stopped = Vec::new();
     stop_items(&first, plan, live, hosts, &mut stopped, sink).await?;
+    let ask = probe.clone();
     let started: R<bool> = async {
         if starts.is_empty() {
             return Ok(true);
@@ -513,7 +670,47 @@ pub async fn apply_items(
             n == 0
         });
     }
-    stop_items(&late, plan, live, hosts, &mut stopped, sink).await?;
+    let past = |n: &DeploymentName| o.proceed_without.contains(n);
+    // Who takes over from what is deleted, nobody knows. A move is its own successor: it is looked at once more right before
+    // its source goes, as its new container may have died since it was ready.
+    let (moved, deleted): (Vec<_>, Vec<_>) =
+        late.into_iter().partition(|i| i.action == Action::Move);
+    let mut dead = Vec::new();
+    for it in moved.into_iter().filter(|i| victim(live, i).is_some()) {
+        let others = |n: &DeploymentName| *n != it.name;
+        let now = standing(file, &others, hosts, &*ask).await;
+        if past(&it.name) || now.iter().any(|s| s.state == State::Ready) {
+            stop_items(&[it], plan, live, hosts, &mut stopped, sink).await?;
+        } else {
+            dead.push(not_ready(&it.name, now.first()));
+        }
+    }
+    if !dead.is_empty() {
+        return Err(format!(
+            "nothing more was stopped: moved and not ready any more, so what it replaces keeps running: {}",
+            dead.join(", ")
+        ));
+    }
+    if deleted.iter().any(|i| victim(live, i).is_some()) {
+        let left: Vec<&str> = left_alone
+            .iter()
+            .filter(|n| !past(n))
+            .map(|n| n.as_ref() as &str)
+            .collect();
+        if !left.is_empty() {
+            return Err(format!(
+                "nothing more was stopped: skipped, and may be what replaces it: {}",
+                left.join(", ")
+            ));
+        }
+        // what was started just now among them: it is looked at again
+        let replaced = deleted.iter().map(|i| i.name.clone()).collect();
+        wait_standing(
+            file, &past, &replaced, false, hosts, &*ask, o.poll, deadline, sink,
+        )
+        .await?;
+    }
+    stop_items(&deleted, plan, live, hosts, &mut stopped, sink).await?;
     Ok(ApplySummary {
         skipped,
         ready: true,

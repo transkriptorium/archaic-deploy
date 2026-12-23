@@ -126,6 +126,10 @@ enum Cmd {
         /// Touch deployments that hold active leases.
         #[arg(long)]
         force_leases: bool,
+        /// Stop what is to be stopped although this service, which stays, is not ready (repeatable). If it is to take over the
+        /// work of what is stopped, nobody does that work until it is ready.
+        #[arg(long)]
+        proceed_without: Vec<String>,
         #[arg(long, default_value_t = 1200)]
         wait_secs: u64,
     },
@@ -473,6 +477,7 @@ async fn exec(cli: &Cli, hosts: Hosts, probe: Probe, out: &mut dyn Write) -> R<i
             plan,
             allow_moves,
             force_leases,
+            proceed_without,
             wait_secs,
         } => {
             let c = compute(cli, &hosts, recipes, hosts_file, catalogue, engine).await?;
@@ -480,6 +485,7 @@ async fn exec(cli: &Cli, hosts: Hosts, probe: Probe, out: &mut dyn Write) -> R<i
                 saved: plan.as_deref(),
                 allow_moves: *allow_moves,
                 force_leases: *force_leases,
+                proceed_without,
                 wait: Duration::from_secs(*wait_secs),
                 poll,
             };

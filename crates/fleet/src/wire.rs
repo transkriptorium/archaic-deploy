@@ -1,7 +1,7 @@
 //! The bodies that cross the tunnel. Every struct refuses unknown fields, so a
 //! field one side does not know is an error, never silently dropped.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use archaic_deploy_core::{
     ApplyStep, Deployment, DeploymentName, GpuInfo, ManagedContainer, PlanItem, Status,
@@ -65,6 +65,10 @@ pub struct NodeApply {
     pub deployments: Vec<Deployment>,
     pub allow_moves: bool,
     pub force_leases: bool,
+    /// Services that stay and need not be ready before something is stopped. Left out when empty: a node of before
+    /// refuses a field it does not know.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub proceed_without: BTreeSet<DeploymentName>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

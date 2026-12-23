@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use archaic_deploy_catalogue::{Registry, RegistryCfg};
+use archaic_deploy_catalogue::{Listing, Reading, Registry, RegistryCfg, RegistryError};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Request, State};
@@ -30,6 +30,24 @@ pub fn description(name: &str) -> String {
 
 pub fn registry(c: RegistryCfg) -> Registry {
     Registry::new(c).unwrap()
+}
+
+/// What was read, whole or not, for tests of what is in it.
+pub trait All {
+    fn all(&self) -> impl Future<Output = Result<Listing, RegistryError>>;
+}
+
+impl All for Registry {
+    async fn all(&self) -> Result<Listing, RegistryError> {
+        match self.read().await {
+            Ok(Reading::Whole(l) | Reading::Partly(l)) => Ok(l),
+            Err(RegistryError::Nothing(problems)) => Ok(Listing {
+                images: vec![],
+                problems,
+            }),
+            Err(e) => Err(e),
+        }
+    }
 }
 
 pub fn free_port() -> u16 {

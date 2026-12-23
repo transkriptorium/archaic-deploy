@@ -91,6 +91,7 @@ fn apply(phase: Phase, items: Vec<PlanItem>, deployments: Vec<Deployment>) -> No
         deployments,
         allow_moves: false,
         force_leases: false,
+        proceed_without: Default::default(),
     }
 }
 
@@ -314,6 +315,198 @@ async fn stop_phase_only_stops() {
     let mut calls = r.fake.calls();
     calls.sort();
     assert_eq!(calls, ["stop c-moved", "stop c-old"]);
+    done(r);
+}
+
+/// As a control does: asked again while an earlier phase still ends.
+async fn put_when_free(conn: &NodeConn, a: &NodeApply) -> StatusCode {
+    for _ in 0..200 {
+        let s = put_desired(conn, a).await;
+        if s != StatusCode::CONFLICT {
+            return s;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    StatusCode::CONFLICT
+}
+
+/// The control sends the stop alone when the successor was started by an earlier plan.
+#[tokio::test]
+async fn stop_phase_waits_for_what_the_node_keeps() {
+    let fake = FakeHost::default();
+    let new = dep("new", 8300, false);
+    fake.add(running(&new, "c-new", "fleet-a"));
+    fake.add(running(&dep("old", 8301, false), "c-old", "fleet-a"));
+    fake.add(running(&dep("older", 8302, false), "c-older", "fleet-a"));
+    let (r, c, me) = rig("apply-kept", fake, true, |_| {}).await;
+    r.probe.up.store(false, Ordering::SeqCst);
+    let (conn, mut evs) = connect(c.as_ref().unwrap(), &me).await;
+    let stop = || {
+        apply(
+            Phase::Stop,
+            vec![item("old", Action::Delete, Some("c-old"))],
+            vec![new.clone()],
+        )
+    };
+    assert_eq!(put_desired(&conn, &stop()).await, StatusCode::ACCEPTED);
+    let last = steps_until(&mut evs, |s| s.name == n("old"))
+        .await
+        .pop()
+        .unwrap();
+    match last.outcome {
+        StepOutcome::Failed(Fail::NotStarted(why)) => assert!(why.contains("new"), "{why}"),
+        o => panic!("{o:?}"),
+    }
+    assert!(
+        !r.fake.calls().iter().any(|c| c == "stop c-old"),
+        "{:?}",
+        r.fake.calls()
+    );
+    // named, it holds up nothing
+    let mut past = stop();
+    past.proceed_without = [n("new")].into();
+    past.items = vec![item("older", Action::Delete, Some("c-older"))];
+    let status = put_when_free(&conn, &past).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    steps_until(&mut evs, |s| {
+        s.name == n("older") && s.outcome == StepOutcome::Stopped
+    })
+    .await;
+    // it answers: the same phase again stops the old one
+    r.probe.up.store(true, Ordering::SeqCst);
+    let status = put_when_free(&conn, &stop()).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    steps_until(&mut evs, |s| s.outcome == StepOutcome::Stopped).await;
+    assert!(r.fake.calls().iter().any(|c| c == "stop c-old"));
+    done(r);
+}
+
+/// A stop can wait for many minutes: a call that needs an on-demand service must still be able to wake it.
+#[tokio::test]
+async fn an_on_demand_service_can_be_woken_while_a_stop_waits() {
+    let fake = FakeHost::default();
+    let new = dep("new", 8300, false);
+    let sleeper = dep("sleeper", 8302, true);
+    fake.add(running(&new, "c-new", "fleet-a"));
+    fake.add(running(&dep("old", 8301, false), "c-old", "fleet-a"));
+    let set = vec![new.clone(), dep("old", 8301, false), sleeper.clone()];
+    let (r, c, me) = rig("apply-wake", fake, true, |dir| write_desired(dir, set)).await;
+    r.probe.up.store(false, Ordering::SeqCst);
+    let (conn, mut evs) = connect(c.as_ref().unwrap(), &me).await;
+    let stop = apply(
+        Phase::Stop,
+        vec![item("old", Action::Delete, Some("c-old"))],
+        vec![new, sleeper],
+    );
+    assert_eq!(put_desired(&conn, &stop).await, StatusCode::ACCEPTED);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let wake = send(
+        &conn,
+        "POST",
+        "/node/v1/deployments/sleeper/start",
+        serde_json::json!({}),
+    );
+    assert_eq!(wake.await, StatusCode::OK);
+    assert!(
+        r.fake
+            .calls()
+            .contains(&"start archaic-deploy-sleeper".into())
+    );
+    // what would change the node's own state still has to wait
+    let unpair = send(&conn, "POST", "/node/v1/unpair", serde_json::json!({}));
+    assert_eq!(unpair.await, StatusCode::CONFLICT);
+    assert_eq!(put_desired(&conn, &stop).await, StatusCode::CONFLICT);
+    r.probe.up.store(true, Ordering::SeqCst);
+    let last = steps_until(&mut evs, |s| s.name == n("old")).await.pop();
+    assert_eq!(last.unwrap().outcome, StepOutcome::Stopped);
+    done(r);
+}
+
+/// After the wait it is looked at once more; one answer that does not come is not a dead service.
+#[tokio::test]
+async fn one_slow_answer_after_the_wait_does_not_fail_a_stop() {
+    let fake = FakeHost::default();
+    let new = dep("new", 8300, false);
+    fake.add(running(&new, "c-new", "fleet-a"));
+    fake.add(running(&dep("old", 8301, false), "c-old", "fleet-a"));
+    let (r, c, me) = rig("apply-slow", fake, true, |_| {}).await;
+    r.probe.next.lock().unwrap().extend([true, false, false]);
+    let (conn, mut evs) = connect(c.as_ref().unwrap(), &me).await;
+    let stop = apply(
+        Phase::Stop,
+        vec![item("old", Action::Delete, Some("c-old"))],
+        vec![new],
+    );
+    assert_eq!(put_desired(&conn, &stop).await, StatusCode::ACCEPTED);
+    let last = steps_until(&mut evs, |s| s.name == n("old")).await.pop();
+    assert_eq!(last.unwrap().outcome, StepOutcome::Stopped);
+    done(r);
+}
+
+/// The control saw the target ready on another machine: nothing here is asked.
+#[tokio::test]
+async fn a_moves_source_stops_though_something_else_here_is_dead() {
+    let fake = FakeHost::default();
+    let dead = dep("dead", 8300, false);
+    fake.add(running(&dead, "c-dead", "fleet-a"));
+    fake.add(running(&dep("moved", 8302, false), "c-moved", "fleet-a"));
+    let (r, c, me) = rig("apply-moved", fake, true, |_| {}).await;
+    r.probe.up.store(false, Ordering::SeqCst);
+    let (conn, mut evs) = connect(c.as_ref().unwrap(), &me).await;
+    let mut moved = item("moved", Action::Move, Some("c-moved"));
+    moved.host = HostName::try_new("node2").unwrap();
+    moved.from = Some(dep("moved", 8302, false).placement);
+    let a = apply(Phase::Stop, vec![moved], vec![dead]);
+    assert_eq!(put_desired(&conn, &a).await, StatusCode::ACCEPTED);
+    let last = steps_until(&mut evs, |s| s.name == n("moved")).await.pop();
+    assert_eq!(last.unwrap().outcome, StepOutcome::Stopped);
+    done(r);
+}
+
+/// What the node keeps has just crashed: the wait before a stop must not keep it from coming back.
+#[tokio::test]
+async fn a_crash_is_repaired_while_a_stop_waits() {
+    let fake = FakeHost::default();
+    let new = dep("new", 8300, false);
+    fake.add(running(&new, "c-new", "fleet-a"));
+    fake.add(running(&dep("old", 8301, false), "c-old", "fleet-a"));
+    let (r, c, me) = rig("apply-crash", fake, true, |dir| {
+        write_desired(dir, vec![dep("new", 8300, false), dep("old", 8301, false)])
+    })
+    .await;
+    let (conn, mut evs) = connect(c.as_ref().unwrap(), &me).await;
+    beat_where(&mut evs, |hb| {
+        matches!(state_of(hb, "new"), Some((State::Ready, _)))
+    })
+    .await;
+    // it stops answering, the stop begins to wait, and only then its container dies
+    r.probe.up.store(false, Ordering::SeqCst);
+    let stop = apply(
+        Phase::Stop,
+        vec![item("old", Action::Delete, Some("c-old"))],
+        vec![new],
+    );
+    assert_eq!(put_desired(&conn, &stop).await, StatusCode::ACCEPTED);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    r.fake
+        .set_state("c-new", ContainerState::Exited { code: 1 });
+    r.probe.up.store(true, Ordering::SeqCst);
+    let last = steps_until(&mut evs, |s| s.name == n("old"))
+        .await
+        .pop()
+        .unwrap();
+    assert_eq!(last.outcome, StepOutcome::Stopped, "{:?}", r.fake.calls());
+    let calls = r.fake.calls();
+    let at = |w: &str| {
+        calls
+            .iter()
+            .position(|c| c == w)
+            .unwrap_or_else(|| panic!("{w}: {calls:?}"))
+    };
+    assert!(
+        at("start archaic-deploy-new") < at("stop c-old"),
+        "{calls:?}"
+    );
     done(r);
 }
 

@@ -99,6 +99,7 @@ fn opts() -> ApplyOpts {
     ApplyOpts {
         allow_moves: false,
         force_leases: false,
+        proceed_without: Default::default(),
         wait: Duration::from_secs(5),
         poll: Duration::from_millis(1),
     }
@@ -200,4 +201,228 @@ fn check_fresh_names_which_hash_changed() {
         check_fresh(&a, &b).unwrap_err(),
         "plan is stale: live state changed"
     );
+}
+
+/// A move arrives on this machine: its source stops elsewhere, by somebody else, so nothing here waits for what is kept.
+#[tokio::test]
+async fn a_start_does_not_wait_for_what_is_kept_when_it_stops_nothing() {
+    let r = rig();
+    let d = r.p.deployments[0].clone();
+    let mut other = d.clone();
+    other.name = DeploymentName::try_new("dead-0").unwrap();
+    other.placement.port = Port::try_new(8301).unwrap();
+    let mut file = r.file.clone();
+    file.deployments.push(other);
+    let mut from = d.placement.clone();
+    from.host = HostName::try_new("elsewhere").unwrap();
+    let plan = Plan {
+        fleet: F.into(),
+        items: vec![PlanItem {
+            name: d.name.clone(),
+            action: Action::Move,
+            host: d.placement.host.clone(),
+            from: Some(from),
+            to: Some(d.placement.clone()),
+            container: None,
+            leases: Some(0),
+            reason: String::new(),
+        }],
+        budgets: vec![],
+        foreign: vec![],
+        warnings: vec![],
+        derived_hash: String::new(),
+        live_hash: String::new(),
+    };
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let o = ApplyOpts {
+        allow_moves: true,
+        wait: Duration::from_secs(1),
+        ..opts()
+    };
+    let none = || -> BoxFuture<'static, Result<BTreeMap<DeploymentName, u32>, String>> {
+        Box::pin(async { Ok(BTreeMap::new()) })
+    };
+    let s = apply_items(&plan, &file, &[], &r.hosts, r.probe.clone(), &o, &none, &tx).await;
+    assert!(s.unwrap().ready);
+}
+
+/// Two moves and a deletion. Both new containers got ready, and one dies before its source is stopped.
+#[tokio::test]
+async fn of_two_moves_only_the_one_whose_target_still_lives_stops_its_source() {
+    for on_demand in [false, true] {
+        let mut r = rig();
+        let a = r.p.deployments[0].clone();
+        let mut b = a.clone();
+        b.name = DeploymentName::try_new("b-0").unwrap();
+        b.placement.port = Port::try_new(8301).unwrap();
+        if on_demand {
+            b.policy.kind = PolicyKind::OnDemand;
+        }
+        r.probe.set(
+            "http://10.0.0.5:8301",
+            r.probe.probe(&a.placement.url(), a.service).await,
+        );
+        // each half of the card
+        r.file.deployments = vec![a.clone(), b.clone()];
+        let source = Arc::new(FakeHost::new());
+        let elsewhere = HostName::try_new("gpu2").unwrap();
+        r.hosts.insert(elsewhere.clone(), source.clone());
+        let mut live = Vec::new();
+        let mut items = Vec::new();
+        for d in [&a, &b] {
+            source.run_outside(&format!("src-{}", d.name), d);
+            let mut from = d.placement.clone();
+            from.host = elsewhere.clone();
+            let id = ContainerId(format!("src-{}", d.name));
+            live.push(Live {
+                id: id.clone(),
+                host: elsewhere.clone(),
+                deployment: d.name.clone(),
+                ..live_of(&r.p).remove(0)
+            });
+            items.push(PlanItem {
+                name: d.name.clone(),
+                action: Action::Move,
+                host: d.placement.host.clone(),
+                from: Some(from),
+                to: Some(d.placement.clone()),
+                container: Some(id),
+                leases: Some(0),
+                reason: String::new(),
+            });
+        }
+        let old = DeploymentName::try_new("old-0").unwrap();
+        live.push(Live {
+            id: ContainerId("c-old".into()),
+            deployment: old.clone(),
+            ..live_of(&r.p).remove(0)
+        });
+        items.push(PlanItem {
+            name: old,
+            action: Action::Delete,
+            host: a.placement.host.clone(),
+            from: None,
+            to: None,
+            container: Some(ContainerId("c-old".into())),
+            leases: Some(0),
+            reason: String::new(),
+        });
+        let plan = Plan {
+            fleet: F.into(),
+            items,
+            budgets: vec![],
+            foreign: vec![],
+            warnings: vec![],
+            derived_hash: String::new(),
+            live_hash: String::new(),
+        };
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let o = ApplyOpts {
+            allow_moves: true,
+            wait: Duration::from_secs(1),
+            ..opts()
+        };
+        // asked for after every start was ready and before anything is stopped
+        let target = r.host.clone();
+        let dies = move || -> BoxFuture<'static, Result<BTreeMap<DeploymentName, u32>, String>> {
+            target.set_container_state("c-b-0", ContainerState::Exited { code: 1 });
+            Box::pin(async { Ok(BTreeMap::new()) })
+        };
+        let res = apply_items(
+            &plan,
+            &r.file,
+            &live,
+            &r.hosts,
+            r.probe.clone(),
+            &o,
+            &dies,
+            &tx,
+        )
+        .await;
+        let e = res.err().expect("not a success");
+        assert!(e.contains("b-0 (its container exited with code 1)"), "{e}");
+        assert_eq!(
+            source.calls(),
+            [format!("stop src-{}", a.name)],
+            "{on_demand}: {e}"
+        );
+        assert!(
+            !r.host.calls().iter().any(|c| c.starts_with("stop")),
+            "{:?}",
+            r.host.calls()
+        );
+    }
+}
+
+/// An on-demand service that crashed some time ago lies there until somebody needs it. No apply starts one under a new name, so it
+/// can take over from what is deleted only when that has its own name.
+#[tokio::test]
+async fn a_dead_on_demand_service_holds_up_only_what_has_its_name() {
+    let r = rig();
+    let always = r.p.deployments[0].clone();
+    let mut lazy = always.clone();
+    lazy.name = DeploymentName::try_new("lazy-0").unwrap();
+    lazy.placement.port = Port::try_new(8301).unwrap();
+    lazy.policy.kind = PolicyKind::OnDemand;
+    let file = DeploymentsFile {
+        deployments: vec![always.clone(), lazy.clone()],
+        ..r.file.clone()
+    };
+    for (gone, stops) in [("old-0", true), ("lazy-0", false)] {
+        r.host.run_outside("c-always", &always);
+        r.host.run_outside("c-lazy", &lazy);
+        for id in ["c-always", "c-lazy"] {
+            r.host.set_container_label(id, LABEL_FLEET, F);
+        }
+        r.host
+            .set_container_state("c-lazy", ContainerState::Exited { code: 1 });
+        let mut live = live_of(&r.p).remove(0);
+        live.deployment = DeploymentName::try_new(gone).unwrap();
+        live.id = ContainerId("c-gone".into());
+        let plan = Plan {
+            fleet: F.into(),
+            items: vec![PlanItem {
+                name: live.deployment.clone(),
+                action: Action::Delete,
+                host: live.host.clone(),
+                from: None,
+                to: None,
+                container: Some(live.id.clone()),
+                leases: Some(0),
+                reason: String::new(),
+            }],
+            budgets: vec![],
+            foreign: vec![],
+            warnings: vec![],
+            derived_hash: String::new(),
+            live_hash: String::new(),
+        };
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let o = ApplyOpts {
+            wait: Duration::from_secs(1),
+            ..opts()
+        };
+        let none = || -> BoxFuture<'static, Result<BTreeMap<DeploymentName, u32>, String>> {
+            Box::pin(async { Ok(BTreeMap::new()) })
+        };
+        let before = r.host.calls().len();
+        let res = apply_items(
+            &plan,
+            &file,
+            &[live],
+            &r.hosts,
+            r.probe.clone(),
+            &o,
+            &none,
+            &tx,
+        )
+        .await;
+        assert_eq!(res.is_ok(), stops, "{gone}: {:?}", res.err());
+        let calls = r.host.calls()[before..].to_vec();
+        assert_eq!(
+            calls.contains(&"stop c-gone".into()),
+            stops,
+            "{gone}: {calls:?}"
+        );
+    }
 }

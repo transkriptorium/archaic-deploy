@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use archaic_deploy_catalogue::{Account, Image, RegistryCfg, RegistryError};
 use archaic_deploy_core::Described;
 use serde_json::json;
-use support::{Fake, description, digest, registry};
+use support::{All, Fake, description, digest, registry};
 
 fn cfg(f: &Fake, repositories: &[&str]) -> RegistryCfg {
     RegistryCfg {
@@ -42,7 +42,7 @@ async fn an_image_with_what_it_says_and_without() {
         &f,
         &["archaic/lines", "archaic/other", "archaic/broken"],
     ))
-    .read()
+    .all()
     .await
     .unwrap();
     assert!(l.problems.is_empty(), "{:?}", l.problems);
@@ -68,7 +68,7 @@ async fn every_page_of_the_list_is_read() {
     for n in 0..5 {
         f.image("archaic/r0", &format!("t{n}"), &[("n", &n.to_string())]);
     }
-    let l = registry(cfg(&f, &["archaic/r0"])).read().await.unwrap();
+    let l = registry(cfg(&f, &["archaic/r0"])).all().await.unwrap();
     assert_eq!(l.images.len(), 5);
     assert_eq!(f.asked("/tags/list"), 3);
     assert!(l.problems.is_empty(), "{:?}", l.problems);
@@ -80,7 +80,7 @@ async fn one_digest_under_three_tags_is_one_image() {
     for t in ["0.2.0", "latest", "stable"] {
         f.image("archaic/lines", t, &[]);
     }
-    let l = registry(cfg(&f, &["archaic/lines"])).read().await.unwrap();
+    let l = registry(cfg(&f, &["archaic/lines"])).all().await.unwrap();
     assert_eq!(names(&l.images), ["archaic/lines:0.2.0,latest,stable"]);
 }
 
@@ -94,7 +94,7 @@ async fn a_broken_tag_does_not_hide_the_others() {
             .push(("archaic/lines".into(), "gone".into()))
     });
     let l = registry(cfg(&f, &["archaic/lines", "archaic/none"]))
-        .read()
+        .all()
         .await
         .unwrap();
     assert_eq!(names(&l.images), ["archaic/lines:good"]);
@@ -115,16 +115,16 @@ async fn a_description_is_read_once_per_digest() {
     f.image("archaic/lines", "1", &[("a", "1")]);
     f.image("archaic/lines", "2", &[("a", "2")]);
     let r = registry(cfg(&f, &["archaic/lines"]));
-    r.read().await.unwrap();
+    r.all().await.unwrap();
     let blobs = f.asked("/blobs/");
     assert_eq!(blobs, 2);
     f.image("archaic/lines", "3", &[("a", "3")]);
-    let l = r.read().await.unwrap();
+    let l = r.all().await.unwrap();
     assert_eq!(l.images.len(), 3);
     assert_eq!(f.asked("/blobs/"), 3, "only the new one");
     // a tag that moved is seen: tags are asked each time
     f.image("archaic/lines", "1", &[("a", "4")]);
-    let l = r.read().await.unwrap();
+    let l = r.all().await.unwrap();
     let one = l.images.iter().find(|i| i.tags == ["1"]).unwrap();
     assert_eq!(one.digest, f.digest_of("archaic/lines", "1"));
 }
@@ -148,7 +148,7 @@ async fn an_index_is_pinned_by_its_own_digest() {
         "manifests": [entry(&arm, "linux", "arm64"), entry(&arm, "unknown", "unknown"), entry(&amd, "linux", "amd64")]});
     let index = serde_json::to_vec(&index).unwrap();
     f.manifest("archaic/lines", "1", index.clone());
-    let l = registry(cfg(&f, &["archaic/lines"])).read().await.unwrap();
+    let l = registry(cfg(&f, &["archaic/lines"])).all().await.unwrap();
     assert_eq!(l.images.len(), 1, "{:?}", l.problems);
     assert_eq!(l.images[0].digest, digest(&index));
     // what the description was read from
@@ -165,7 +165,7 @@ async fn too_many_tags_are_counted_not_hidden() {
     }
     let mut c = cfg(&f, &["archaic/lines"]);
     c.max_tags = 5;
-    let l = registry(c).read().await.unwrap();
+    let l = registry(c).all().await.unwrap();
     assert_eq!(l.images.len(), 5);
     assert_eq!(l.problems.len(), 1);
     assert!(l.problems[0].why.contains("2 of 7"), "{:?}", l.problems);
@@ -177,14 +177,14 @@ async fn a_password_is_asked_for_and_given() {
     f.set(|s| s.basic = Some(("reader".into(), "s3cret-word".into())));
     f.image("archaic/lines", "1", &[]);
     let mut c = cfg(&f, &["archaic/lines"]);
-    match registry(c.clone()).read().await {
+    match registry(c.clone()).all().await {
         Err(RegistryError::Refused) => {}
         r => panic!("{r:?}"),
     }
     c.account = Some(Account::new("reader", "s3cret-word"));
     assert!(!format!("{c:?}").contains("s3cret-word"));
     let before = f.asked("");
-    assert_eq!(registry(c).read().await.unwrap().images.len(), 1);
+    assert_eq!(registry(c).all().await.unwrap().images.len(), 1);
     // the tags twice, as the first time nobody asked for a password; then digest, manifest, config
     assert_eq!(f.asked("") - before, 5);
 }
@@ -196,7 +196,7 @@ async fn a_token_is_fetched_from_the_registry_itself() {
     f.image("archaic/lines", "1", &[]);
     let mut c = cfg(&f, &["archaic/lines"]);
     c.account = Some(Account::new("reader", "s3cret-word"));
-    let l = registry(c).read().await.unwrap();
+    let l = registry(c).all().await.unwrap();
     assert_eq!(l.images.len(), 1, "{:?}", l.problems);
     assert!(f.asked("/token") > 0);
     // what an account that may only pull is allowed
@@ -211,7 +211,7 @@ async fn credentials_go_to_no_other_host() {
     f.image("archaic/lines", "1", &[]);
     let mut c = cfg(&f, &["archaic/lines"]);
     c.account = Some(Account::new("reader", "s3cret-word"));
-    let e = registry(c).read().await.unwrap_err();
+    let e = registry(c).all().await.unwrap_err();
     assert_eq!(other.asked(""), 0, "nothing was sent there");
     assert!(!e.to_string().contains("s3cret-word"), "{e}");
 }
@@ -223,13 +223,13 @@ async fn one_closed_repository_does_not_hide_the_others() {
     f.image("archaic/lines", "1", &[]);
     f.image("archaic/secret", "1", &[]);
     let l = registry(cfg(&f, &["archaic/lines", "archaic/secret"]))
-        .read()
+        .all()
         .await
         .unwrap();
     assert_eq!(names(&l.images), ["archaic/lines:1"]);
     assert_eq!(l.problems[0].what, "archaic/secret");
     // when nothing at all may be read it is the account
-    let l = registry(cfg(&f, &["archaic/secret"])).read().await;
+    let l = registry(cfg(&f, &["archaic/secret"])).all().await;
     assert!(matches!(l, Err(RegistryError::Refused)), "{l:?}");
 }
 
@@ -239,7 +239,7 @@ async fn a_registry_in_trouble_is_an_error_not_a_shorter_list() {
         let f = Fake::start().await;
         f.image("archaic/lines", "1", &[]);
         f.set(|s| s.manifest_status = status);
-        let l = registry(cfg(&f, &["archaic/lines"])).read().await;
+        let l = registry(cfg(&f, &["archaic/lines"])).all().await;
         assert!(matches!(l, Err(RegistryError::Other(_))), "{status}: {l:?}");
     }
 }
@@ -256,7 +256,7 @@ async fn the_next_page_and_a_redirect_lead_to_no_other_host() {
         });
         let mut c = cfg(&f, &["archaic/lines"]);
         c.account = Some(Account::new("reader", "s3cret-word"));
-        let l = registry(c).read().await.unwrap();
+        let l = registry(c).all().await.unwrap();
         assert!(l.images.is_empty(), "{way}");
         assert!(l.problems[0].why.contains("another host"), "{way}: {l:?}");
         assert_eq!(other.asked(""), 0, "{way}");
@@ -268,7 +268,7 @@ async fn pages_without_end_do_end() {
     let f = Fake::start().await;
     f.image("archaic/lines", "1", &[]);
     f.set(|s| s.next_page = Some("/v2/archaic/lines/tags/list?n=1".into()));
-    let l = registry(cfg(&f, &["archaic/lines"])).read().await.unwrap();
+    let l = registry(cfg(&f, &["archaic/lines"])).all().await.unwrap();
     assert!(l.problems[0].why.contains("pages"), "{l:?}");
 }
 
@@ -278,10 +278,10 @@ async fn a_token_that_has_run_out_is_fetched_again() {
     f.set(|s| s.token_realm = Some(format!("http://{}/token", f.host())));
     f.image("archaic/lines", "1", &[]);
     let r = registry(cfg(&f, &["archaic/lines"]));
-    r.read().await.unwrap();
+    r.all().await.unwrap();
     assert_eq!(f.asked("/token"), 1, "one for the repository");
     f.set(|s| s.token = 1);
-    assert_eq!(r.read().await.unwrap().images.len(), 1);
+    assert_eq!(r.all().await.unwrap().images.len(), 1);
     assert_eq!(f.asked("/token"), 2);
 }
 
@@ -294,7 +294,7 @@ async fn an_image_of_wrong_content_is_not_believed() {
         &[(support::LABEL, &description("lines"))],
     );
     f.set(|s| s.spoil_blobs = true);
-    let l = registry(cfg(&f, &["archaic/lines"])).read().await.unwrap();
+    let l = registry(cfg(&f, &["archaic/lines"])).all().await.unwrap();
     assert!(l.images.is_empty());
     assert_eq!(l.problems.len(), 1);
 }
@@ -304,7 +304,7 @@ async fn a_config_beyond_all_measure_is_not_read() {
     let f = Fake::start().await;
     f.image("archaic/lines", "1", &[("fat", &"x".repeat(5 << 20))]);
     f.image("archaic/lines", "2", &[]);
-    let l = registry(cfg(&f, &["archaic/lines"])).read().await.unwrap();
+    let l = registry(cfg(&f, &["archaic/lines"])).all().await.unwrap();
     assert_eq!(names(&l.images), ["archaic/lines:2"]);
     assert!(l.problems[0].why.contains("too big"), "{:?}", l.problems);
 }
@@ -317,7 +317,7 @@ async fn a_silent_registry_ends_in_time() {
     c.timeout = Duration::from_millis(300);
     let t = Instant::now();
     assert!(matches!(
-        registry(c).read().await,
+        registry(c).all().await,
         Err(RegistryError::Silent)
     ));
     assert!(t.elapsed() < Duration::from_secs(5));
@@ -331,7 +331,7 @@ async fn a_registry_that_is_gone_is_an_error_not_an_empty_list() {
         repositories: vec!["archaic/lines".into()],
         ..Default::default()
     };
-    assert!(registry(c).read().await.is_err());
+    assert!(registry(c).all().await.is_err());
 }
 
 #[test]

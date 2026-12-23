@@ -399,7 +399,7 @@ async fn the_files_of_another_run_are_not_this_versions() {
         s.files.insert(format!("{other}/model/x"), b"x".to_vec());
         s.versions = vec![
             version("1", &format!("runs:/{other}/model"), RUN),
-            // one that names no run of its own has the one of its source
+            // nor may one that names no run of its own claim any
             version("2", &format!("runs:/{RUN}/model"), ""),
         ];
     });
@@ -409,7 +409,10 @@ async fn the_files_of_another_run_are_not_this_versions() {
         m.files(&l.models[1]).await,
         Err(SourceError::Unusable(_))
     ));
-    assert_eq!(m.files(&l.models[0]).await.unwrap().len(), 2);
+    assert!(matches!(
+        m.files(&l.models[0]).await,
+        Err(SourceError::Unusable(_))
+    ));
     assert!(!f.asked().iter().any(|a| a.contains(other)));
 }
 
@@ -439,4 +442,104 @@ async fn a_version_that_is_not_ready_is_marked_and_latest_passes_it_over() {
         (l.models[0].ready, l.models[0].facts.size_bytes),
         (true, Some(9100))
     );
+}
+
+#[tokio::test]
+async fn a_size_nobody_knew_is_asked_for_again() {
+    let f = Fake::start().await;
+    let file = f.taken(&format!("{LOGGED}/model.pt"));
+    let more = f.taken(&format!("{LOGGED}/sub/config.json"));
+    let m = mlflow(&f);
+    let l = m.list().await.unwrap();
+    assert_eq!(l.models[0].facts.size_bytes, None);
+    f.set(|s| {
+        s.files.insert(format!("{LOGGED}/model.pt"), file);
+        s.files.insert(format!("{LOGGED}/sub/config.json"), more);
+    });
+    let l = m.list().await.unwrap();
+    assert_eq!(l.models[0].facts.size_bytes, Some(9002));
+}
+
+#[tokio::test]
+async fn a_version_made_anew_is_another_one() {
+    let f = Fake::start().await;
+    let m = mlflow(&f);
+    m.list().await.unwrap();
+    // deleted and registered again from the same run, whose measures and files have changed
+    f.set(|s| {
+        s.versions[1]["creation_timestamp"] = json!(1798047999000u64);
+        s.metrics = json!([{"key": "val_cer", "value": 0.01}]);
+        s.files.insert(format!("{RUN}/model/more"), vec![0; 98]);
+    });
+    let l = m.list().await.unwrap();
+    assert_eq!(l.models[1].version, "1");
+    assert_eq!(l.models[1].measures[0].value, 0.01);
+    assert_eq!(l.models[1].facts.size_bytes, Some(9100));
+}
+
+/// Each of the slow ones costs its whole time, and there are more of them than the time allows.
+#[tokio::test]
+async fn versions_that_fail_do_not_keep_the_others_from_being_looked_at() {
+    let f = Fake::start().await;
+    f.set(|s| {
+        s.versions = (1..=60)
+            .map(|n| {
+                let run = if n > 30 {
+                    "0".repeat(32)
+                } else {
+                    RUN.to_string()
+                };
+                version(&n.to_string(), &format!("runs:/{run}/model"), &run)
+            })
+            .collect();
+        // the newest come first, and these never answer well
+        s.versions.reverse();
+        s.sick = vec!["0".repeat(32)];
+        s.slow_runs = Duration::from_millis(100);
+    });
+    let mut c = cfg(&f);
+    c.timeout = Duration::from_millis(250);
+    let m = Mlflow::new(c).unwrap();
+    // each time eight are cut off in the middle; asked in the old order the slow ones came first for ever
+    for _ in 0..20 {
+        let l = m.list().await.unwrap();
+        if l.models
+            .iter()
+            .filter(|m| m.facts.size_bytes.is_some())
+            .count()
+            == 30
+        {
+            return;
+        }
+    }
+    panic!("the good ones were never all looked at");
+}
+
+#[tokio::test]
+async fn a_long_list_with_long_descriptions_is_read() {
+    let f = Fake::start().await;
+    f.set(|s| {
+        s.versions = vec![];
+        s.models = (0..1500)
+            .map(|n| json!({"name": format!("m{n}"), "description": "x".repeat(8000)}))
+            .collect();
+    });
+    let l = mlflow(&f).list().await.unwrap();
+    assert!(l.problems.is_empty(), "{:?}", l.problems);
+}
+
+/// Its files are in a store that MLflow only names: no later reading will know more.
+#[tokio::test]
+async fn files_outside_of_mlflow_are_not_asked_about_again() {
+    let f = Fake::start().await;
+    f.set(|s| s.versions = vec![version("1", "s3://bucket.example/m", RUN)]);
+    let m = mlflow(&f);
+    let l = m.list().await.unwrap();
+    assert_eq!(l.models[0].facts.size_bytes, None);
+    assert_eq!(l.models[0].measures.len(), 1);
+    let before = f.asked().len();
+    let l = m.list().await.unwrap();
+    // the two lists
+    assert_eq!(f.asked().len() - before, 2);
+    assert_eq!(l.models[0].measures.len(), 1);
 }
