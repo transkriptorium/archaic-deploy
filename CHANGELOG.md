@@ -6,6 +6,10 @@
 - New: a service's image can say what it is, in one label, `archaic-deploy.service` (`ServiceDescription`, `describe_labels`): name and version, ports, health address, memory with and without a card, which models it serves and how it is told which one, its settings. Nothing deploys by it yet.
 - New crate `archaic-deploy-catalogue`: `Registry::read` lists the images of the repositories named in its settings with tags, digest, age, size and what each says about itself. It reads only, with an account that may pull. No new outside package.
 
+### Models
+
+- New: models behind one interface, `ModelSource` (list, resolve a version or an alias, files, read from an offset), for MLflow and for a folder with `SHA256SUMS`. `fits` says whether a service can serve a model and names each reason; a fact that nobody states is a reason. `digest_of` pins a model by all its files. `OurFacts` adds facts from a file of ours where the model has no tag.
+
 ### apply
 
 - **A second `apply` no longer stops the old service before its successor is ready.** After an apply that gave up waiting, the next one took the containers that were still loading for unchanged, waited for nothing, stopped what they replace and ended with 0. Now everything that stays must run and answer before anything is deleted, on a node too; a move's source goes when its own target runs and answers. An apply that stops nothing doesn't wait for what it keeps. Nothing is deleted either when something was skipped (`--allow-moves`, leases), as that may be the successor. `--proceed-without <name>` goes past one that is kept or was skipped; the output names it. An apply without changes says what does not answer. A dead on-demand service holds up only the container of its own name. While a node waits before a stop, crashes are repaired and services can be woken. `ApplyOpts` and `NodeApply` have the new field `proceed_without`; a node of before is only sent it when it is used.
