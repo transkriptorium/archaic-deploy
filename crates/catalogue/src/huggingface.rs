@@ -2,17 +2,19 @@
 //! no catalogue of ours. A commit does not change, so each is asked for once.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use archaic_deploy_core::{
-    Fact, ModelFacts, ModelFile, ModelVersion, Said, VersionAsk, check_model_path, clean,
+    Fact, ModelFacts, ModelFile, ModelVersion, OwnCode, Said, VersionAsk, check_model_path, clean,
 };
 use async_trait::async_trait;
-use futures_util::stream;
+use aws_lc_rs::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY};
+use futures_util::{StreamExt, stream};
 use reqwest::StatusCode;
 use reqwest::header::{HeaderMap, LINK, LOCATION, RANGE};
 use serde_json::Value;
+use tokio::time::Instant;
 use url::Url;
 
 use crate::{
@@ -31,7 +33,54 @@ pub struct HfModel {
     pub name: String,
     /// All 40 digits: a branch or a tag can move.
     pub commit: String,
+    /// Which of its formats, when it has several: one of `FORMATS`. Without it the first of them that is there.
+    pub format: Option<String>,
+    /// Hand over the code it brings, too. It runs where the model is loaded.
+    pub code: bool,
 }
+
+impl HfModel {
+    pub fn new(name: impl Into<String>, commit: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            commit: commit.into(),
+            format: None,
+            code: false,
+        }
+    }
+}
+
+/// Formats by the ends of their weights' names, those that run no code when they are loaded first.
+pub const FORMATS: [(&str, &[&str]); 5] = [
+    ("safetensors", &[".safetensors"]),
+    ("gguf", &[".gguf"]),
+    ("onnx", &[".onnx", ".onnx_data", ".onnx.data"]),
+    ("paddle", &[".pdiparams", ".pdmodel"]),
+    ("torch", &[".bin", ".pt", ".pth"]),
+];
+/// Pickles of a training and weights of others that are called like torch's.
+const NO_WEIGHTS: [&str; 8] = [
+    "training_args",
+    "optimizer",
+    "scheduler",
+    "scaler",
+    "rng_state",
+    "random_states",
+    "openvino_",
+    "sampler",
+];
+/// What comes along with any format: settings, words and texts, which nothing runs.
+const BESIDE: [&str; 9] = [
+    ".json",
+    ".txt",
+    ".md",
+    ".yaml",
+    ".yml",
+    ".model",
+    ".jinja",
+    ".tiktoken",
+    ".vocab",
+];
 
 #[derive(Debug, Clone)]
 pub struct HfCfg {
@@ -73,7 +122,16 @@ type R<T> = Result<T, SourceError>;
 pub struct HuggingFace {
     http: reqwest::Client,
     cfg: HfCfg,
-    known: Mutex<HashMap<HfModel, (ModelVersion, Vec<ModelFile>)>>,
+    known: Mutex<HashMap<HfModel, Arc<Known>>>,
+    /// The Hub asked for fewer questions: none before then.
+    quiet_until: Mutex<Option<Instant>>,
+}
+
+struct Known {
+    v: ModelVersion,
+    files: Vec<ModelFile>,
+    /// Git's own sum of a small file, by its path.
+    git: HashMap<String, String>,
 }
 
 fn is_name(n: &str) -> bool {
@@ -94,19 +152,38 @@ fn other<T>(w: impl Into<String>) -> R<T> {
     Err(SourceError::Other(w.into()))
 }
 
-/// What the weights are, by the best of them that is there.
-fn format_of(files: &[ModelFile]) -> Option<&'static str> {
-    [
-        (".safetensors", "safetensors"),
-        (".gguf", "gguf"),
-        (".bin", "torch"),
-        (".pt", "torch"),
-        (".pth", "torch"),
-        (".onnx", "onnx"),
-    ]
-    .into_iter()
-    .find(|(end, _)| files.iter().any(|f| f.path.ends_with(end)))
-    .map(|(_, format)| format)
+fn is_weight_of(format: &str, path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let ends = |e: &[&str]| e.iter().any(|e| name.ends_with(e));
+    FORMATS.iter().any(|(f, e)| *f == format && ends(e))
+        && (format != "torch" || !NO_WEIGHTS.iter().any(|n| name.starts_with(n)))
+}
+
+/// What the weights are: what the settings say, else the best of them that is there.
+fn format_of(m: &HfModel, files: &[ModelFile]) -> Option<&'static str> {
+    let all = FORMATS.iter().map(|(f, _)| *f);
+    let mut asked = all.filter(|f| m.format.as_ref().is_none_or(|w| w == f));
+    asked.find(|f| files.iter().any(|x| is_weight_of(f, &x.path)))
+}
+
+fn is_code(path: &str) -> bool {
+    path.ends_with(".py")
+}
+
+/// Whether a file is handed over: the weights of that format and what describes them. Code only when the settings allow it.
+fn comes_along(m: &HfModel, format: &str, path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let text = ["LICENSE", "LICENCE", "NOTICE"];
+    is_weight_of(format, path)
+        || BESIDE.iter().any(|e| name.ends_with(e))
+        || text.contains(&name)
+        || m.code && is_code(path)
+}
+
+const ASKS: &str = "its authors ask that their terms are accepted first, on the Hub, by the account whose token the settings name";
+
+fn says_gated(h: &HeaderMap) -> bool {
+    h.get("x-error-code").is_some_and(|v| v == "GatedRepo")
 }
 
 /// A text, or several.
@@ -132,6 +209,33 @@ fn licence_of(card: &Value) -> Option<String> {
     }
 }
 
+/// Ends in an error when what came is not what git's sum says. It is no protection against somebody who means it, only against a
+/// Hub or a cache that gives another file.
+fn as_git_has_it(s: ByteStream, f: &ModelFile, oid: String) -> ByteStream {
+    let mut sum = Context::new(&SHA1_FOR_LEGACY_USE_ONLY);
+    sum.update(format!("blob {}\0", f.size).as_bytes());
+    let path = f.path.clone();
+    let checked = stream::unfold((s, Some(sum)), move |(mut s, mut sum)| {
+        let (path, oid) = (path.clone(), oid.clone());
+        async move {
+            match s.next().await {
+                Some(Ok(b)) => {
+                    sum.as_mut()?.update(&b);
+                    Some((Ok(b), (s, sum)))
+                }
+                Some(Err(e)) => Some((Err(e), (s, None))),
+                None => {
+                    let is = sum.take()?.finish();
+                    let is: String = is.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+                    let wrong = format!("{path}: not the file of that commit");
+                    (is != oid).then(|| (Err(SourceError::Other(wrong)), (s, None)))
+                }
+            }
+        }
+    });
+    Box::pin(checked)
+}
+
 impl HuggingFace {
     pub fn new(cfg: HfCfg) -> R<Self> {
         let no = |w: String| Err(SourceError::Settings(w));
@@ -140,7 +244,7 @@ impl HuggingFace {
         }
         let mut seen = HashSet::new();
         for m in &cfg.models {
-            let HfModel { name, commit } = m;
+            let HfModel { name, commit, .. } = m;
             if !is_name(name) {
                 return no(format!("{name}: a model is `organisation/name`"));
             }
@@ -149,7 +253,14 @@ impl HuggingFace {
                     "{name}: a commit is its 40 digits; a branch or a tag can move"
                 ));
             }
-            if !seen.insert(m) {
+            if let Some(f) = m
+                .format
+                .as_ref()
+                .filter(|f| !FORMATS.iter().any(|(k, _)| k == f))
+            {
+                return no(format!("{name}: {f} is no format we know"));
+            }
+            if !seen.insert((name, commit)) {
                 return no(format!("{name} stands twice with the same commit"));
             }
         }
@@ -160,8 +271,12 @@ impl HuggingFace {
             .read_timeout(Duration::from_secs(30))
             .build()
             .map_err(|e| SourceError::Settings(e.to_string()))?;
-        let known = Mutex::default();
-        Ok(Self { http, cfg, known })
+        Ok(Self {
+            http,
+            cfg,
+            known: Mutex::default(),
+            quiet_until: Mutex::default(),
+        })
     }
 
     async fn in_time<T>(&self, f: impl Future<Output = R<T>> + Send) -> R<T> {
@@ -188,11 +303,70 @@ impl HuggingFace {
         u
     }
 
+    /// An error while the Hub wants quiet.
+    fn may_ask(&self) -> R<()> {
+        let until = *self
+            .quiet_until
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match until.map(|u| u.saturating_duration_since(Instant::now())) {
+            Some(d) if !d.is_zero() => other(format!(
+                "the Hub has had too many questions from here and wants none for {} s",
+                d.as_secs() + 1
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    fn too_many(&self, h: &HeaderMap) -> SourceError {
+        // `Retry-After: 30`, or its own `RateLimit: "api";r=0;t=30`
+        let text = |n: &str| h.get(n).and_then(|v| v.to_str().ok());
+        let own = |v: &str| {
+            v.split(';')
+                .find_map(|p| p.trim().strip_prefix("t=")?.parse().ok())
+        };
+        let secs = text("retry-after").and_then(|v| v.trim().parse().ok());
+        let secs = secs
+            .or_else(|| text("ratelimit").and_then(own))
+            .unwrap_or(60);
+        let until = Instant::now() + Duration::from_secs(secs.clamp(1, 3600));
+        *self
+            .quiet_until
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(until);
+        self.may_ask().err().unwrap_or(SourceError::Silent)
+    }
+
     async fn json(&self, url: Url) -> R<(HeaderMap, Value)> {
-        let r = self.get(url).timeout(Duration::from_secs(10)).send().await;
+        self.may_ask()?;
+        let r = self
+            .get(url.clone())
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await;
         let r = r.map_err(|e| SourceError::Other(http::text(e)))?;
         match r.status() {
             s if s.is_success() => {}
+            StatusCode::TOO_MANY_REQUESTS => return Err(self.too_many(r.headers())),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN if says_gated(r.headers()) => {
+                return Err(SourceError::Unusable(ASKS.into()));
+            }
+            // a wrong or expired token, or else every model would look gone
+            StatusCode::UNAUTHORIZED if self.cfg.token.is_some() => {
+                return Err(SourceError::Refused);
+            }
+            s if s.is_redirection() => {
+                let to = r.headers().get(LOCATION).and_then(|v| v.to_str().ok());
+                let to = to.and_then(|t| url.join(t).ok());
+                let name = to.as_ref().and_then(|t| {
+                    let (a, b) = t.path().strip_prefix("/api/models/")?.split_once('/')?;
+                    Some(format!("{a}/{}", b.split('/').next()?))
+                });
+                return Err(SourceError::NotThere(match name.filter(|n| is_name(n)) {
+                    Some(n) => format!("it is called {n} now: give it that name in the settings"),
+                    None => "the Hub sends us on for it".into(),
+                }));
+            }
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND => {
                 return Err(SourceError::NotThere(
                     "not there, or not open to this account".into(),
@@ -210,10 +384,10 @@ impl HuggingFace {
         Ok((head, v))
     }
 
-    async fn tree(&self, m: &HfModel) -> R<Vec<ModelFile>> {
+    async fn tree(&self, m: &HfModel) -> R<(Vec<ModelFile>, HashMap<String, String>)> {
         let mut url = self.at(&["api/models", &m.name, "tree", &m.commit]);
         url.set_query(Some("recursive=true"));
-        let mut files = Vec::new();
+        let (mut files, mut git) = (Vec::new(), HashMap::new());
         for _ in 0..MAX_PAGES {
             let (head, v) = self.json(url.clone()).await?;
             let odd = || SourceError::Unusable("the Hub lists something that is no file".into());
@@ -225,6 +399,9 @@ impl HuggingFace {
                 }
                 let path = e["path"].as_str().ok_or_else(odd)?;
                 check_model_path(path)?;
+                if let (true, Some(oid)) = (e["lfs"].is_null(), e["oid"].as_str()) {
+                    git.insert(path.into(), oid.into());
+                }
                 files.push(ModelFile {
                     path: path.into(),
                     size: e["size"].as_u64().ok_or_else(odd)?,
@@ -242,7 +419,7 @@ impl HuggingFace {
             let Some(next) = next.and_then(|n| url.join(n).ok()) else {
                 return match files.is_empty() {
                     true => Err(SourceError::Unusable("it has no files".into())),
-                    false => Ok(files),
+                    false => Ok((files, git)),
                 };
             };
             if next.origin() != self.cfg.url.origin() {
@@ -257,7 +434,7 @@ impl HuggingFace {
         )))
     }
 
-    async fn look(&self, m: &HfModel) -> R<(ModelVersion, Vec<ModelFile>)> {
+    async fn look(&self, m: &HfModel) -> R<Arc<Known>> {
         let known = |s: &Self| {
             let k = s.known.lock().unwrap_or_else(PoisonError::into_inner);
             k.get(m).cloned()
@@ -272,18 +449,32 @@ impl HuggingFace {
                 "the Hub answers for another commit".into(),
             ));
         }
-        let files = self.tree(m).await?;
+        let (all, git) = self.tree(m).await?;
+        let format = format_of(m, &all);
+        // `auto_map` names the code, which may even lie in another repository
+        let brings = all.iter().any(|f| is_code(&f.path)) || !card["config"]["auto_map"].is_null();
+        let own_code = match brings {
+            false => OwnCode::None,
+            true if m.code && all.iter().any(|f| is_code(&f.path)) => OwnCode::HandedOver,
+            true => OwnCode::LeftOut,
+        };
+        let comes = |f: &ModelFile| format.is_some_and(|x| comes_along(m, x, &f.path));
+        let files: Vec<ModelFile> = all.into_iter().filter(comes).collect();
         let fact = |v: Option<String>| v.and_then(|v| Fact::new(&v, Said::Card));
         let facts = ModelFacts {
             task: fact(texts(&card["pipeline_tag"])),
-            format: format_of(&files).and_then(|f| Fact::new(f, Said::Files)),
+            format: format.and_then(|f| Fact::new(f, Said::Files)),
             architecture: fact(
                 card["config"]["architectures"][0]
                     .as_str()
                     .map(str::to_owned),
             ),
             licence: fact(licence_of(&card)),
-            size_bytes: Some(files.iter().map(|f| f.size).fold(0, u64::saturating_add)),
+            size_bytes: format.map(|_| files.iter().map(|f| f.size).fold(0, u64::saturating_add)),
+            pickle: format.map(|f| f == "torch"),
+            own_code: Some(own_code),
+            // `false`, or `"auto"` and `"manual"` for how they give it
+            gated: Some(!matches!(card["gated"], Value::Null | Value::Bool(false))),
             ..Default::default()
         };
         let v = ModelVersion {
@@ -296,9 +487,10 @@ impl HuggingFace {
             measures: vec![],
             created: None,
         };
+        let new = Arc::new(Known { v, files, git });
         let mut k = self.known.lock().unwrap_or_else(PoisonError::into_inner);
-        k.insert(m.clone(), (v.clone(), files.clone()));
-        Ok((v, files))
+        k.insert(m.clone(), new.clone());
+        Ok(new)
     }
 
     fn named(&self, name: &str, commit: &str) -> R<&HfModel> {
@@ -315,6 +507,7 @@ impl HuggingFace {
 
     /// Follows the Hub to where it keeps a file, as far as the list of hosts goes.
     async fn fetch(&self, mut url: Url, from: u64) -> R<reqwest::Response> {
+        self.may_ask()?;
         for _ in 0..MAX_REDIRECTS {
             let r = self.get(url.clone());
             let r = match from {
@@ -323,6 +516,9 @@ impl HuggingFace {
             };
             let r = r.send().await;
             let r = r.map_err(|e| SourceError::Other(http::text(e)))?;
+            if r.status() == StatusCode::TOO_MANY_REQUESTS {
+                return Err(self.too_many(r.headers()));
+            }
             if !r.status().is_redirection() {
                 return Ok(r);
             }
@@ -355,7 +551,9 @@ impl ModelSource for HuggingFace {
         for m in &self.cfg.models {
             let r = tokio::time::timeout_at(deadline, self.look(m)).await;
             match r.unwrap_or(Err(SourceError::Silent)) {
-                Ok((v, _)) => models.push(v),
+                Ok(k) => models.push(k.v.clone()),
+                // it is the account and not the model
+                Err(SourceError::Refused) => return Err(SourceError::Refused),
                 Err(e) => {
                     problems.push(Problem {
                         what: m.name.clone(),
@@ -387,38 +585,52 @@ impl ModelSource for HuggingFace {
                 )));
             }
         };
-        self.in_time(async { Ok(self.look(m).await?.0) }).await
+        self.in_time(async { Ok(self.look(m).await?.v.clone()) })
+            .await
     }
 
     async fn files(&self, m: &ModelVersion) -> R<Vec<ModelFile>> {
         let m = self.named(&m.name, &m.version)?;
-        self.in_time(async { Ok(self.look(m).await?.1) }).await
+        let k = self.in_time(self.look(m)).await?;
+        match k.v.facts.format {
+            Some(_) => Ok(k.files.clone()),
+            None => Err(SourceError::Unusable(format!(
+                "{}: no weights in {}",
+                m.name,
+                m.format.as_deref().unwrap_or("a format we know")
+            ))),
+        }
     }
 
     async fn read(&self, m: &ModelVersion, f: &ModelFile, from: u64) -> R<ByteStream> {
         let m = self.named(&m.name, &m.version)?;
         check_model_path(&f.path)?;
+        let k = self.in_time(self.look(m)).await?;
+        if !k.files.iter().any(|x| x.path == f.path) {
+            return Err(SourceError::NotThere(format!("{} {}", m.name, f.path)));
+        }
         if from > 0 && from == f.size {
             // no server gives a part that is empty
             return Ok(Box::pin(stream::empty()));
         }
         let url = self.at(&[&m.name, "resolve", &m.commit, &f.path]);
         let r = self.in_time(self.fetch(url, from)).await?;
-        let code = r
-            .headers()
-            .get("x-error-code")
-            .and_then(|v| v.to_str().ok());
         match r.status() {
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => match code {
-                Some("GatedRepo") => Err(SourceError::Unusable(format!(
-                    "{}: its authors ask that their terms are accepted first, on the Hub, by the account whose token the settings name",
-                    m.name
-                ))),
-                _ => Err(SourceError::Refused),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => match says_gated(r.headers()) {
+                true => Err(SourceError::Unusable(format!("{}: {ASKS}", m.name))),
+                false => Err(SourceError::Refused),
             },
             StatusCode::NOT_FOUND => Err(SourceError::NotThere(format!("{} {}", m.name, f.path))),
             s if !s.is_success() => other(format!("the Hub answers {}", s.as_u16())),
-            _ => rest_of(r, f, from),
+            _ => {
+                let s = rest_of(r, f, from)?;
+                // a small file has no sha256 there, but git's own sum, of all of it
+                let git = k.git.get(&f.path).filter(|_| from == 0);
+                Ok(match git {
+                    Some(oid) => as_git_has_it(s, f, oid.clone()),
+                    None => s,
+                })
+            }
         }
     }
 }

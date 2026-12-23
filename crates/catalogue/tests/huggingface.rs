@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use archaic_deploy_catalogue::{HfCfg, HfModel, HuggingFace, ModelSource, SourceError, Token};
-use archaic_deploy_core::{Commercial, ModelFile, ModelVersion, Said, VersionAsk};
+use archaic_deploy_core::{Commercial, ModelFile, ModelVersion, OwnCode, Said, VersionAsk};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Request, State};
@@ -17,6 +17,9 @@ const NAME: &str = "org/reader-8b";
 const COMMIT: &str = "0c351dd01ed87e9c1b53cbc748cba10e6187ff3b";
 const SHA: &str = "083459756ab4f6e37a2ebbd0c9ab4cebbda7638d2015958dd2a7ac9047588f93";
 
+/// `printf '{"a"}' | git hash-object --stdin`
+const GIT: &str = "d857aa37c1fc02f15f98afe5f965f30048a32dbc";
+
 struct Hub {
     card: Value,
     tree: Vec<Value>,
@@ -26,6 +29,7 @@ struct Hub {
     /// Status and `X-Error-Code` for every file.
     refuse: Option<(u16, &'static str)>,
     api_status: u16,
+    api_heads: Vec<(&'static str, String)>,
     page: usize,
     next: Option<String>,
     /// Path and query, and what came as `Authorization`.
@@ -47,7 +51,7 @@ impl Fake {
                 "config": {"architectures": ["Reader3ForConditionalGeneration"], "model_type": "reader3"}}),
             tree: vec![
                 json!({"type": "directory", "oid": "b4d7", "size": 0, "path": "sub"}),
-                json!({"type": "file", "oid": "22ff", "size": 5, "path": "config.json"}),
+                json!({"type": "file", "oid": GIT, "size": 5, "path": "config.json"}),
                 json!({"type": "file", "oid": "bd28", "size": 9000, "path": "sub/model.safetensors",
                     "lfs": {"oid": SHA, "size": 9000, "pointerSize": 131}}),
             ],
@@ -59,6 +63,7 @@ impl Fake {
             moved: None,
             refuse: None,
             api_status: 200,
+            api_heads: vec![],
             page: 0,
             next: None,
             asked: vec![],
@@ -102,7 +107,11 @@ async fn answer(State(hub): State<Arc<Mutex<Hub>>>, req: Request) -> Response<Bo
     }
     let h = hub.lock().unwrap();
     if path.starts_with("/api/models/") && h.api_status != 200 {
-        return say(h.api_status, r#"{"error":"Invalid username or password."}"#);
+        let mut r = say(h.api_status, r#"{"error":"Invalid username or password."}"#);
+        for (k, v) in &h.api_heads {
+            r.headers_mut().insert(*k, v.parse().unwrap());
+        }
+        return r;
     }
     if path == format!("/api/models/{NAME}/revision/{COMMIT}") {
         return say(200, h.card.to_string());
@@ -162,10 +171,7 @@ async fn answer(State(hub): State<Arc<Mutex<Hub>>>, req: Request) -> Response<Bo
 }
 
 fn pinned(name: &str, commit: &str) -> HfModel {
-    HfModel {
-        name: name.into(),
-        commit: commit.into(),
-    }
+    HfModel::new(name, commit)
 }
 
 fn cfg(f: &Fake) -> HfCfg {
@@ -502,4 +508,190 @@ async fn one_that_is_gone_hides_no_other_and_a_silent_hub_is_an_error() {
     c.timeout = Duration::from_millis(200);
     let r = HuggingFace::new(c).unwrap().list().await;
     assert_eq!(r.unwrap_err(), SourceError::Silent);
+}
+
+/// `list` says an error then, so whoever keeps the last good reading keeps it.
+#[tokio::test]
+async fn a_token_that_is_no_longer_good_does_not_empty_the_list() {
+    let f = Fake::start().await;
+    f.set(|h| h.api_status = 401);
+    let mut c = cfg(&f);
+    // without an account it is how the Hub speaks of a model that is not there
+    let l = HuggingFace::new(c.clone()).unwrap().list().await.unwrap();
+    assert_eq!((l.models.len(), l.problems.len()), (0, 1));
+    c.token = Some(Token::new("hf_expired"));
+    let r = HuggingFace::new(c).unwrap().list().await;
+    assert_eq!(r.unwrap_err(), SourceError::Refused);
+}
+
+fn tree(files: &[&str]) -> Vec<Value> {
+    let file = |p: &&str| json!({"type": "file", "size": 1, "path": p});
+    files.iter().map(file).collect()
+}
+
+/// Weights of another kind and code can run when a program loads the model, so they stay where they are.
+#[tokio::test]
+async fn only_what_its_format_needs_is_handed_over() {
+    let f = Fake::start().await;
+    let all = [
+        "LICENSE",
+        "README.md",
+        "config.json",
+        "logo.png",
+        "model.safetensors",
+        "modeling_x.py",
+        "onnx/model.onnx",
+        "pytorch_model.bin",
+        "run.sh",
+        "sub/tokenizer.model",
+        "training_args.bin",
+        "x.pkl",
+    ];
+    f.set(|h| {
+        h.tree = tree(&all);
+        h.card["config"]["auto_map"] = json!({"AutoModel": "modeling_x.X"});
+    });
+    let with = async |change: &dyn Fn(&mut HfModel)| {
+        let mut c = cfg(&f);
+        change(&mut c.models[0]);
+        let h = HuggingFace::new(c).unwrap();
+        let m = only(&h).await;
+        let files = h.files(&m).await.unwrap();
+        assert_eq!(m.facts.size_bytes, Some(files.len() as u64));
+        // and nothing else can be asked for by its name
+        let py = ModelFile {
+            path: "x.pkl".into(),
+            size: 1,
+            sha256: None,
+        };
+        let r = h.read(&m, &py, 0).await;
+        assert!(matches!(r, Err(SourceError::NotThere(_))));
+        let files: Vec<String> = files.into_iter().map(|f| f.path).collect();
+        (files, m.facts.pickle, m.facts.own_code)
+    };
+    let beside = ["LICENSE", "README.md", "config.json"];
+    let of = |more: &[&str]| -> Vec<String> {
+        let mut v = [&beside[..], more, &["sub/tokenizer.model"]].concat();
+        v.sort();
+        v.into_iter().map(str::to_owned).collect()
+    };
+    let left = Some(OwnCode::LeftOut);
+    let (files, pickle, code) = with(&|_| {}).await;
+    assert_eq!(
+        (files, pickle, code),
+        (of(&["model.safetensors"]), Some(false), left)
+    );
+    let (files, _, code) = with(&|m| m.code = true).await;
+    let two = of(&["model.safetensors", "modeling_x.py"]);
+    assert_eq!((files, code), (two, Some(OwnCode::HandedOver)));
+    let (files, pickle, _) = with(&|m| m.format = Some("torch".into())).await;
+    assert_eq!((files, pickle), (of(&["pytorch_model.bin"]), Some(true)));
+    let mut c = cfg(&f);
+    c.models[0].format = Some("pickle".into());
+    assert!(HuggingFace::new(c).is_err());
+    // the code may lie in another repository
+    f.set(|h| h.tree = tree(&["model.safetensors"]));
+    assert_eq!(with(&|m| m.code = true).await.2, left);
+    f.set(|h| h.card["config"] = json!({}));
+    assert_eq!(with(&|_| {}).await.2, Some(OwnCode::None));
+}
+
+#[tokio::test]
+async fn one_without_weights_we_know_is_listed_and_not_handed_over() {
+    let f = Fake::start().await;
+    f.set(|h| h.tree = tree(&["README.md", "weights.h5", "training_args.bin"]));
+    let h = hub(&f);
+    let m = only(&h).await;
+    assert_eq!((&m.facts.format, m.facts.size_bytes), (&None, None));
+    let e = h.files(&m).await.unwrap_err();
+    assert!(
+        matches!(&e, SourceError::Unusable(w) if w.contains("no weights")),
+        "{e}"
+    );
+}
+
+#[tokio::test]
+async fn the_list_says_that_a_model_is_gated() {
+    let f = Fake::start().await;
+    for (says, gated) in [
+        (json!(false), false),
+        (json!("auto"), true),
+        (json!("manual"), true),
+    ] {
+        f.set(|h| h.card["gated"] = says);
+        assert_eq!(only(&hub(&f)).await.facts.gated, Some(gated));
+    }
+    // and where even its card is closed
+    f.set(|h| {
+        h.api_status = 403;
+        h.api_heads = vec![("x-error-code", "GatedRepo".into())];
+    });
+    let l = hub(&f).list().await.unwrap();
+    assert!(l.problems[0].why.contains("terms"), "{:?}", l.problems);
+}
+
+#[tokio::test]
+async fn one_with_a_new_name_is_named_with_it_and_hides_no_other() {
+    let f = Fake::start().await;
+    f.set(|h| {
+        h.api_status = 307;
+        let to = format!("/api/models/neworg/reader-9b/revision/{COMMIT}");
+        h.api_heads = vec![("location", to)];
+    });
+    let l = hub(&f).list().await.unwrap();
+    assert_eq!(l.problems[0].what, NAME);
+    assert!(
+        l.problems[0].why.contains("neworg/reader-9b"),
+        "{:?}",
+        l.problems
+    );
+    // what cannot be a name is not repeated
+    f.set(|h| h.api_heads = vec![("location", "/api/models/<b>/x/revision/1".into())]);
+    let l = hub(&f).list().await.unwrap();
+    assert!(!l.problems[0].why.contains("<b>"), "{:?}", l.problems);
+}
+
+#[tokio::test]
+async fn a_hub_that_wants_quiet_gets_it() {
+    let f = Fake::start().await;
+    for (head, says, secs) in [
+        ("retry-after", "1", "1 s"),
+        ("ratelimit", "\"api\";r=0;t=1", "1 s"),
+        ("retry-after", "tomorrow", "60 s"),
+        ("retry-after", "99999999", "3600 s"),
+    ] {
+        f.set(|h| {
+            h.api_status = 429;
+            h.api_heads = vec![(head, says.into())];
+        });
+        let h = hub(&f);
+        let e = h.list().await.unwrap_err().to_string();
+        assert!(e.contains(&format!("for {secs}")), "{says}: {e}");
+        let before = f.asked().len();
+        f.set(|h| h.api_status = 200);
+        assert!(h.list().await.is_err());
+        assert_eq!(f.asked().len(), before, "not asked again before then");
+        if secs == "1 s" {
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+            assert_eq!(h.list().await.unwrap().models.len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_small_file_is_checked_against_the_sum_that_git_has() {
+    let f = Fake::start().await;
+    let h = hub(&f);
+    let m = only(&h).await;
+    let files = h.files(&m).await.unwrap();
+    let small = files.iter().find(|f| f.size == 5).unwrap();
+    assert_eq!(all(&h, &m, small, 0).await.unwrap(), b"{\"a\"}");
+    // as long, and another
+    f.set(|h| {
+        h.files
+            .insert("config.json".into(), b"{\"b\"}".to_vec())
+            .map_or((), drop)
+    });
+    let e = all(&h, &m, small, 0).await.unwrap_err();
+    assert!(e.to_string().contains("not the file of that commit"), "{e}");
 }

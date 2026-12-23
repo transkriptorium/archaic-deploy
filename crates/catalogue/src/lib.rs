@@ -11,7 +11,7 @@ pub mod store;
 
 pub use folder::Folder;
 pub use http::{Account, Token};
-pub use huggingface::{HfCfg, HfModel, HuggingFace};
+pub use huggingface::{FORMATS, HfCfg, HfModel, HuggingFace};
 pub use mlflow::{Mlflow, MlflowCfg};
 pub use registry::*;
 pub use source::*;

@@ -499,6 +499,7 @@ impl Mlflow {
                 commercial: tag("commercial"),
                 data: tag("data"),
                 size_bytes: k.size,
+                ..Default::default()
             },
             measures: k.measures,
             // milliseconds, as a number or as a text

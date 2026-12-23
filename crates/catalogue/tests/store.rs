@@ -558,3 +558,51 @@ async fn a_file_with_all_its_bytes_is_checked_by_an_empty_part() {
     assert_eq!(again, [miss("a", 10)]);
     assert!(r.s.put(&d, "a", 10, body(b""), NOW).await.unwrap().whole);
 }
+
+/// The node stopped while a model was being removed: what is left takes room until it is cleared, and is no start of a new one.
+#[tokio::test]
+async fn what_is_left_of_a_removed_model_counts_and_goes() {
+    let r = rig("left", Some(100));
+    let d = put_all(
+        &r,
+        &[("m", &[b'o'; 80]), ("manifest.json", &[b'p'; 10])],
+        NOW,
+    )
+    .await;
+    let hex = d.strip_prefix("sha256:").unwrap();
+    let part = r.dir.join(format!(".part-{hex}"));
+    std::fs::rename(r.dir.join(format!("sha256-{hex}")), &part).unwrap();
+    let held = r.s.held().unwrap();
+    assert_eq!((held[0].bytes, held[0].whole), (90, false));
+    let (new, f) = model(&[("m", &[b'n'; 40])]);
+    let e = r.s.begin(&new, &f, &none(), NOW).await.unwrap_err();
+    assert!(matches!(e, StoreError::OverLimit { held: 90, .. }), "{e:?}");
+    // the same model again: from the beginning, and nothing of the old lies beside it
+    let (d, f) = model(&[("m", &[b'o'; 80]), ("manifest.json", &[b'p'; 10])]);
+    assert_eq!(r.s.begin(&d, &f, &none(), NOW).await.unwrap().len(), 2);
+    assert!(!part.join("m").exists());
+    assert_eq!(r.s.held().unwrap()[0].bytes, 0);
+}
+
+/// A crash or a full disk while the list was written: what arrived is worth more than the list, which is announced again.
+#[tokio::test]
+async fn a_list_that_cannot_be_read_costs_nothing_that_arrived() {
+    let r = rig("list", None);
+    let (d, f) = model(&[("a", b"0123456789"), ("b", b"abc")]);
+    r.s.begin(&d, &f, &none(), NOW).await.unwrap();
+    r.s.put(&d, "b", 0, body(b"abc"), NOW).await.unwrap();
+    r.s.put(&d, "a", 0, body(b"01234"), NOW).await.unwrap();
+    let part = r.dir.join(d.replace("sha256:", ".part-"));
+    std::fs::write(part.join("manifest.json"), b"[{\"pa").unwrap();
+    assert_eq!(r.s.held().unwrap()[0].bytes, 8);
+    let again = r.s.begin(&d, &f, &none(), NOW).await.unwrap();
+    assert_eq!(again, [miss("a", 5)]);
+    // the list is written beside and renamed, so nobody meets half of one
+    assert!(!part.join("manifest.new").exists());
+    assert!(
+        r.s.put(&d, "a", 5, body(b"56789"), NOW)
+            .await
+            .unwrap()
+            .whole
+    );
+}

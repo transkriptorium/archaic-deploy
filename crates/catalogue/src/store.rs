@@ -6,7 +6,7 @@
 
 use std::collections::BTreeSet;
 use std::fs::Permissions;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::PoisonError;
@@ -241,7 +241,7 @@ impl Store {
 
     /// Removes a model that nobody wants, unless somebody claimed it since it was looked at. Whether it went.
     fn drop_unused(&self, seen: &Held) -> Result<bool, StoreError> {
-        let _claims = self.claims();
+        let claims = self.claims();
         let mark = std::fs::metadata(self.mark(hex(&seen.digest)?));
         if mark
             .and_then(|m| m.modified())
@@ -249,6 +249,9 @@ impl Store {
         {
             return Ok(false);
         }
+        self.hide(&seen.digest)?;
+        // nobody can claim it any more, and removing a big one takes time
+        drop(claims);
         self.drop_model(&seen.digest)?;
         Ok(true)
     }
@@ -306,7 +309,8 @@ impl Store {
                 r => r,
             };
             all.push(Held {
-                bytes: match whole {
+                bytes: match whole || !self.arriving(h)? {
+                    // or what is left of a removed one
                     true => of("")?,
                     false => of("open")? + of("done")?,
                 },
@@ -319,14 +323,19 @@ impl Store {
         Ok(all)
     }
 
-    fn drop_model(&self, digest: &str) -> Result<(), StoreError> {
-        let h = hex(digest)?;
-        // first out of its real name, so that a half removed one never passes for whole
+    /// Takes a model out of its real name, so that a half removed one never passes for whole.
+    fn hide(&self, digest: &str) -> Result<(), StoreError> {
         if let Some(at) = self.whole(digest) {
-            let gone = self.part(h);
+            let gone = self.part(hex(digest)?);
             remove(&gone)?;
             std::fs::rename(at, gone)?;
         }
+        Ok(())
+    }
+
+    fn drop_model(&self, digest: &str) -> Result<(), StoreError> {
+        let h = hex(digest)?;
+        self.hide(digest)?;
         remove(&self.part(h))?;
         match std::fs::remove_file(self.mark(h)) {
             Err(e) if e.kind() != ErrorKind::NotFound => Err(e.into()),
@@ -367,6 +376,10 @@ impl Store {
             return Ok(vec![]);
         }
         let part = self.part(h);
+        // what is left of a removed one is no beginning
+        if !self.arriving(h)? {
+            remove(&part)?;
+        }
         let mut missing = Vec::new();
         let mut needs = 0u64;
         for f in files {
@@ -384,12 +397,21 @@ impl Store {
         }
         self.make_room(digest, needs, wanted, now)?;
         std::fs::create_dir_all(part.join("done"))?;
-        std::fs::write(
-            part.join("manifest.json"),
-            serde_json::to_vec(files).map_err(std::io::Error::from)?,
-        )?;
+        // beside and renamed: half a list would stand for what arrived
+        let new = part.join("manifest.new");
+        let mut to = std::fs::File::create(&new)?;
+        to.write_all(&serde_json::to_vec(files).map_err(std::io::Error::from)?)?;
+        to.sync_all()?;
+        std::fs::rename(new, part.join("manifest.json"))?;
         self.touch(digest, now)?;
         Ok(missing)
+    }
+
+    /// Whether a model is arriving there, also when its list cannot be read. If not, it is what is left of a removed one, which
+    /// may have a file called like the list.
+    fn arriving(&self, hex: &str) -> std::io::Result<bool> {
+        let part = self.part(hex);
+        Ok(part.join("manifest.json").try_exists()? && part.join("done").is_dir())
     }
 
     fn announced(&self, hex: &str) -> std::io::Result<Vec<ModelFile>> {

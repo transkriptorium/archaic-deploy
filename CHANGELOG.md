@@ -5,6 +5,13 @@
 ### Models
 
 - New: `HuggingFace`, a source for models of the Hub that the settings name by their commit. `Said` has the variant `Files`.
+- Of a model of the Hub only the files that its format needs are handed over. `ModelFacts` says whether they are pickle files (`pickle`), whether the model brings code of its own (`own_code`), which comes along only when the settings say so for that model, and whether its authors ask for something first (`gated`). `None` is "nobody looked".
+- Our own list of facts now wins over a model's card and over what its files show; a tag in the registry still wins over the list.
+
+### Node
+
+- A node accepts a deployment at once while it removes another model: the lock between the two is held only for the renaming.
+- What is left of a model when the node stopped while removing it counts for `--weights-max-gb`, and goes when the model is announced again.
 
 ## 0.5.0
 
