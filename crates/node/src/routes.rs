@@ -4,10 +4,12 @@
 use std::convert::Infallible;
 use std::sync::Arc;
 
+use archaic_deploy_catalogue::{Announce, Missing, Put, Store, StoreError, Weights};
 use archaic_deploy_core::{DeploymentName, Figures, HostError, ManagerError, Status};
 use archaic_deploy_fleet::wire::{Leases, NodeApply, RotateRequest};
+use axum::body::Body;
 use axum::extract::rejection::QueryRejection;
-use axum::extract::{Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::sse::{KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -82,6 +84,13 @@ pub(crate) fn router(ctx: Arc<Ctx>) -> Router {
         .route("/node/v1/deployments/{name}/start", post(start))
         .route("/node/v1/deployments/{name}/stop", post(stop))
         .route("/node/v1/deployments/{name}/logs", get(logs))
+        .route("/node/v1/weights", get(weights))
+        .route(
+            "/node/v1/weights/{digest}",
+            // a model of 10,000 files
+            put(announce).layer(DefaultBodyLimit::max(16 << 20)),
+        )
+        .route("/node/v1/weights/{digest}/part", put(part))
         .route("/node/v1/unpair", post(unpair))
         .route("/node/v1/rotate", post(rotate))
         .route("/svc/{deployment}", any(crate::svc::svc))
@@ -163,6 +172,80 @@ async fn desired(State(ctx): State<Arc<Ctx>>, Json(a): Json<NodeApply>) -> Respo
             Fail(StatusCode::UNPROCESSABLE_ENTITY, "refused", why).into_response()
         }
     }
+}
+
+fn store(ctx: &Ctx) -> Result<&Arc<Store>, Fail> {
+    ctx.node.weights().ok_or_else(|| {
+        Fail(
+            StatusCode::NOT_FOUND,
+            "no_model_root",
+            "this node takes no models: it runs without --model-root".into(),
+        )
+    })
+}
+
+impl From<StoreError> for Fail {
+    fn from(e: StoreError) -> Self {
+        let (s, c) = match &e {
+            StoreError::NoRoom { .. } | StoreError::OverLimit { .. } => {
+                (StatusCode::INSUFFICIENT_STORAGE, "no_room")
+            }
+            StoreError::GoOnAt(_) => (StatusCode::CONFLICT, "go_on_at"),
+            StoreError::NotBegun => (StatusCode::NOT_FOUND, "not_announced"),
+            StoreError::Wrong(_) => (StatusCode::UNPROCESSABLE_ENTITY, "wrong"),
+            StoreError::Io(_) => (StatusCode::INTERNAL_SERVER_ERROR, "disk"),
+        };
+        Self(s, c, e.to_string())
+    }
+}
+
+async fn weights(State(ctx): State<Arc<Ctx>>) -> Result<Json<Weights>, Fail> {
+    Ok(Json(store(&ctx)?.state()?))
+}
+
+/// What is still missing of a model; an empty list when it is all here.
+async fn announce(
+    State(ctx): State<Arc<Ctx>>,
+    Path(digest): Path<String>,
+    Json(a): Json<Announce>,
+) -> Result<Json<Vec<Missing>>, Fail> {
+    let (wanted, now) = (ctx.node.wanted_models(), ctx.node.now());
+    let missing = store(&ctx)?.begin(&digest, &a.files, &wanted, now).await?;
+    Ok(Json(missing))
+}
+
+#[derive(Deserialize)]
+struct PartQuery {
+    path: String,
+    offset: u64,
+}
+
+/// The next bytes of one file, at most `MAX_PART`. The answer comes when they are on the disk, and for a file's last part when
+/// the file was checked, which takes some seconds for each 10 GB.
+async fn part(
+    State(ctx): State<Arc<Ctx>>,
+    Path(digest): Path<String>,
+    Query(q): Query<PartQuery>,
+    body: Body,
+) -> Result<Json<Put>, Response> {
+    let s = store(&ctx).map_err(IntoResponse::into_response)?;
+    let r = s
+        .put(
+            &digest,
+            &q.path,
+            q.offset,
+            body.into_data_stream(),
+            ctx.node.now(),
+        )
+        .await;
+    r.map(Json).map_err(|e| match e {
+        StoreError::GoOnAt(have) => (
+            StatusCode::CONFLICT,
+            Json(json!({"error": e.to_string(), "code": "go_on_at", "have": have})),
+        )
+            .into_response(),
+        e => Fail::from(e).into_response(),
+    })
 }
 
 async fn leases(State(ctx): State<Arc<Ctx>>, Json(l): Json<Leases>) -> StatusCode {

@@ -8,10 +8,11 @@
 //! come from `control.json` and the local runtime, never from the wire.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use archaic_deploy_catalogue::Store;
 use archaic_deploy_core::{
     Action, ApplyOpts, ApplyStep, BoxFuture, Clock, ContainerSpec, Deployment, DeploymentName,
     DeploymentsFile, Fail, Host, HostName, HostSpec, Lease, Live, Manager, Plan, Probe,
@@ -68,6 +69,8 @@ pub struct Node {
     wait: Duration,
     poll: Duration,
     pull_timeout: Duration,
+    /// The models on this machine, when it takes any.
+    weights: Option<Arc<Store>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -129,6 +132,7 @@ impl Node {
             wait,
             poll,
             pull_timeout,
+            weights: None,
         };
         if let Err(e) = node.m.adopt(&node.file(desired.deployments)).await {
             eprintln!("adopt {DESIRED_FILE}: {e}");
@@ -142,6 +146,61 @@ impl Node {
             hosts: [(self.me.clone(), HostSpec::Local)].into(),
             deployments,
         }
+    }
+
+    pub fn with_weights(mut self, s: Option<Arc<Store>>) -> Node {
+        self.weights = s;
+        self
+    }
+
+    pub(crate) fn weights(&self) -> Option<&Arc<Store>> {
+        self.weights.as_ref()
+    }
+
+    /// The models that the desired deployments mount.
+    pub(crate) fn wanted_models(&self) -> BTreeSet<String> {
+        let Some(s) = &self.weights else {
+            return BTreeSet::new();
+        };
+        let d = lock(&self.desired).deployments.clone();
+        let specs = d.iter().filter_map(|d| container_spec(d, None).ok());
+        specs
+            .flat_map(|s| s.mounts)
+            .filter_map(|m| s.digest_at(Path::new(&m.host_path)))
+            .collect()
+    }
+
+    /// Whatever a container mounts from the models' folder is one whole model. Those it names are in use from now on.
+    fn check_models(&self, specs: &[ContainerSpec]) -> Result<(), String> {
+        let Some(s) = &self.weights else {
+            return Ok(());
+        };
+        for (spec, m) in specs
+            .iter()
+            .flat_map(|s| s.mounts.iter().map(move |m| (s, m)))
+        {
+            let path = Path::new(&m.host_path);
+            // a link may lead there by another name
+            let real = path.canonicalize().unwrap_or_else(|_| path.into());
+            if !real.starts_with(s.root()) && !path.starts_with(s.root()) {
+                continue;
+            }
+            let digest = s.digest_at(path).ok_or_else(|| {
+                format!(
+                    "{}: {} is in the models' folder and is no model",
+                    spec.name, m.host_path
+                )
+            })?;
+            if s.whole(&digest).is_none() {
+                return Err(format!(
+                    "{}: its model {digest} is not on this machine",
+                    spec.name
+                ));
+            }
+            s.touch(&digest, self.clock.now())
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
 
     pub fn manager(&self) -> &Arc<Manager> {
@@ -246,12 +305,13 @@ impl Node {
                     .map_err(refuse)?,
             );
         }
-        // Last of the checks: it may make writable dirs, and removes them on refusal.
+        // The last of the checks may make writable dirs, and removes them on refusal.
         let specs = a
             .deployments
             .iter()
             .map(|d| container_spec(d, Some(&self.fleet)).map_err(|e| refuse(e.to_string())))
             .collect::<Result<Vec<_>, _>>()?;
+        self.check_models(&specs).map_err(refuse)?;
         (self.check_all)(&specs).map_err(refuse)?;
         let plan = Plan {
             fleet: self.fleet.clone(),
