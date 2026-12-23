@@ -2,7 +2,7 @@ mod support;
 
 use std::time::{Duration, Instant};
 
-use archaic_deploy_catalogue::{Account, Image, RegistryCfg, RegistryError};
+use archaic_deploy_catalogue::{Account, Image, Kind, Reading, RegistryCfg, RegistryError};
 use archaic_deploy_core::Described;
 use serde_json::json;
 use support::{All, Fake, description, digest, registry};
@@ -228,6 +228,7 @@ async fn one_closed_repository_does_not_hide_the_others() {
         .unwrap();
     assert_eq!(names(&l.images), ["archaic/lines:1"]);
     assert_eq!(l.problems[0].what, "archaic/secret");
+    assert_eq!(l.problems[0].kind, Kind::Unread);
     // when nothing at all may be read it is the account
     let l = registry(cfg(&f, &["archaic/secret"])).all().await;
     assert!(matches!(l, Err(RegistryError::Refused)), "{l:?}");
@@ -355,4 +356,14 @@ fn settings_that_cannot_work_are_refused() {
     assert!(!refused(&|c| trust(c, "https://auth.registry.example")));
     assert!(refused(&|c| trust(c, "http://auth.registry.example")));
     assert!(refused(&|c| c.repositories = vec!["archaic/".into()]));
+}
+
+/// Who keeps the readings reads in a task of its own.
+#[tokio::test]
+async fn it_can_be_read_in_the_background() {
+    let f = Fake::start().await;
+    f.image("archaic/lines", "1", &[]);
+    let r = registry(cfg(&f, &["archaic/lines"]));
+    let l = tokio::spawn(async move { r.read().await.unwrap() });
+    assert!(matches!(l.await.unwrap(), Reading::Whole(l) if l.images.len() == 1));
 }

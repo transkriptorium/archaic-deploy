@@ -9,7 +9,7 @@ use archaic_deploy_core::{ModelFacts, ModelFile, ModelVersion, VersionAsk, check
 use async_trait::async_trait;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
-use crate::{ByteStream, ModelListing, ModelSource, Problem, SourceError, source::exactly};
+use crate::{ByteStream, Kind, ModelListing, ModelSource, Problem, SourceError, source::exactly};
 
 const SUMS: &str = "SHA256SUMS";
 const PIECE: usize = 1 << 20;
@@ -68,17 +68,32 @@ impl Folder {
         Ok(Self { root })
     }
 
+    /// The names of the models. An empty folder is no answer: a disk that is not mounted looks the same.
+    fn names(&self) -> Result<Vec<String>, SourceError> {
+        let mut all = std::fs::read_dir(&self.root).map_err(other)?;
+        if all.next().is_none() {
+            return Err(SourceError::Other(format!(
+                "{} is empty: is its disk mounted?",
+                self.root.display()
+            )));
+        }
+        folders(&self.root).map_err(other)
+    }
+
     fn at(&self, name: &str, version: &str) -> Result<PathBuf, SourceError> {
         let gone = || SourceError::NotThere(format!("{name} {version}"));
         if !is_name(name) || !is_name(version) {
             return Err(gone());
         }
+        self.names()?;
         let mut at = self.root.clone();
         for n in [name, version] {
             at.push(n);
             // a link leads out of the folder
-            if !at.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-                return Err(gone());
+            match at.symlink_metadata() {
+                Ok(m) if m.is_dir() => {}
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(other(e)),
+                _ => return Err(gone()),
             }
         }
         Ok(at)
@@ -130,6 +145,7 @@ impl Folder {
             },
             measures: vec![],
             created: None,
+            whole: true,
         })
     }
 }
@@ -142,11 +158,12 @@ impl ModelSource for Folder {
 
     async fn list(&self) -> Result<ModelListing, SourceError> {
         let (mut models, mut problems) = (vec![], vec![]);
-        for name in folders(&self.root).map_err(other)? {
+        for name in self.names()? {
             let versions = folders(&self.root.join(&name)).unwrap_or_else(|e| {
                 problems.push(Problem {
                     what: name.clone(),
                     why: e.to_string(),
+                    kind: Kind::Unread,
                 });
                 vec![]
             });
@@ -156,6 +173,7 @@ impl ModelSource for Folder {
                     Err(e) => problems.push(Problem {
                         what: format!("{name} {version}"),
                         why: e.to_string(),
+                        kind: e.kind(),
                     }),
                 }
             }

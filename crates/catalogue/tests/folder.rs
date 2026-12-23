@@ -1,7 +1,7 @@
 use std::os::unix::fs::symlink;
 use std::path::PathBuf;
 
-use archaic_deploy_catalogue::{Folder, ModelSource, SourceError};
+use archaic_deploy_catalogue::{Folder, Kind, ModelSource, SourceError};
 use archaic_deploy_core::{ModelFile, VersionAsk, digest_of};
 use futures_util::StreamExt;
 
@@ -85,6 +85,7 @@ async fn what_is_not_whole_is_listed_as_a_problem_and_not_given() {
         let l = s.list().await.unwrap();
         assert!(l.models.is_empty(), "{word}");
         assert_eq!(l.problems[0].what, "sep 7be21c0");
+        assert_eq!(l.problems[0].kind, Kind::Gone, "{word}");
         assert!(l.problems[0].why.contains(word), "{word}: {:?}", l.problems);
         let r = s.resolve("sep", &exact("7be21c0")).await;
         assert!(matches!(r, Err(SourceError::Unusable(_))), "{word}: {r:?}");
@@ -146,6 +147,7 @@ async fn a_folder_that_cannot_be_read_hides_no_other() {
     std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o755)).unwrap();
     assert_eq!(l.models.len(), 1);
     assert_eq!(l.problems[0].what, "closed");
+    assert_eq!(l.problems[0].kind, Kind::Unread);
 }
 
 #[tokio::test]
@@ -166,4 +168,27 @@ async fn a_file_that_changes_while_it_is_read_is_an_error() {
         }
         assert!(end.is_err(), "{now}");
     }
+}
+
+/// A disk that is not mounted leaves its folder, empty.
+#[tokio::test]
+async fn an_empty_folder_is_no_answer() {
+    let t = tree("unmounted");
+    let s = Folder::new(&t.0).unwrap();
+    assert_eq!(s.list().await.unwrap().models.len(), 1);
+    let away = t.0.with_extension("away");
+    std::fs::rename(t.0.join("sep"), &away).unwrap();
+    for e in std::fs::read_dir(&t.0).unwrap() {
+        std::fs::remove_file(e.unwrap().path()).unwrap();
+    }
+    let e = s.list().await.unwrap_err();
+    assert!(e.to_string().contains("mounted"), "{e}");
+    let e = s.resolve("sep", &exact("7be21c0")).await.unwrap_err();
+    assert!(matches!(e, SourceError::Other(_)), "{e:?}");
+    // with anything in it, a model that is missing is missing
+    std::fs::write(t.0.join("README"), "").unwrap();
+    assert!(s.list().await.unwrap().models.is_empty());
+    let e = s.resolve("sep", &exact("7be21c0")).await.unwrap_err();
+    assert!(matches!(e, SourceError::NotThere(_)), "{e:?}");
+    std::fs::remove_dir_all(away).unwrap();
 }

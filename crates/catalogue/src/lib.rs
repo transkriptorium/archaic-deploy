@@ -23,4 +23,18 @@ pub struct Problem {
     /// A repository, `repository:tag`, a model and its version, or the source's host.
     pub what: String,
     pub why: String,
+    pub kind: Kind,
+}
+
+/// What a problem means for who keeps an earlier reading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    /// The source said clearly that it is not there, or it was read whole and can't be used as it is. What was read of it before
+    /// is over.
+    Gone,
+    /// Everything else: not asked, no answer, or none that is clear. What was read of it before is the best there is.
+    Unread,
+    /// A remark. What it speaks of is listed.
+    Note,
 }

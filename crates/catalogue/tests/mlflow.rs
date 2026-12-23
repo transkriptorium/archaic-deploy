@@ -121,6 +121,9 @@ async fn a_run_that_is_gone_or_sick_hides_no_model() {
     assert_eq!(l.models.len(), 2);
     assert_eq!(l.problems.len(), 1, "{:?}", l.problems);
     assert_eq!(l.problems[0].what, "lines-htr 1");
+    // whoever has an earlier reading knows which figures to keep
+    let whole: Vec<_> = l.models.iter().map(|m| (&m.version[..], m.whole)).collect();
+    assert_eq!(whole, [("2", true), ("1", false)]);
 }
 
 #[tokio::test]
@@ -380,6 +383,13 @@ async fn a_reading_that_runs_out_of_time_keeps_what_it_has_and_goes_on_next_time
             return;
         }
         assert!(now > known, "{now} after {known}");
+        let whole = |m: &ModelVersion| m.whole == m.facts.size_bytes.is_some();
+        assert!(l.models.iter().all(whole));
+        assert!(
+            l.problems[0].why.contains("lines-htr "),
+            "it names some: {:?}",
+            l.problems
+        );
         assert_eq!(l.problems.len(), 1, "{:?}", l.problems);
         assert!(
             l.problems[0].why.contains(&format!("{} ", 100 - now)),
@@ -542,4 +552,17 @@ async fn files_outside_of_mlflow_are_not_asked_about_again() {
     // the two lists
     assert_eq!(f.asked().len() - before, 2);
     assert_eq!(l.models[0].measures.len(), 1);
+}
+
+/// A page of something in between, while MLflow is being updated.
+#[tokio::test]
+async fn a_404_that_is_not_mlflows_own_makes_no_model_gone() {
+    let f = Fake::start().await;
+    let m = mlflow(&f);
+    let e = m.resolve("lines-htr", &exact("77")).await.unwrap_err();
+    assert!(matches!(e, SourceError::NotThere(_)), "{e:?}");
+    f.set(|s| (s.raw, s.raw_status) = (Some("<html>no such page</html>".into()), 404));
+    let e = m.resolve("lines-htr", &exact("1")).await.unwrap_err();
+    assert!(matches!(e, SourceError::Other(_)), "{e:?}");
+    assert!(m.list().await.is_err());
 }

@@ -2,7 +2,9 @@
 
 mod support;
 
-use archaic_deploy_catalogue::{Image, Reading, RegistryCfg, RegistryError};
+use std::time::Duration;
+
+use archaic_deploy_catalogue::{Has, Image, Kind, Reading, RegistryCfg, RegistryError};
 use serde_json::{Value, json};
 use support::{All, Fake, LABEL, description, digest, image, registry};
 
@@ -53,6 +55,11 @@ async fn of_several_for_amd64_the_plain_one_is_taken_and_named() {
     assert_eq!(of("v3").platform, "linux/amd64/v3");
     assert_eq!(l.problems.len(), 1);
     assert_eq!(l.problems[0].what, "archaic/lines:twice");
+    assert_eq!(
+        l.problems[0].kind,
+        Kind::Gone,
+        "it was read, and cannot be used"
+    );
 }
 
 #[tokio::test]
@@ -118,6 +125,7 @@ async fn the_newest_versions_are_kept_when_there_are_too_many() {
         ["0.10.0", "0.11.0-rc1", "1.0", "latest", "v0.11.0"]
     );
     assert!(l.problems[0].why.contains("3 of 8"), "{:?}", l.problems);
+    assert_eq!(l.problems[0].kind, Kind::Note);
     c.max_tags = 2;
     let l = registry(c).all().await.unwrap();
     assert_eq!(tags(&l.images), ["1.0", "latest"]);
@@ -161,12 +169,12 @@ async fn a_reading_says_whether_it_is_whole() {
     let mut c = cfg(&f);
     let whole = registry(c.clone()).read().await;
     assert!(matches!(whole, Ok(Reading::Whole(_))), "{whole:?}");
-    // tags left out by the limit are no failure
+    // tags left out by the limit are no failure, and still not all there is
     c.max_tags = 1;
-    let whole = registry(c.clone()).read().await;
+    let part = registry(c.clone()).read().await;
     assert!(
-        matches!(&whole, Ok(Reading::Whole(l)) if l.problems.len() == 1),
-        "{whole:?}"
+        matches!(&part, Ok(Reading::Partly(l)) if l.problems[0].kind == Kind::Note),
+        "{part:?}"
     );
     c.max_tags = 500;
     f.manifest("archaic/lines", "3", b"rubbish".to_vec());
@@ -306,4 +314,147 @@ fn a_repository_has_the_official_form() {
     for r in ["a", "archaic/deploy-pero", "a__b/c.d", "a--b"] {
         assert!(ok(r), "{r}");
     }
+}
+
+/// Whoever keeps the last reading throws away what is gone, so that is said only of what is clear.
+#[tokio::test]
+async fn only_what_is_clearly_so_is_gone() {
+    let f = Fake::start().await;
+    f.image("archaic/lines", "1", &[]);
+    let of = async |sick: Option<u16>| {
+        f.set(|s| {
+            s.sick_tags.clear();
+            s.sick_tags.extend(sick.map(|c| ("2".to_owned(), c)));
+        });
+        let l = registry(cfg(&f)).all().await.unwrap();
+        assert_eq!(l.problems[0].what, "archaic/lines:2");
+        l.problems[0].kind
+    };
+    // a page of something in between, instead of the manifest
+    f.manifest("archaic/lines", "2", b"<html>back soon</html>".to_vec());
+    assert_eq!(of(None).await, Kind::Unread);
+    f.manifest("archaic/lines", "2", index(vec![]));
+    assert_eq!(of(None).await, Kind::Gone, "read whole, and nothing for us");
+    for (status, kind) in [
+        (404, Kind::Unread),
+        (401, Kind::Unread),
+        (403, Kind::Unread),
+        (408, Kind::Unread),
+        (410, Kind::Unread),
+        (500, Kind::Unread),
+    ] {
+        assert_eq!(of(Some(status)).await, kind, "{status}");
+    }
+    // content that is another one, or not there: the tag itself is
+    f.set(|s| s.sick_tags.clear());
+    let d = f.image("archaic/lines", "2", &[("n", "2")]);
+    f.set(|s| drop(s.content.insert(d.clone(), b"{}".to_vec())));
+    assert_eq!(of(None).await, Kind::Unread);
+    // its settings are not there, and the tag is
+    let (config, _, _) = support::image(&[("n", "3")]);
+    f.image("archaic/lines", "2", &[("n", "3")]);
+    f.set(|s| drop(s.content.remove(&digest(&config))));
+    assert_eq!(of(None).await, Kind::Unread);
+}
+
+/// For those that an earlier reading had and the last one does not mention.
+#[tokio::test]
+async fn tags_can_be_asked_for_by_their_names() {
+    let f = Fake::start().await;
+    let d = f.image("archaic/lines", "1", &[]);
+    let r = registry(cfg(&f));
+    let have = async |all: &[(&str, &str)]| {
+        let own = |(a, b): &(&str, &str)| (a.to_string(), b.to_string());
+        let all: Vec<_> = all.iter().map(own).collect();
+        r.have(&all).await
+    };
+    let l = "archaic/lines";
+    let there = Has::There(d);
+    assert_eq!(
+        have(&[(l, "1"), (l, "3")]).await,
+        [there.clone(), Has::Gone]
+    );
+    // only what the settings name is ever asked for, and no name is a path
+    let before = f.asked("");
+    let odd = have(&[("archaic/other", "1"), (l, "../x")]).await;
+    assert_eq!(odd, [Has::Unknown, Has::Unknown]);
+    assert_eq!(f.asked(""), before);
+    // something in front of it that knows only 404
+    f.set(|s| s.all = Some((404, "404 page not found")));
+    assert_eq!(have(&[(l, "1")]).await, [Has::Unknown]);
+    let e = registry(cfg(&f)).read().await;
+    let Err(RegistryError::Nothing(p)) = &e else {
+        panic!("{e:?}")
+    };
+    assert!(p.iter().all(|p| p.kind == Kind::Unread), "{p:?}");
+}
+
+/// Five hundred tags are not asked for one by one when nobody answers.
+#[tokio::test]
+async fn a_registry_that_does_not_answer_is_not_asked_five_hundred_times() {
+    let f = Fake::start().await;
+    f.image("archaic/lines", "1", &[]);
+    let many: Vec<_> = (0..500)
+        .map(|n| ("archaic/lines".to_owned(), format!("{n}")))
+        .collect();
+    let mut c = cfg(&f);
+    c.timeout = Duration::from_millis(300);
+    let r = registry(c);
+    f.set(|s| s.all = Some((503, "")));
+    assert_eq!(r.have(&many).await, vec![Has::Unknown; 500]);
+    assert!(f.asked("") <= 8, "{}", f.asked(""));
+    f.set(|s| s.all = Some((429, "")));
+    let before = f.asked("");
+    r.have(&many).await;
+    assert!(f.asked("") - before <= 8);
+    f.set(|s| (s.all, s.hang) = (None, true));
+    let begun = std::time::Instant::now();
+    assert_eq!(r.have(&many).await, vec![Has::Unknown; 500]);
+    assert!(begun.elapsed() < Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn a_list_that_is_cut_makes_nothing_gone() {
+    let f = Fake::start().await;
+    f.image("archaic/lines", "1", &[]);
+    f.image("archaic/other", "1", &[]);
+    let mut c = cfg(&f);
+    c.repositories.push("archaic/other".into());
+    // a next page without end
+    f.set(|s| {
+        s.page = 1;
+        s.next_page = Some("/v2/archaic/lines/tags/list?n=1".into());
+    });
+    let r = registry(c).read().await;
+    let problems = match r {
+        Ok(Reading::Whole(l) | Reading::Partly(l)) => l.problems,
+        Err(RegistryError::Nothing(p)) => p,
+        Err(e) => panic!("{e}"),
+    };
+    assert!(!problems.is_empty());
+    assert!(
+        problems.iter().all(|p| p.kind == Kind::Unread),
+        "{problems:?}"
+    );
+}
+
+/// The order is the same each time, so whatever stands before the others for good must not hide them for good.
+#[tokio::test]
+async fn one_that_never_answers_hides_no_other() {
+    let f = Fake::start().await;
+    let d = f.image("archaic/lines", "there", &[]);
+    f.set(|s| s.sick_tags.extend([("sick".to_owned(), 500)]));
+    let own = |repo: &str, tag: &str| (repo.to_owned(), tag.to_owned());
+    // no longer in the settings, not asked for
+    let mut all: Vec<_> = (0..20)
+        .map(|n| own("archaic/away", &format!("{n}")))
+        .collect();
+    all.push(own("archaic/lines", "sick"));
+    all.push(own("archaic/lines", "there"));
+    all.extend((0..200).map(|n| own("archaic/lines", &format!("{n}"))));
+    let have = registry(cfg(&f)).have(&all).await;
+    assert!(have[..21].iter().all(|h| *h == Has::Unknown));
+    assert_eq!(have[21], Has::There(d));
+    assert!(have[22..].iter().all(|h| *h == Has::Gone));
+    assert_eq!(f.asked("archaic/away"), 0);
 }

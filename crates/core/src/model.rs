@@ -126,6 +126,14 @@ pub struct ModelVersion {
     pub measures: Vec<Measure>,
     /// Unix seconds.
     pub created: Option<u64>,
+    /// False: its size or its measures could not be read just now. Those of an earlier reading still count, as a version does not
+    /// change.
+    #[serde(default = "yes")]
+    pub whole: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -318,7 +326,8 @@ impl OurFacts {
         Ok(Self(all))
     }
 
-    /// Adds what is missing, and wins over a card and over what the files show. A tag in the registry stays.
+    /// Adds what is missing, and wins over a card. A tag in the registry stays, and so does what the files themselves show: they are
+    /// what is handed over.
     pub fn fill(&self, source: &str, name: &str, version: &str, facts: &mut ModelFacts) {
         // the entry for this very version first
         let mine = |v: Option<&str>| {
@@ -335,7 +344,7 @@ impl OurFacts {
                 (&mut facts.commercial, &o.commercial),
                 (&mut facts.data, &o.data),
             ] {
-                let stays = |f: &Fact| matches!(f.from, Said::Tag | Said::File);
+                let stays = |f: &Fact| f.from != Said::Card;
                 if !to.as_ref().is_some_and(stays) && from.is_some() {
                     *to = from.as_deref().and_then(|v| Fact::new(v, Said::File));
                 }

@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use archaic_deploy_catalogue::{HfCfg, HfModel, HuggingFace, ModelSource, SourceError, Token};
+use archaic_deploy_catalogue::{
+    HfCfg, HfModel, HuggingFace, Kind, ModelSource, SourceError, Token,
+};
 use archaic_deploy_core::{Commercial, ModelFile, ModelVersion, OwnCode, Said, VersionAsk};
 use axum::Router;
 use axum::body::Body;
@@ -30,6 +32,8 @@ struct Hub {
     refuse: Option<(u16, &'static str)>,
     api_status: u16,
     api_heads: Vec<(&'static str, String)>,
+    /// Questions for this model get a 429.
+    quiet_for: Option<&'static str>,
     page: usize,
     next: Option<String>,
     /// Path and query, and what came as `Authorization`.
@@ -64,6 +68,7 @@ impl Fake {
             refuse: None,
             api_status: 200,
             api_heads: vec![],
+            quiet_for: None,
             page: 0,
             next: None,
             asked: vec![],
@@ -113,6 +118,9 @@ async fn answer(State(hub): State<Arc<Mutex<Hub>>>, req: Request) -> Response<Bo
         }
         return r;
     }
+    if h.quiet_for.is_some_and(|m| path.contains(m)) {
+        return say(429, "");
+    }
     if path == format!("/api/models/{NAME}/revision/{COMMIT}") {
         return say(200, h.card.to_string());
     }
@@ -129,6 +137,12 @@ async fn answer(State(hub): State<Arc<Mutex<Hub>>>, req: Request) -> Response<Bo
             let link = format!("<{next}>; rel=\"next\"");
             r.headers_mut().insert(header::LINK, link.parse().unwrap());
         }
+        return r;
+    }
+    if path.starts_with("/api/models/") {
+        let mut r = say(404, r#"{"error":"Repository not found"}"#);
+        r.headers_mut()
+            .insert("x-error-code", "RepoNotFound".parse().unwrap());
         return r;
     }
     let at = format!("/{NAME}/resolve/{COMMIT}/");
@@ -494,6 +508,7 @@ async fn one_that_is_gone_hides_no_other_and_a_silent_hub_is_an_error() {
     let l = h.list().await.unwrap();
     assert_eq!((l.models.len(), l.problems.len()), (1, 1));
     assert_eq!(l.problems[0].what, "org/gone");
+    assert_eq!(l.problems[0].kind, Kind::Gone);
     // the Hub in trouble: no empty list
     for status in [429, 500, 503] {
         f.set(|h| h.api_status = status);
@@ -519,6 +534,7 @@ async fn a_token_that_is_no_longer_good_does_not_empty_the_list() {
     // without an account it is how the Hub speaks of a model that is not there
     let l = HuggingFace::new(c.clone()).unwrap().list().await.unwrap();
     assert_eq!((l.models.len(), l.problems.len()), (0, 1));
+    assert_eq!(l.problems[0].kind, Kind::Unread, "it need not be so");
     c.token = Some(Token::new("hf_expired"));
     let r = HuggingFace::new(c).unwrap().list().await;
     assert_eq!(r.unwrap_err(), SourceError::Refused);
@@ -630,6 +646,7 @@ async fn the_list_says_that_a_model_is_gated() {
     });
     let l = hub(&f).list().await.unwrap();
     assert!(l.problems[0].why.contains("terms"), "{:?}", l.problems);
+    assert_eq!(l.problems[0].kind, Kind::Unread);
 }
 
 #[tokio::test]
@@ -647,6 +664,7 @@ async fn one_with_a_new_name_is_named_with_it_and_hides_no_other() {
         "{:?}",
         l.problems
     );
+    assert_eq!(l.problems[0].kind, Kind::Unread, "it is still there");
     // what cannot be a name is not repeated
     f.set(|h| h.api_heads = vec![("location", "/api/models/<b>/x/revision/1".into())]);
     let l = hub(&f).list().await.unwrap();
@@ -700,4 +718,35 @@ async fn a_small_file_is_checked_against_the_sum_that_git_has() {
     });
     let e = all(&h, &m, small, 0).await.unwrap_err();
     assert!(e.to_string().contains("not the file of that commit"), "{e}");
+}
+
+/// After a restart: one model was read, then the Hub wants quiet. The second may still be there.
+#[tokio::test]
+async fn one_that_was_not_asked_for_is_not_gone() {
+    let f = Fake::start().await;
+    let mut c = cfg(&f);
+    c.models.push(pinned("org/second", COMMIT));
+    f.set(|h| h.quiet_for = Some("org/second"));
+    let l = HuggingFace::new(c).unwrap().list().await.unwrap();
+    assert_eq!((l.models.len(), l.problems.len()), (1, 1));
+    assert_eq!(
+        (l.problems[0].what.as_str(), l.problems[0].kind),
+        ("org/second", Kind::Unread)
+    );
+}
+
+#[tokio::test]
+async fn a_list_of_files_that_is_cut_makes_no_model_gone() {
+    let f = Fake::start().await;
+    let next = format!("/api/models/{NAME}/tree/{COMMIT}?recursive=true&cursor=0");
+    f.set(|h| h.next = Some(next));
+    let l = hub(&f).list().await.unwrap();
+    assert_eq!(l.problems[0].kind, Kind::Unread, "{:?}", l.problems);
+    // a 404 of something in between is no word about the model, and the Hub's own is
+    f.set(|h| (h.next, h.api_status) = (None, 404));
+    let l = hub(&f).list().await.unwrap();
+    assert_eq!(l.problems[0].kind, Kind::Unread);
+    f.set(|h| h.api_heads = vec![("x-error-code", "RepoNotFound".into())]);
+    let l = hub(&f).list().await.unwrap();
+    assert_eq!(l.problems[0].kind, Kind::Gone);
 }

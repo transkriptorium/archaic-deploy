@@ -69,7 +69,7 @@ const NO_WEIGHTS: [&str; 8] = [
     "openvino_",
     "sampler",
 ];
-/// What comes along with any format: settings, words and texts, which nothing runs.
+/// What comes along with any format: settings, words and texts. None is a program; what a loader does with them is told in the docs.
 const BESIDE: [&str; 9] = [
     ".json",
     ".txt",
@@ -349,7 +349,7 @@ impl HuggingFace {
             s if s.is_success() => {}
             StatusCode::TOO_MANY_REQUESTS => return Err(self.too_many(r.headers())),
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN if says_gated(r.headers()) => {
-                return Err(SourceError::Unusable(ASKS.into()));
+                return Err(SourceError::Unsure(ASKS.into()));
             }
             // a wrong or expired token, or else every model would look gone
             StatusCode::UNAUTHORIZED if self.cfg.token.is_some() => {
@@ -362,15 +362,24 @@ impl HuggingFace {
                     let (a, b) = t.path().strip_prefix("/api/models/")?.split_once('/')?;
                     Some(format!("{a}/{}", b.split('/').next()?))
                 });
-                return Err(SourceError::NotThere(match name.filter(|n| is_name(n)) {
+                return Err(SourceError::Unsure(match name.filter(|n| is_name(n)) {
                     Some(n) => format!("it is called {n} now: give it that name in the settings"),
                     None => "the Hub sends us on for it".into(),
                 }));
             }
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND => {
-                return Err(SourceError::NotThere(
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                return Err(SourceError::Unsure(
                     "not there, or not open to this account".into(),
                 ));
+            }
+            StatusCode::NOT_FOUND => {
+                // the Hub says what is missing; a bare 404 can come from something in front of it
+                let own = r.headers().get("x-error-code");
+                let own = own.is_some_and(|c| c == "RepoNotFound" || c == "RevisionNotFound");
+                return Err(match own {
+                    true => SourceError::NotThere("this commit".into()),
+                    false => SourceError::Unsure("the answer is 404, and not the Hub's own".into()),
+                });
             }
             s => return other(format!("the Hub answers {}", s.as_u16())),
         }
@@ -390,7 +399,7 @@ impl HuggingFace {
         let (mut files, mut git) = (Vec::new(), HashMap::new());
         for _ in 0..MAX_PAGES {
             let (head, v) = self.json(url.clone()).await?;
-            let odd = || SourceError::Unusable("the Hub lists something that is no file".into());
+            let odd = || SourceError::Unsure("the Hub lists something that is no file".into());
             for e in v.as_array().ok_or_else(odd)? {
                 match e["type"].as_str().ok_or_else(odd)? {
                     "directory" => continue,
@@ -409,7 +418,7 @@ impl HuggingFace {
                     sha256: e["lfs"]["oid"].as_str().map(str::to_owned),
                 });
                 if files.len() > MAX_FILES {
-                    return Err(SourceError::Unusable(format!(
+                    return Err(SourceError::Unsure(format!(
                         "it has more than {MAX_FILES} files"
                     )));
                 }
@@ -423,13 +432,13 @@ impl HuggingFace {
                 };
             };
             if next.origin() != self.cfg.url.origin() {
-                return Err(SourceError::Unusable(
+                return Err(SourceError::Unsure(
                     "its next page is on another host".into(),
                 ));
             }
             url = next;
         }
-        Err(SourceError::Unusable(format!(
+        Err(SourceError::Unsure(format!(
             "its files fill more than {MAX_PAGES} pages"
         )))
     }
@@ -445,7 +454,7 @@ impl HuggingFace {
         let url = self.at(&["api/models", &m.name, "revision", &m.commit]);
         let (_, card) = self.json(url).await?;
         if card["sha"].as_str() != Some(&m.commit) {
-            return Err(SourceError::Unusable(
+            return Err(SourceError::Unsure(
                 "the Hub answers for another commit".into(),
             ));
         }
@@ -486,6 +495,7 @@ impl HuggingFace {
             facts,
             measures: vec![],
             created: None,
+            whole: true,
         };
         let new = Arc::new(Known { v, files, git });
         let mut k = self.known.lock().unwrap_or_else(PoisonError::into_inner);
@@ -557,10 +567,8 @@ impl ModelSource for HuggingFace {
                 Err(e) => {
                     problems.push(Problem {
                         what: m.name.clone(),
-                        why: match &e {
-                            SourceError::NotThere(w) => w.clone(),
-                            e => e.to_string(),
-                        },
+                        why: e.to_string(),
+                        kind: e.kind(),
                     });
                     if matches!(e, SourceError::Silent | SourceError::Other(_)) {
                         trouble.get_or_insert(e);

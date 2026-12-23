@@ -9,7 +9,7 @@ use futures_util::{Stream, StreamExt, stream};
 use reqwest::header::CONTENT_RANGE;
 use serde::{Deserialize, Serialize};
 
-use crate::{Problem, http};
+use crate::{Kind, Problem, http};
 
 /// No text of it holds an account.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -26,8 +26,23 @@ pub enum SourceError {
     /// It is there and can't be deployed as it is.
     #[error("{0}")]
     Unusable(String),
+    /// About this one model, no answer that is clear.
+    #[error("{0}")]
+    Unsure(String),
     #[error("the source cannot be read: {0}")]
     Other(String),
+}
+
+impl SourceError {
+    /// What it means for the one model that it is about.
+    pub(crate) fn kind(&self) -> Kind {
+        match self {
+            Self::NotThere(_) | Self::Unusable(_) => Kind::Gone,
+            Self::Settings(_) | Self::Refused | Self::Silent | Self::Unsure(_) | Self::Other(_) => {
+                Kind::Unread
+            }
+        }
+    }
 }
 
 impl From<ModelError> for SourceError {

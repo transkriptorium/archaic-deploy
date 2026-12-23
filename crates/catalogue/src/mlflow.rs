@@ -2,7 +2,7 @@
 //! that made them, or from a logged model (`models:/m-...`, how MLflow 3 registers). The address a version calls its
 //! `source` is read, never called.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -18,7 +18,8 @@ use serde_json::Value;
 use url::Url;
 
 use crate::{
-    Account, ByteStream, ModelListing, ModelSource, Problem, SourceError, http, source::rest_of,
+    Account, ByteStream, Kind, ModelListing, ModelSource, Problem, SourceError, http,
+    source::rest_of,
 };
 
 /// Versions whose run and files are looked at at once.
@@ -249,7 +250,10 @@ impl Mlflow {
     /// The answer to a question, or why there is none; `NotThere` names nothing yet.
     async fn send(&self, r: reqwest::RequestBuilder) -> R<reqwest::Response> {
         let r = r.send().await;
-        let r = r.map_err(|e| SourceError::Other(http::text(e)))?;
+        Self::good(r.map_err(|e| SourceError::Other(http::text(e)))?)
+    }
+
+    fn good(r: reqwest::Response) -> R<reqwest::Response> {
         match r.status() {
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(SourceError::Refused),
             StatusCode::NOT_FOUND => Err(SourceError::NotThere(String::new())),
@@ -269,7 +273,19 @@ impl Mlflow {
         query: &[(&str, &str)],
     ) -> R<T> {
         let r = self.ask(&format!("api/2.0/mlflow/{path}"), query);
-        let r = self.send(r.timeout(Duration::from_secs(10))).await?;
+        let r = r.timeout(Duration::from_secs(10)).send().await;
+        let r = r.map_err(|e| SourceError::Other(http::text(e)))?;
+        if r.status() == StatusCode::NOT_FOUND {
+            // its own word for it: a page of something in between can be a 404 too
+            let b = http::body(r).await.ok();
+            let v = b.and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+            let own = v.is_some_and(|v| v["error_code"] == "RESOURCE_DOES_NOT_EXIST");
+            return Err(match own {
+                true => SourceError::NotThere(String::new()),
+                false => SourceError::Other("MLflow answers 404 and not in its own words".into()),
+            });
+        }
+        let r = Self::good(r)?;
         let b = http::body(r).await.map_err(|e| {
             SourceError::Other(match e {
                 http::Cut::TooBig => "an answer is too big to be read".into(),
@@ -470,7 +486,7 @@ impl Mlflow {
     }
 
     /// The version with what its tags and its model's say now.
-    fn build(&self, v: &Version, m: Option<&Model>, k: Known) -> ModelVersion {
+    fn build(&self, v: &Version, m: Option<&Model>, k: Known, whole: bool) -> ModelVersion {
         let version = word(&v.version);
         let tag = |key: &str| {
             let of = |tags: &[Value]| {
@@ -508,6 +524,7 @@ impl Mlflow {
                 .ok()
                 .map(|ms| ms / 1000),
             version,
+            whole,
         }
     }
 
@@ -528,6 +545,7 @@ impl Mlflow {
                 problems.push(Problem {
                     what: format!("{what} {name}"),
                     why: clean(&format!("not what was expected: {e}"), 200),
+                    kind: Kind::Gone,
                 })
             })
             .ok()
@@ -589,7 +607,10 @@ impl Mlflow {
         }
         match self.look(&v).await {
             (_, Some(e)) => Err(e),
-            (k, None) => Ok(self.build(&v, Some(&m), k)),
+            (k, None) => {
+                let whole = k.size.is_some() || k.outside;
+                Ok(self.build(&v, Some(&m), k, whole))
+            }
         }
     }
 
@@ -635,6 +656,7 @@ impl ModelSource for Mlflow {
         problems.extend(odd.iter().map(|v| Problem {
             what: clean(&v.name, 100),
             why: "its name or version holds characters that are not read".into(),
+            kind: Kind::Gone,
         }));
         // what is gone is forgotten, and what is new is looked at, as far as the time goes
         let there: HashSet<Which> = fine.iter().map(|v| which(v)).collect();
@@ -662,13 +684,17 @@ impl ModelSource for Mlflow {
                 })
                 .collect()
         };
-        let mut left = new.len();
+        let mut left: BTreeSet<Which> = {
+            let known = self.known();
+            let all = fine.iter().map(|v| which(v));
+            all.filter(|w| !known.contains_key(w)).collect()
+        };
         let mut partly = HashMap::new();
         let mut looking = stream::iter(new).buffer_unordered(AT_ONCE);
         while let Ok(Some((w, ready, (k, failed)))) =
             tokio::time::timeout_at(deadline, looking.next()).await
         {
-            left -= 1;
+            left.remove(&w);
             match failed {
                 None if ready && (k.size.is_some() || k.outside) => {
                     tried().remove(&w);
@@ -680,15 +706,28 @@ impl ModelSource for Mlflow {
                     problems.push(Problem {
                         what: format!("{} {}", w.0, w.1),
                         why: e.to_string(),
+                        // it is listed, and not `whole`
+                        kind: Kind::Note,
                     });
                     partly.insert(w, k);
                 }
             }
         }
-        if left > 0 {
+        if !left.is_empty() {
+            let some: Vec<String> = left
+                .iter()
+                .take(5)
+                .map(|w| format!("{} {}", w.0, w.1))
+                .collect();
+            let more = match left.len() - some.len() {
+                0 => String::new(),
+                n => format!(" and {n} more"),
+            };
+            let left = left.len();
             problems.push(Problem {
                 what: self.cfg.url.host_str().unwrap_or_default().into(),
-                why: format!("{left} versions were not looked at in time, so their size and measures are not known yet: the next reading goes on with them"),
+                why: format!("{left} versions were not looked at in time, so their size and measures are not known yet: the next reading goes on with them ({}{more})", some.join(", ")),
+                kind: Kind::Note,
             });
         }
         let known = self.known().clone();
@@ -701,6 +740,7 @@ impl ModelSource for Mlflow {
                     v,
                     models.get(v.name.as_str()).copied(),
                     k.unwrap_or_default(),
+                    known.contains_key(&w),
                 )
             })
             .collect();

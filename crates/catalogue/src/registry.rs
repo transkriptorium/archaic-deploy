@@ -6,14 +6,14 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use archaic_deploy_core::{Described, clean, describe_labels};
-use futures_util::{StreamExt, TryStreamExt, stream};
+use futures_util::{StreamExt, TryStreamExt, future::join_all, stream};
 use reqwest::header::{ACCEPT, HeaderMap, LINK, WWW_AUTHENTICATE};
 use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use url::Url;
 
-use crate::{Account, Problem, http};
+use crate::{Account, Kind, Problem, http};
 
 /// Requests in flight at once.
 const AT_ONCE: usize = 8;
@@ -96,13 +96,24 @@ pub struct Listing {
     pub problems: Vec<Problem>,
 }
 
-/// `Whole` replaces an earlier reading. Of one that is `Partly` read, what stands in `problems` is missing though it may be there:
-/// an earlier reading of it is still the best there is.
+/// Of one that is `Partly` read something is missing, and not everything that is missing stands in `problems`. What an earlier
+/// reading had is over only when a problem of its name is `Kind::Gone`, or when `Registry::have` says so.
 #[derive(Debug, Clone, PartialEq)]
 #[must_use]
 pub enum Reading {
     Whole(Listing),
     Partly(Listing),
+}
+
+/// What `Registry::have` finds for one tag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Has {
+    /// It names this digest now.
+    There(String),
+    /// The registry says that it is not there.
+    Gone,
+    /// It gives no clear answer, or was not asked.
+    Unknown,
 }
 
 #[derive(Clone)]
@@ -124,14 +135,18 @@ enum Way {
 #[derive(Debug)]
 enum No {
     Status(StatusCode),
+    /// The registry says so in its own words. A bare 404 can come from something in front of it.
+    NotThere,
     /// No answer, or not all of it.
     Gone(String),
     /// It would have the account sent to a host the settings do not trust.
     Realm,
     /// It keeps its content on another host.
     Elsewhere,
-    /// An answer that cannot be used.
+    /// An answer that cannot be used. The next one may be better.
     Wrong(String),
+    /// It was read whole, and is nothing for us.
+    Unfit(String),
 }
 
 impl No {
@@ -148,6 +163,13 @@ impl No {
             || matches!(self, No::Status(s) if s.is_server_error())
     }
 
+    fn kind(&self) -> Kind {
+        match self {
+            No::Unfit(_) | No::NotThere => Kind::Gone,
+            _ => Kind::Unread,
+        }
+    }
+
     fn refused(&self) -> bool {
         matches!(
             self,
@@ -158,7 +180,7 @@ impl No {
     fn why(&self) -> String {
         match self {
             no if no.refused() => "the account may not read it".into(),
-            No::Status(StatusCode::NOT_FOUND) => "not there".into(),
+            No::NotThere => "not there".into(),
             No::Status(s) => format!("the registry answers {}", s.as_u16()),
             No::Realm => {
                 "it wants its account sent to another host, which the settings do not trust".into()
@@ -166,7 +188,7 @@ impl No {
             No::Elsewhere => {
                 "it keeps its content on another host, which is not followed: no image says what it is".into()
             }
-            No::Gone(w) | No::Wrong(w) => clean(w, 200),
+            No::Gone(w) | No::Wrong(w) | No::Unfit(w) => clean(w, 200),
         }
     }
 }
@@ -178,6 +200,20 @@ impl From<No> for RegistryError {
             false => Self::Other(n.why()),
         }
     }
+}
+
+/// Whether the registry itself says that there is no such thing, and not a page of something in front of it.
+fn unknown(body: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct Says {
+        errors: Vec<One>,
+    }
+    #[derive(Deserialize)]
+    struct One {
+        code: String,
+    }
+    let own = |e: &One| matches!(e.code.as_str(), "MANIFEST_UNKNOWN" | "NAME_UNKNOWN");
+    serde_json::from_slice::<Says>(body).is_ok_and(|s| s.errors.iter().any(own))
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -304,6 +340,58 @@ impl Registry {
             .unwrap_or(Err(RegistryError::Silent))
     }
 
+    /// Whether these tags, each with its repository, are there now: for those that an earlier reading had and the last one does
+    /// not mention. One answer for each, in their order. All of it takes at most the time of one reading, and it ends when the
+    /// registry wants fewer questions, or when eight in a row have no clear answer: then it is the registry and not the tag.
+    pub async fn have(&self, tags: &[(String, String)]) -> Vec<Has> {
+        let mut all = vec![Has::Unknown; tags.len()];
+        let named =
+            |(repo, tag): &(String, String)| self.cfg.repositories.contains(repo) && is_tag(tag);
+        let asks: Vec<usize> = (0..tags.len()).filter(|&i| named(&tags[i])).collect();
+        let ask = async {
+            for some in asks.chunks(AT_ONCE) {
+                let ones = some.iter().map(|&i| self.has(&tags[i].0, &tags[i].1));
+                let found = join_all(ones).await;
+                let quiet = |f: &Result<Has, No>| {
+                    matches!(f, Err(No::Status(StatusCode::TOO_MANY_REQUESTS)))
+                };
+                let end = found.iter().any(quiet) || found.iter().all(Result::is_err);
+                for (&i, f) in some.iter().zip(found) {
+                    all[i] = f.unwrap_or(Has::Unknown);
+                }
+                if end {
+                    break;
+                }
+            }
+        };
+        // what had no answer in time has none
+        let _ = tokio::time::timeout(self.cfg.timeout, ask).await;
+        all
+    }
+
+    /// An error is no clear answer.
+    async fn has(&self, repo: &str, tag: &str) -> Result<Has, No> {
+        match self.manifest(repo, tag).await {
+            Ok((head, _)) => {
+                let d = head.get("docker-content-digest");
+                let d = d.and_then(|v| v.to_str().ok()).filter(|d| is_digest(d));
+                d.map(|d| Has::There(d.to_owned()))
+                    .ok_or_else(|| No::Wrong("no digest".into()))
+            }
+            Err(No::NotThere) => Ok(Has::Gone),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// What a tag names. A HEAD has no words for why there is nothing, so then it is asked once more.
+    async fn manifest(&self, repo: &str, tag: &str) -> Result<(HeaderMap, Vec<u8>), No> {
+        let url = self.at(repo, &format!("manifests/{tag}"))?;
+        match self.ask(Method::HEAD, repo, url.clone()).await {
+            Err(No::Status(StatusCode::NOT_FOUND)) => self.ask(Method::GET, repo, url).await,
+            r => r,
+        }
+    }
+
     /// How many digests are known.
     pub fn remembered(&self) -> usize {
         lock(&self.known).len()
@@ -337,6 +425,13 @@ impl Registry {
                 continue;
             }
             return match r.status() {
+                StatusCode::NOT_FOUND => {
+                    let b = http::body(r).await?;
+                    Err(match unknown(&b) {
+                        true => No::NotThere,
+                        false => No::Status(StatusCode::NOT_FOUND),
+                    })
+                }
                 s if s.is_redirection() => Err(No::Elsewhere),
                 s if !s.is_success() => Err(No::Status(s)),
                 _ => Ok((r.headers().clone(), http::body(r).await?)),
@@ -426,7 +521,12 @@ impl Registry {
             return Err(No::Wrong("not a sha256 digest".into()));
         }
         let url = self.at(repo, &format!("{kind}/{digest}"))?;
-        let (_, body) = self.ask(Method::GET, repo, url).await?;
+        // it is the content that is not there, and not the tag
+        let r = self.ask(Method::GET, repo, url).await.map_err(|e| match e {
+            No::NotThere => No::Wrong("its content is not there".into()),
+            e => e,
+        });
+        let (_, body) = r?;
         match digest_of(&body) == digest {
             true => Ok(body),
             false => Err(No::Wrong("its content is not what its digest says".into())),
@@ -467,8 +567,7 @@ impl Registry {
             labels: Option<BTreeMap<String, String>>,
         }
 
-        let url = self.at(repo, &format!("manifests/{tag}"))?;
-        let (head, _) = self.ask(Method::HEAD, repo, url).await?;
+        let (head, _) = self.manifest(repo, tag).await?;
         let digest = head
             .get("docker-content-digest")
             .and_then(|v| v.to_str().ok())
@@ -486,7 +585,7 @@ impl Registry {
         let mut variant = None;
         if let Some(entries) = m.manifests.take() {
             if m.config.is_some() {
-                return Err(No::Wrong(MIXED.into()));
+                return Err(No::Unfit(MIXED.into()));
             }
             // what a build adds about itself stands there too, for the platform `unknown`
             let of = |p: &Part| {
@@ -498,9 +597,9 @@ impl Registry {
             let mut fit: Vec<_> = entries.iter().filter_map(|p| Some((of(p)?, p))).collect();
             fit.sort_by(|a, b| a.0.cmp(&b.0));
             let (v, p) = match &fit[..] {
-                [] => return Err(No::Wrong(NONE.into())),
+                [] => return Err(No::Unfit(NONE.into())),
                 [a, b, ..] if a.0 == b.0 => {
-                    return Err(No::Wrong("two images for the same linux/amd64".into()));
+                    return Err(No::Unfit("two images for the same linux/amd64".into()));
                 }
                 [(v, p), ..] => (v, p),
             };
@@ -508,12 +607,12 @@ impl Registry {
             m = json(&self.content(repo, "manifests", &image_digest).await?)?;
         }
         let (Some(config), None) = (m.config, &m.manifests) else {
-            return Err(No::Wrong(MIXED.into()));
+            return Err(No::Unfit(MIXED.into()));
         };
         let c: Config = json(&self.content(repo, "blobs", &config.digest).await?)?;
         // an index can say another platform than the image itself
         if !ours(&c.platform) {
-            return Err(No::Wrong(NONE.into()));
+            return Err(No::Unfit(NONE.into()));
         }
         let parts = m.layers.iter().chain([&config]);
         let k = Known {
@@ -537,15 +636,15 @@ impl Registry {
         let mut elsewhere = false;
         let max = self.cfg.max_tags;
         for repo in &self.cfg.repositories {
-            let mut say = |why| {
+            let mut say = |why, kind| {
                 let what = repo.clone();
-                problems.push(Problem { what, why });
+                problems.push(Problem { what, why, kind });
             };
             let (tags, odd) = match self.tags(repo).await {
                 Ok(t) => t,
                 Err(e) if e.whole() => return Err(e.into()),
                 Err(e) => {
-                    say(e.why());
+                    say(e.why(), e.kind());
                     failed = true;
                     if e.trouble() {
                         trouble.get_or_insert(e);
@@ -554,17 +653,21 @@ impl Registry {
                 }
             };
             if odd > 0 {
-                say(format!("{odd} names in its list are no tags"));
+                say(format!("{odd} names in its list are no tags"), Kind::Note);
             }
             if tags.len() > max {
                 let left = tags.len() - max;
-                say(format!("{left} of {} tags are not read", tags.len()));
+                say(
+                    format!("{left} of {} tags are not read", tags.len()),
+                    Kind::Note,
+                );
+                failed = true;
             }
-            asks.extend(tags.into_iter().take(max).map(|t| (repo, t)));
+            asks.extend(tags.into_iter().take(max).map(|t| (repo.clone(), t)));
         }
         let read: Vec<_> = stream::iter(asks)
             .map(|(repo, tag)| async move {
-                match self.one(repo, &tag).await {
+                match self.one(&repo, &tag).await {
                     Err(e) if e.whole() => Err(RegistryError::from(e)),
                     r => Ok((repo, tag, r)),
                 }
@@ -572,7 +675,7 @@ impl Registry {
             .buffered(AT_ONCE)
             .try_collect()
             .await?;
-        let mut images: BTreeMap<(&String, String), Image> = BTreeMap::new();
+        let mut images: BTreeMap<(String, String), Image> = BTreeMap::new();
         for (repo, tag, r) in read {
             match r {
                 Ok((digest, k)) => {
@@ -586,7 +689,9 @@ impl Registry {
                         image_digest: k.image_digest,
                         platform: k.platform,
                     };
-                    let i = images.entry((repo, digest.clone())).or_insert_with(new);
+                    let i = images
+                        .entry((repo.clone(), digest.clone()))
+                        .or_insert_with(new);
                     i.tags.push(tag);
                 }
                 Err(No::Elsewhere) if std::mem::replace(&mut elsewhere, true) => {}
@@ -595,7 +700,11 @@ impl Registry {
                         No::Elsewhere => self.cfg.host.clone(),
                         _ => format!("{repo}:{tag}"),
                     };
-                    problems.push(Problem { what, why: e.why() });
+                    problems.push(Problem {
+                        what,
+                        why: e.why(),
+                        kind: e.kind(),
+                    });
                     failed = true;
                     if e.trouble() {
                         trouble.get_or_insert(e);

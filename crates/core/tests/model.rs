@@ -231,7 +231,7 @@ fn a_tag_wins_over_our_file_fact_by_fact() {
 
 /// A card says what its author calls it, and only we know what one of our services can read.
 #[test]
-fn our_file_wins_over_a_card_and_over_what_the_files_show() {
+fn our_file_wins_over_a_card_and_not_over_the_files_themselves() {
     let ours = OurFacts::from_yaml(
         "- {source: huggingface, name: org/x, task: line-reading, format: onnx, licence: MIT}\n\
          - {source: huggingface, name: org/x, version: abc, task: layout}\n",
@@ -246,7 +246,7 @@ fn our_file_wins_over_a_card_and_over_what_the_files_show() {
     ours.fill("huggingface", "org/x", "abc", &mut f);
     let of = |f: &Option<Fact>| f.as_ref().map(|f| (f.value.clone(), f.from));
     assert_eq!(of(&f.task), Some(("layout".into(), Said::File)));
-    assert_eq!(of(&f.format), Some(("onnx".into(), Said::File)));
+    assert_eq!(of(&f.format), Some(("torch".into(), Said::Files)));
     // what we don't say stays
     assert_eq!(of(&f.architecture), Some(("vit".into(), Said::Card)));
 }
