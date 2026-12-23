@@ -25,10 +25,10 @@ serde_json.workspace = true
 sysinfo.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
+url.workspace = true
 
 [dev-dependencies]
 tower.workspace = true
-url.workspace = true
 
 [[bin]]
 name = "archaic-deploy-node"

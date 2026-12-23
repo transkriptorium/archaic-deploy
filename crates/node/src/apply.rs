@@ -23,7 +23,7 @@ use archaic_deploy_fleet::wire::{ApplyEvent, Leases, NodeApply, NodeEvent, Phase
 use serde::{Deserialize, Serialize};
 use tokio::sync::{OwnedMutexGuard, broadcast};
 
-use crate::owned::is_owned;
+use crate::owned::{AtItsAddress, is_owned};
 use crate::policy::PolicyHost;
 use crate::state::write_private;
 
@@ -108,6 +108,11 @@ impl Node {
         };
         let check = host.clone();
         let host: Arc<dyn Host> = host;
+        let probe: Arc<dyn Probe> = Arc::new(AtItsAddress {
+            inner: probe,
+            host: host.clone(),
+            fleet: fleet.clone(),
+        });
         let wait = Duration::from_secs(timing.start_timeout_secs);
         let m = Arc::new(Manager::new(
             [(me.clone(), host.clone())].into(),

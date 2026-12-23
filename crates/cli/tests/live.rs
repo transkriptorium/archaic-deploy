@@ -46,6 +46,7 @@ fn one(dep: &str) -> ManagedContainer {
         port: None,
         port_ip: None,
         image: String::new(),
+        address: None,
     }
 }
 

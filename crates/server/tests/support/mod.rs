@@ -41,6 +41,7 @@ impl FakeHost {
             image: String::new(),
             port: None,
             port_ip: None,
+            address: None,
         });
     }
     pub fn set_container_state(&self, id: &str, state: ContainerState) {
@@ -95,6 +96,7 @@ impl ContainerRuntime for FakeHost {
                 image: spec.image.clone(),
                 port: None,
                 port_ip: None,
+                address: None,
             });
             (id.clone(), g.start_gate.clone())
         };

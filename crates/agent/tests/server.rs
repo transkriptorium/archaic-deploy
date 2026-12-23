@@ -218,6 +218,12 @@ async fn policy_refuses_dangerous_specs_before_the_host() {
     let cpath = |c: &str| json!({"mounts": [{"host_path": root().join("m1").to_str().unwrap(), "container_path": c, "read_only": true}]});
     let cases = [
         ("image", json!({"image": "evil/x"})),
+        // an agent has no network without a way out, so it starts nothing that needs walls
+        ("closed", json!({"closed": "function"})),
+        (
+            "glue without walls",
+            json!({"image": "registry.example/archaic/glue-crop:1"}),
+        ),
         ("socket", json!({"mounts": mount("/var/run/docker.sock")})),
         (
             "socket under root",

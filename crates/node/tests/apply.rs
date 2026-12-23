@@ -64,6 +64,7 @@ fn running(d: &Deployment, id: &str, fleet: &str) -> ManagedContainer {
         image: spec.image,
         port: Some(d.placement.port.into_inner()),
         port_ip: None,
+        address: None,
     }
 }
 

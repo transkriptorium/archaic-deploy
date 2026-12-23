@@ -65,6 +65,7 @@ impl ContainerRuntime for FakeHost {
             image: spec.image.clone(),
             port: spec.publish.map(|p| p.1),
             port_ip: spec.publish.map(|p| p.0),
+            address: None,
         });
         Ok(id)
     }

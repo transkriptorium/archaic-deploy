@@ -174,6 +174,7 @@ fn hash_golden_vector() {
         gpu: 1,
         cpu_only: false,
         mounts: vec![base_mount()],
+        closed: None,
     };
     assert_eq!(
         hash(&s),

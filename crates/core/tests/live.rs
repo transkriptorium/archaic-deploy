@@ -17,6 +17,7 @@ fn from_managed_reads_hash_and_fleet_labels() {
         image: "img@sha256:1".into(),
         port: Some(8300),
         port_ip: None,
+        address: None,
     };
     let l = Live::from_managed(HostName::try_new("gpu1").unwrap(), &m);
     assert_eq!(l.spec_hash.as_deref(), Some("abc"));

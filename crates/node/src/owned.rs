@@ -2,7 +2,14 @@
 //! label. Every node path that lists, reports or stops containers goes
 //! through here, so one that forgets the filter does not compile into use.
 
-use archaic_deploy_core::{ContainerRuntime, HostError, LABEL_FLEET, ManagedContainer};
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+
+use archaic_deploy_core::{
+    ContainerRuntime, Host, HostError, LABEL_FLEET, ManagedContainer, Observed, Probe, ServiceKind,
+};
+use async_trait::async_trait;
+use url::Url;
 
 /// The managed containers labelled with `fleet`; agent-managed ones (no fleet
 /// label) and other fleets' are not returned.
@@ -27,4 +34,37 @@ pub async fn stop_owned(host: &dyn ContainerRuntime, fleet: &str) -> Result<usiz
         host.stop(&c.id).await?;
     }
     Ok(mine.len())
+}
+
+/// Where this machine reaches a container: its own address on the network without a way out, else `127.0.0.1` and its port, and nowhere else.
+pub(crate) fn reached_at(c: &ManagedContainer) -> Option<SocketAddr> {
+    let here = Ipv4Addr::LOCALHOST.into();
+    if c.port_ip != Some(here) {
+        return None;
+    }
+    c.address.or(c.port.map(|p| SocketAddr::new(here, p)))
+}
+
+/// Asks a service at the address where it is reached. A deployment says `127.0.0.1` and its port also when nothing is published there.
+pub(crate) struct AtItsAddress {
+    pub inner: Arc<dyn Probe>,
+    pub host: Arc<dyn Host>,
+    pub fleet: String,
+}
+
+#[async_trait]
+impl Probe for AtItsAddress {
+    // shortcut: lists the host's containers for each question, as `PolicyHost::state` does.
+    async fn probe(&self, base: &Url, kind: ServiceKind) -> Observed {
+        let all = owned_containers(self.host.as_ref(), &self.fleet).await;
+        let of = |c: &ManagedContainer| {
+            c.address
+                .filter(|_| c.port.is_some() && c.port == base.port())
+        };
+        let own = all.iter().flatten().find_map(of);
+        match own.and_then(|a| Url::parse(&format!("http://{a}")).ok()) {
+            Some(at) => self.inner.probe(&at, kind).await,
+            None => self.inner.probe(base, kind).await,
+        }
+    }
 }

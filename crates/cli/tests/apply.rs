@@ -125,6 +125,7 @@ impl ContainerRuntime for Fake {
             image: spec.image.clone(),
             port,
             port_ip: spec.publish.map(|p| p.0),
+            address: None,
         });
         Ok(id)
     }
@@ -301,6 +302,7 @@ fn mc(dep: &Deployment, fleet: Option<&str>, hash: bool) -> ManagedContainer {
         image: container_spec(dep, None).unwrap().image,
         port: Some(dep.placement.port.into_inner()),
         port_ip: None,
+        address: None,
     }
 }
 
@@ -321,6 +323,7 @@ fn stray(name: &str, fleet: &str) -> ManagedContainer {
         image: "x".into(),
         port: Some(9999),
         port_ip: None,
+        address: None,
     }
 }
 

@@ -32,6 +32,9 @@ pub struct ManagedContainer {
     /// The host address `port` is published on, when the runtime reports it.
     #[serde(default)]
     pub port_ip: Option<std::net::IpAddr>,
+    /// Where it answers when it is on a network without a way out: nothing is published there, and `port` is only the one it was given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<std::net::SocketAddr>,
 }
 
 #[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]

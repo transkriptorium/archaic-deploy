@@ -50,6 +50,7 @@ impl FakeHost {
             image: String::new(),
             port: None,
             port_ip: None,
+            address: None,
         });
     }
     /// What `archaic-deploy` leaves for `d` when someone else runs it: a new container in the place of any other.
@@ -66,6 +67,7 @@ impl FakeHost {
             image: spec.image,
             port: None,
             port_ip: None,
+            address: None,
         });
     }
     /// Someone else removes the container of `deployment`.
@@ -152,6 +154,7 @@ impl ContainerRuntime for FakeHost {
                 image: spec.image.clone(),
                 port: None,
                 port_ip: None,
+                address: None,
             });
             (id.clone(), g.start_gate.clone())
         };

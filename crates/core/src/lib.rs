@@ -2,6 +2,7 @@
 
 pub mod apply;
 pub mod catalogue;
+mod closed;
 pub mod config;
 pub mod derive;
 pub mod describe;
@@ -22,6 +23,7 @@ pub mod types;
 
 pub use apply::*;
 pub use catalogue::*;
+pub use closed::*;
 pub use config::*;
 pub use derive::*;
 pub use describe::*;
