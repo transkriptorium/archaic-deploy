@@ -265,3 +265,42 @@ fn a_scratch_folder_is_the_containers_own() {
     // the same content has the same folder and the same hash, which its label has
     assert_eq!(one("1"), a);
 }
+
+/// While one replaces the other both are there, in any order.
+#[test]
+fn of_two_containers_a_deployments_own_is_the_one_with_its_content() {
+    let d = dep("vllm", VLLM);
+    let c = |id: &str, hash: &str, fleet: Option<&str>| {
+        let mut labels =
+            std::collections::BTreeMap::from([(LABEL_SPEC_HASH.to_string(), hash.to_string())]);
+        labels.extend(fleet.map(|f| (LABEL_FLEET.to_string(), f.to_string())));
+        ManagedContainer {
+            name: String::new(),
+            id: ContainerId(id.into()),
+            deployment: d.name.clone(),
+            state: ContainerState::Running,
+            labels,
+            image: String::new(),
+            port: None,
+            port_ip: None,
+        }
+    };
+    let hash = hash_of(&d).unwrap();
+    let f = "f".to_string();
+    let (new, old) = (
+        c("new", &hash, Some("f")),
+        c("old", "of another content", Some("f")),
+    );
+    let theirs = c("theirs", &hash, None);
+    for all in [
+        [theirs.clone(), new.clone(), old.clone()],
+        [old.clone(), new.clone(), theirs.clone()],
+    ] {
+        assert_eq!(own_container(&all, &d, Some(&f)), Some(&new));
+    }
+    // it is still that deployment's when there is no better
+    assert_eq!(
+        own_container(&[theirs, old.clone()], &d, Some(&f)),
+        Some(&old)
+    );
+}

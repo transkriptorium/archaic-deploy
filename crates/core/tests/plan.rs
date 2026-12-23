@@ -350,3 +350,26 @@ fn of_two_containers_the_one_with_the_content_stays() {
     assert_eq!(of(Action::Delete).container, Some(live[0].id.clone()));
     assert!(of(Action::Delete).reason.contains("replaced"));
 }
+
+/// Each that goes beside is there twice at the same time.
+#[test]
+fn two_changes_on_one_card_share_its_room() {
+    let mut p = placed("v/v:1", 8300, "0.3");
+    let mut second = p.deployments[0].clone();
+    second.name = DeploymentName::try_new("vllm-org-a-1").unwrap();
+    second.placement.port = Port::try_new(8302).unwrap();
+    p.deployments.push(second);
+    p.budgets[0].always_on_mib *= 2;
+    let mut live = live_of(&p, Some(F));
+    for (n, l) in live.iter_mut().enumerate() {
+        l.spec_hash = Some("of another content".into());
+        l.port = Some(8303 + n as u16);
+    }
+    // 1000 in all: two of 300, and room for one more
+    let pl = plan(&p, &live);
+    assert_eq!(pl.items[0].interrupts, None);
+    assert!(matches!(
+        pl.items[1].interrupts,
+        Some(Interrupts::NoRoom { .. })
+    ));
+}
