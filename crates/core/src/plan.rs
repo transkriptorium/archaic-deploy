@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    ContainerId, ContainerState, Deployment, DeploymentName, GpuInfo, HostName, Live, Placed,
-    Placement, PolicyKind, container_spec, requested_mib, spec_hash,
+    ContainerId, Deployment, DeploymentName, GpuInfo, HostName, Live, Placed, Placement,
+    PolicyKind, container_spec, requested_mib, spec_hash,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,34 +121,18 @@ pub fn make_plan(
                     })
                     .map(|i| (i, true))
             });
-        // an on-demand one sleeps until somebody needs it, unless it is to take over from one of its name elsewhere
-        let comes_back = |me: usize| {
-            let elsewhere = |(n, l): (usize, &Live)| {
-                n != me
-                    && l.is_ours(fleet)
-                    && l.deployment == d.name
-                    && l.state == ContainerState::Running
-            };
-            d.policy.kind == PolicyKind::AlwaysOn || live.iter().enumerate().any(elsewhere)
-        };
         let (action, from, reason, container) = match found {
             None => (Action::Create, None, "not running".to_string(), None),
             Some((i, adopt)) => {
                 taken[i] = true;
                 let l = &live[i];
-                let runs = l.state == ContainerState::Running;
-                // Docker names no port of a container that does not run
-                if runs && l.port.is_none() {
+                if l.port.is_none() {
                     unknown_port.push(l.deployment.to_string());
                 }
                 // shortcut: gpu and bind are not observable, so `from` assumes the planned ones
                 let mut from = d.placement.clone();
                 from.host = l.host.clone();
-                if let Some(p) = l
-                    .port
-                    .filter(|_| runs)
-                    .and_then(|p| crate::Port::try_new(p).ok())
-                {
+                if let Some(p) = l.port.and_then(|p| crate::Port::try_new(p).ok()) {
                     from.port = p;
                 }
                 let moved = from.host != d.placement.host || from.port != d.placement.port;
@@ -159,8 +143,6 @@ pub fn make_plan(
                     )
                 } else if moved {
                     (Action::Move, "placement differs")
-                } else if !runs && comes_back(i) {
-                    (Action::Update, "its container does not run")
                 } else if l.spec_hash.as_deref() == Some(hash) {
                     (Action::Keep, "unchanged")
                 } else {

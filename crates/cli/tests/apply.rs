@@ -26,6 +26,7 @@ struct Fake {
     fail_start: bool,
     fail_stop: Option<String>,
     start_takes: std::time::Duration,
+    said: Vec<String>,
 }
 
 impl Fake {
@@ -91,7 +92,7 @@ impl ContainerRuntime for Fake {
             state,
             labels: spec.labels.clone(),
             image: spec.image.clone(),
-            port: port.filter(|_| !held),
+            port,
             port_ip: spec.publish.map(|p| p.0),
         });
         Ok(id)
@@ -119,7 +120,7 @@ impl ContainerRuntime for Fake {
             .map_or(ContainerState::Missing, |c| c.state))
     }
     async fn logs(&self, _: &ContainerId, _: usize) -> Result<Vec<String>, HostError> {
-        Ok(vec![])
+        Ok(self.said.clone())
     }
     async fn list_managed(&self) -> Result<Vec<ManagedContainer>, HostError> {
         Ok(self.containers())
@@ -442,26 +443,63 @@ async fn a_replacement_under_a_new_name_goes_through_in_one_apply() {
 /// What an apply of before left behind: made, and never started, because the old one has its port.
 #[tokio::test]
 async fn a_kept_one_with_a_dead_container_is_started_again() {
-    let mut gone = unpinned();
-    let name = gone.name.to_string();
-    gone.name = DeploymentName::try_new("old-0").unwrap();
     let mut live = applied();
-    let at = live
-        .iter()
-        .position(|c| c.deployment.as_ref() == name)
-        .unwrap();
-    let mut new = exited(live.remove(at));
-    new.port = None;
-    live.extend([new, mc(&gone, Some("example"), true)]);
-    let f = Fake::with(live);
-    let (code, out, err) = apply(&["--force-leases"], &f).await;
+    let last = live.pop().unwrap();
+    let name = last.deployment.to_string();
+    live.push(exited(last));
+    let f = Arc::new(Fake {
+        st: Mutex::new((live, vec![])),
+        said: vec!["loading".into(), "out of memory".into()],
+        ..Fake::default()
+    });
+    // no lease count is known and none is needed: the plan has nothing to change
+    let (code, out, err) = apply(&[], &f).await;
     assert_eq!(code, 0, "{out}{err}");
-    let calls = [
-        format!("stop c-{name}"),
-        format!("start archaic-deploy-{name}"),
-        "stop c-old-0".into(),
-    ];
-    assert_eq!(f.calls(), calls);
+    assert_eq!(f.calls(), [format!("start archaic-deploy-{name}")]);
+    // its log goes with its container, so the end of it is told
+    assert!(out.contains("exited with code 128"), "{out}");
+    assert!(out.contains("loading | out of memory"), "{out}");
+    let (code, out, _) = apply(&[], &f).await;
+    assert_eq!((code, f.calls().len()), (0, 1), "{out}");
+}
+
+/// An apply that only creates needs no lease count, though something else is dead.
+#[tokio::test]
+async fn a_dead_one_asks_for_no_lease_counts() {
+    let mut live = applied();
+    let new = live.remove(0).deployment;
+    let last = live.pop().unwrap();
+    let dead = last.deployment.to_string();
+    live.push(exited(last));
+    let f = Fake::with(live);
+    let (code, out, err) = apply(&[], &f).await;
+    assert_eq!(code, 0, "{out}{err}");
+    let mut calls = f.calls();
+    calls.sort();
+    let mut both = [new.to_string(), dead].map(|n| format!("start archaic-deploy-{n}"));
+    both.sort();
+    assert_eq!(calls, both);
+}
+
+/// One that cannot start holds up a deletion until it is named, and only then.
+#[tokio::test]
+async fn an_apply_gets_past_a_dead_one_that_cannot_start_when_it_is_named() {
+    let mut live = applied();
+    let last = live.pop().unwrap();
+    let name = last.deployment.to_string();
+    live.push(exited(last));
+    let mut gone = derived().remove(0);
+    gone.name = DeploymentName::try_new("old-0").unwrap();
+    gone.placement.port = Port::try_new(8399).unwrap();
+    live.push(mc(&gone, Some("example"), true));
+    let f = Fake::failing(live, true, None);
+    let (code, out, err) = apply(&["--force-leases"], &f).await;
+    assert_eq!(code, 1, "{out}{err}");
+    assert!(err.contains(&name) && f.calls().is_empty(), "{err}");
+    let past = ["--force-leases", "--proceed-without", &name];
+    let (code, out, err) = apply(&past, &f).await;
+    assert_eq!(code, 0, "{out}{err}");
+    assert_eq!(f.calls(), ["stop c-old-0"]);
 }
 
 /// Its port is pinned and an old one has it: it can't start, and the answer at that port is not its own.
@@ -480,7 +518,7 @@ async fn an_answer_at_the_port_of_a_container_that_does_not_run_is_not_its_own()
     for _ in 0..2 {
         let (code, out, err) = run("apply", "transcribe-pages", &extra, &f, true).await;
         assert_eq!(code, 1, "{out}{err}");
-        assert!(out.contains(&format!("{name}: failed")), "{out}");
+        assert!(out.contains("exited with code 128"), "{out}");
         assert!(
             !f.calls().contains(&"stop c-old-0".into()),
             "{:?}",
@@ -1129,4 +1167,60 @@ async fn legacy_container_with_no_match_is_foreign_not_deleted() {
     assert_eq!(code, 0, "{out}");
     assert!(f.containers().iter().any(|c| c.id.0 == "c-odd"));
     assert!(f.calls().is_empty(), "{:?}", f.calls());
+}
+
+/// A move that was carried out is its own successor: its source goes, whatever else is not ready.
+#[tokio::test]
+async fn a_move_stops_its_own_source_though_another_that_stays_is_dead() {
+    let mut there = applied();
+    let moving = there.remove(0);
+    let name = moving.deployment.to_string();
+    let last = there.pop().unwrap();
+    let dead = last.deployment.to_string();
+    // somebody else has its port, so it cannot start
+    let mut thief = stray("thief", "other");
+    thief.port = last.port;
+    there.extend([exited(last), thief]);
+    let mut gone = derived().remove(0);
+    gone.name = DeploymentName::try_new("old-0").unwrap();
+    gone.placement.port = Port::try_new(8399).unwrap();
+    there.push(mc(&gone, Some("example"), true));
+    let (new, old) = (Fake::with(there), Fake::with(vec![moving]));
+    let hosts = [("gpu1", &new), ("gpu2", &old)];
+    let extra = ["--allow-moves", "--force-leases", "--wait-secs", "1"];
+    let (code, out, err) = run_on("apply", "transcribe-pages", &extra, &hosts, true).await;
+    assert_eq!(old.calls(), [format!("stop c-{name}")], "{out}{err}");
+    // and the deletion, whose successor nobody knows, waits for all of them
+    assert_eq!(code, 1, "{out}{err}");
+    let started = [&dead, &name].map(|n| format!("start archaic-deploy-{n}"));
+    assert_eq!(new.calls(), started);
+}
+
+/// The file a server is started on names the port that is in use, and says so when nobody looked.
+#[tokio::test]
+async fn render_asks_the_machines_only_when_told_to() {
+    let own = unpinned();
+    let mut live = applied();
+    let c = live.iter_mut().find(|c| c.deployment == own.name).unwrap();
+    // the hash of a container that was made with another image: it still keeps its port
+    c.labels.insert(LABEL_SPEC_HASH.into(), "other".into());
+    let port = 8350;
+    c.port = Some(port);
+    let f = Fake::with(live);
+    let at = |yaml: &str| {
+        let d = DeploymentsFile::from_yaml(yaml).unwrap();
+        let d = d.deployments.into_iter().find(|d| d.name == own.name);
+        d.unwrap().placement.port.into_inner()
+    };
+    let (code, out, err) = run("render", "transcribe-pages", &["--live"], &f, true).await;
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(at(&out), port, "{out}");
+    assert!(!out.contains('#'), "{out}");
+    let (_, out, _) = run("render", "transcribe-pages", &[], &f, true).await;
+    assert!(
+        out.starts_with("# Derived without asking the machines"),
+        "{out}"
+    );
+    assert_eq!(at(&out), own.placement.port.into_inner());
+    assert!(f.calls().is_empty());
 }

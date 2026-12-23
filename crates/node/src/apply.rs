@@ -370,7 +370,7 @@ impl Node {
             self.waits.store(true, Ordering::SeqCst);
             let r = ready(until).await;
             self.waits.store(false, Ordering::SeqCst);
-            r?;
+            r.map_err(|e| format!("nothing more was stopped: kept and not ready: {e}"))?;
             let busy = self.busy.clone().lock_owned().await;
             // looked at once more with the node held still; whoever died meanwhile can only come back when it is let go
             let now = tokio::time::Instant::now();
@@ -500,6 +500,8 @@ impl Node {
                 allow_moves: a.allow_moves,
                 force_leases: a.force_leases,
                 proceed_without: past.clone(),
+                // this node's own Manager does
+                looked_after: everything.clone(),
                 wait,
                 poll: self.poll,
             };

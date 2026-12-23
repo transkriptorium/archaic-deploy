@@ -25,6 +25,8 @@ pub struct ApplyOpts {
     pub force_leases: bool,
     /// What is kept or skipped and need not be ready before something is stopped.
     pub proceed_without: BTreeSet<DeploymentName>,
+    /// Those that somebody else starts again when their container dies: a node, a server.
+    pub looked_after: BTreeSet<DeploymentName>,
     pub wait: Duration,
     pub poll: Duration,
 }
@@ -407,7 +409,7 @@ fn not_ready(n: &DeploymentName, s: Option<&Standing>) -> String {
 }
 
 /// Waits until everything that stays is ready. An earlier apply may have started it and given up, and what is about to stop may
-/// be doing its work until then.
+/// be doing its work until then. The error names those that are not.
 ///
 /// An `on_demand` service without a running container sleeps, or crashed and starts when somebody needs it: it counts only when
 /// it is among `replaced`, the names that are about to stop elsewhere. No apply starts one under a new name.
@@ -462,13 +464,74 @@ pub async fn wait_standing(
         }
         if never || tokio::time::Instant::now() >= deadline {
             let names = all.iter().map(|s| not_ready(&s.deployment.name, Some(s)));
-            return Err(format!(
-                "nothing more was stopped: kept and not ready: {}",
-                names.collect::<Vec<_>>().join(", ")
-            ));
+            return Err(names.collect::<Vec<_>>().join(", "));
         }
         tokio::time::sleep(poll).await;
     }
+}
+
+/// Starts what the plan keeps and what does not run, once, and names them. That is no change of the plan, which compares what is
+/// wanted: it needs no lease count, as a dead container holds none, and no failure of it stops anything else. An `on_demand` one
+/// sleeps on until somebody needs it, unless it is to take over from one of its name.
+async fn start_dead(
+    plan: &Plan,
+    file: &DeploymentsFile,
+    hosts: &BTreeMap<HostName, Arc<dyn Host>>,
+    o: &ApplyOpts,
+    deletes: &[&PlanItem],
+    sink: &Sink,
+) -> BTreeSet<DeploymentName> {
+    let mut again = BTreeSet::new();
+    for it in plan.items.iter().filter(|i| i.action == Action::Keep) {
+        let Some(d) = file.deployments.iter().find(|d| d.name == it.name) else {
+            continue;
+        };
+        let needed =
+            d.policy.kind == PolicyKind::AlwaysOn || deletes.iter().any(|x| x.name == d.name);
+        let Some(host) = hosts.get(&d.placement.host).filter(|_| needed) else {
+            continue;
+        };
+        if o.looked_after.contains(&d.name) {
+            continue;
+        }
+        // as it is now: it may have come back since the plan was made
+        let now = host.list_managed().await.unwrap_or_default();
+        let own = |c: &&ManagedContainer| {
+            c.deployment == d.name && c.labels.get(LABEL_FLEET) == Some(&plan.fleet)
+        };
+        let Some((id, code)) = now.iter().find(own).and_then(|c| match c.state {
+            ContainerState::Exited { code } => Some((&c.id, code)),
+            _ => None,
+        }) else {
+            continue;
+        };
+        // its container is replaced, and with it goes what it said
+        let said = host.logs(id, 5).await.unwrap_or_default().join(" | ");
+        let said: String = said.chars().take(600).collect();
+        let mut why = format!("its container exited with code {code} and is started again");
+        if !said.is_empty() {
+            why += &format!("; it said last: {said}");
+        }
+        let r = match container_spec(d, Some(&plan.fleet)) {
+            Ok(spec) => host.start(&spec).await.map(drop).map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+        let state = match r {
+            Ok(()) => State::Starting,
+            Err(e) => {
+                why += &format!("; that failed: {e}");
+                State::Failed
+            }
+        };
+        let why = Some(why);
+        let _ = sink.send(step(
+            it,
+            &d.placement.host,
+            StepOutcome::Progress { state, why },
+        ));
+        again.insert(d.name.clone());
+    }
+    again
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -557,6 +620,7 @@ pub async fn apply_items(
             ));
         }
     }
+    let started_again = start_dead(plan, file, hosts, o, &deletes, sink).await;
     // A move to another host starts beside the old container; everything else shares the old
     // container's name, so the old one must go first.
     let cross = |i: &&PlanItem| {
@@ -723,14 +787,35 @@ pub async fn apply_items(
             ));
         }
         // what was started just now among them: it is looked at again
-        let lost = |_: &DeploymentName| Some("and nobody starts it again");
+        let lost = |n: &DeploymentName| {
+            (!o.looked_after.contains(n)).then_some("and nobody starts it again")
+        };
         let replaced = deleted.iter().map(|i| i.name.clone()).collect();
         wait_standing(
             file, &past, &replaced, &lost, hosts, &*ask, o.poll, deadline, sink,
         )
-        .await?;
+        .await
+        .map_err(|e| format!("nothing more was stopped: kept and not ready: {e}"))?;
     }
     stop_items(&deleted, plan, live, hosts, &mut stopped, sink).await?;
+    if !started_again.is_empty() {
+        let leave = |n: &DeploymentName| past(n) || !started_again.contains(n);
+        let lost = |_: &DeploymentName| Some("and nobody starts it again");
+        let probe = &*ask;
+        wait_standing(
+            file,
+            &leave,
+            &started_again,
+            &lost,
+            hosts,
+            probe,
+            o.poll,
+            deadline,
+            sink,
+        )
+        .await
+        .map_err(|e| format!("started again and not ready: {e}"))?;
+    }
     Ok(ApplySummary {
         skipped,
         ready: true,

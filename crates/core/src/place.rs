@@ -43,7 +43,9 @@ pub enum PlaceError {
         host: HostName,
         path: String,
     },
-    #[error("{name}: no free port in the range of {host}")]
+    #[error(
+        "{name}: no free port in the range of {host}; the containers that still run there keep theirs until {name} is ready, so make the range wider or stop one of them first"
+    )]
     PortsExhausted {
         name: DeploymentName,
         host: HostName,
@@ -186,31 +188,37 @@ fn fits_error(cards: &[Card], w: &Wanted) -> PlaceError {
     }
 }
 
-/// The lowest port of the host's range that nothing placed has, and no other container of this fleet that still runs: until
-/// `name` is ready that one keeps running beside it. When there is none like that, one whose container has to go first.
-fn lowest_free(
+/// The port `w` gets on `host`. One whose container is there keeps that one's, whether it runs or not and whatever else changes.
+/// A new name gets the lowest of the range that nothing placed has and no other container of this fleet: until it is ready the
+/// others keep running beside it, and one that is still wanted keeps its own.
+fn port_for(
+    w: &Wanted,
+    wanted: &[Wanted],
     fleet: &FleetFile,
     host: &HostName,
     used: &BTreeSet<Port>,
     live: &[Live],
-    name: &DeploymentName,
 ) -> Option<Port> {
     let r = fleet.hosts.get(host)?.ports;
-    let held = |p: &Port| {
-        live.iter().any(|l| {
-            l.host == *host
-                && l.deployment != *name
-                && l.state == ContainerState::Running
-                && l.is_ours(&fleet.fleet)
-                && l.port == Some(p.into_inner())
+    let here = || {
+        live.iter()
+            .filter(|l| l.host == *host && l.is_ours(&fleet.fleet))
+    };
+    let port = |l: &Live| l.port.and_then(|p| Port::try_new(p).ok());
+    let own = here().filter(|l| l.deployment == w.name).find_map(port);
+    if let Some(p) = own.filter(|p| (r.from..=r.to).contains(p) && !used.contains(p)) {
+        return Some(p);
+    }
+    let held: BTreeSet<Port> = here()
+        .filter(|l| l.deployment != w.name)
+        .filter(|l| {
+            l.state == ContainerState::Running || wanted.iter().any(|w| w.name == l.deployment)
         })
-    };
-    let free = || {
-        (r.from.into_inner()..=r.to.into_inner())
-            .filter_map(|p| Port::try_new(p).ok())
-            .filter(|p| !used.contains(p))
-    };
-    free().find(|p| !held(p)).or_else(|| free().next())
+        .filter_map(port)
+        .collect();
+    (r.from.into_inner()..=r.to.into_inner())
+        .filter_map(|p| Port::try_new(p).ok())
+        .find(|p| !used.contains(p) && !held.contains(p))
 }
 
 fn inside(m: &Mount, roots: &[String]) -> bool {
@@ -329,7 +337,7 @@ pub fn place(
     place_beside(wanted, fleet, current, &[])
 }
 
-/// `place`, with ports that no container in `live` has which is to go or to be replaced under another name.
+/// `place`, with what is on the machines now: see `port_for`.
 pub fn place_beside(
     wanted: &[Wanted],
     fleet: &FleetFile,
@@ -442,12 +450,13 @@ pub fn place_beside(
         };
         let port = match pin.port {
             Some(p) => p,
-            None => lowest_free(
+            None => port_for(
+                w,
+                wanted,
                 fleet,
                 &pin.host,
                 used.entry(pin.host.clone()).or_default(),
                 live,
-                &w.name,
             )
             .ok_or_else(|| PlaceError::PortsExhausted {
                 name: w.name.clone(),
@@ -510,12 +519,13 @@ pub fn place_beside(
                 return Err(fits_error(&cards, w));
             };
             let host = cards[c].host.clone();
-            let port = lowest_free(
+            let port = port_for(
+                w,
+                wanted,
                 fleet,
                 &host,
                 used.entry(host.clone()).or_default(),
                 live,
-                &w.name,
             )
             .ok_or_else(|| PlaceError::PortsExhausted {
                 name: w.name.clone(),

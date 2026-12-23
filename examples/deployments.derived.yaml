@@ -1,3 +1,5 @@
+# Derived without asking the machines. A service that is there already may have another port or card than here, and a server
+# started on this file would replace it. `render --live` asks them first.
 fleet: example
 hosts:
   gpu1:

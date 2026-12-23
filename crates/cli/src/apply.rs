@@ -86,6 +86,7 @@ pub(crate) async fn apply(c: Computed, probe: Probe, o: &Opts<'_>, out: &mut dyn
         allow_moves: o.allow_moves,
         force_leases: o.force_leases,
         proceed_without,
+        looked_after: c.managed.clone(),
         wait: o.wait,
         poll: o.poll,
     };
