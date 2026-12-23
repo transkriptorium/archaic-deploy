@@ -3,7 +3,7 @@ use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Closed, Deployment, ManagedContainer, Mount, ServiceKind, Settings};
+use crate::{Closed, ContainerState, Deployment, ManagedContainer, Mount, ServiceKind, Settings};
 
 pub const LABEL_DEPLOYMENT: &str = "archaic-deploy.deployment";
 pub const LABEL_FLEET: &str = "archaic-deploy.fleet";
@@ -34,8 +34,8 @@ pub fn hash_of(d: &Deployment) -> Result<String, serde_json::Error> {
     Ok(spec.labels.remove(LABEL_SPEC_HASH).unwrap_or_default())
 }
 
-/// Of the containers of `d` in this fleet: the one with its content, or else any. Two run side by side while one replaces the
-/// other.
+/// Of the containers of `d` in this fleet: the one with its content, or else any, and of two alike the one that runs. Two run side
+/// by side while one replaces the other, and a dead one of an earlier version has the same content under another name.
 pub fn own_container<'a>(
     all: &'a [ManagedContainer],
     d: &Deployment,
@@ -44,7 +44,10 @@ pub fn own_container<'a>(
     let hash = hash_of(d).ok();
     all.iter()
         .filter(|c| c.deployment == d.name && c.labels.get(LABEL_FLEET) == fleet)
-        .max_by_key(|c| c.labels.get(LABEL_SPEC_HASH) == hash.as_ref())
+        .max_by_key(|c| {
+            let same = c.labels.get(LABEL_SPEC_HASH) == hash.as_ref();
+            (same, c.state == ContainerState::Running)
+        })
 }
 
 /// The agent's wire body. `publish` is (bind, host port, container port).

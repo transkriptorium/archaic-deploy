@@ -105,8 +105,64 @@ impl From<BindAddr> for IpAddr {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+/// The services this program knows by itself.
+const KNOWN: [(&str, ServiceKind); 6] = [
+    ("vllm", ServiceKind::Vllm),
+    ("pero", ServiceKind::Pero),
+    ("layout", ServiceKind::Layout),
+    ("tatr", ServiceKind::Tatr),
+    ("kraken", ServiceKind::Kraken),
+    ("gridsep", ServiceKind::Gridsep),
+];
+
+/// The service this program knows that `name` was perhaps meant to be: `perro` is one letter from `pero`.
+pub fn near(name: &str) -> Option<&'static str> {
+    let far = |known: &str| {
+        let known: Vec<char> = known.chars().collect();
+        // how many letters are to be changed, put in or left out
+        let mut row: Vec<usize> = (0..=known.len()).collect();
+        for (i, a) in name.chars().take(64).enumerate() {
+            let mut before = std::mem::replace(&mut row[0], i + 1);
+            for (j, b) in known.iter().enumerate() {
+                let new = (before + usize::from(a != *b)).min(row[j].min(row[j + 1]) + 1);
+                before = std::mem::replace(&mut row[j + 1], new);
+            }
+        }
+        row[known.len()]
+    };
+    let all = KNOWN.iter().map(|(k, _)| (far(k), *k));
+    all.min()
+        .filter(|(n, _)| (1..=2).contains(n))
+        .map(|(_, k)| k)
+}
+
+/// The most characters of a service's name: with `-<replica>` behind it, it is a deployment's name.
+pub const MAX_SERVICE_NAME: usize = 58;
+
+/// Words of small letters and digits with single dashes between them, the first letter of all a letter. Not one that this program
+/// knows by itself, so that each service has one form only, and none that begins with `vllm-`: so are the deployments of vLLM's
+/// models called.
+fn is_service_name(n: &str) -> bool {
+    let word = |w: &str| {
+        !w.is_empty()
+            && w.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    };
+    n.len() <= MAX_SERVICE_NAME
+        && n.starts_with(|c: char| c.is_ascii_lowercase())
+        && n.split('-').all(word)
+        && !n.starts_with("vllm-")
+        && !KNOWN.iter().any(|(k, _)| *k == n)
+}
+
+/// The name of a service that this program does not know by itself: the catalogue, or its image, says what it is.
+#[nutype(validate(predicate = |n| is_service_name(n)), derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Display, AsRef, Serialize, Deserialize))]
+pub struct ServiceName(String);
+
+/// Which service: one that this program knows by itself, or any other by its name. Written as the plain name everywhere, in files
+/// and on the wire.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub enum ServiceKind {
     Vllm,
     Pero,
@@ -114,6 +170,60 @@ pub enum ServiceKind {
     Tatr,
     Kraken,
     Gridsep,
+    Named(ServiceName),
+}
+
+impl ServiceKind {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Vllm => "vllm",
+            Self::Pero => "pero",
+            Self::Layout => "layout",
+            Self::Tatr => "tatr",
+            Self::Kraken => "kraken",
+            Self::Gridsep => "gridsep",
+            Self::Named(n) => n.as_ref(),
+        }
+    }
+}
+
+impl std::fmt::Display for ServiceKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "{0:?} is no service's name: small letters and digits with single dashes between them, at most {MAX_SERVICE_NAME}, and not `vllm-...`"
+)]
+pub struct NoServiceName(pub String);
+
+impl std::str::FromStr for ServiceKind {
+    type Err = NoServiceName;
+    fn from_str(s: &str) -> Result<Self, NoServiceName> {
+        if let Some((_, k)) = KNOWN.iter().find(|(n, _)| *n == s) {
+            return Ok(k.clone());
+        }
+        let n = ServiceName::try_new(s).map_err(|_| {
+            // it comes from a file or from outside
+            NoServiceName(s.chars().filter(|c| !c.is_control()).take(80).collect())
+        })?;
+        Ok(Self::Named(n))
+    }
+}
+
+impl TryFrom<String> for ServiceKind {
+    type Error = NoServiceName;
+    fn try_from(s: String) -> Result<Self, NoServiceName> {
+        s.parse()
+    }
+}
+
+impl From<ServiceKind> for String {
+    fn from(k: ServiceKind) -> String {
+        k.as_str().to_owned()
+    }
 }
 
 fn default_max_num_seqs() -> u32 {

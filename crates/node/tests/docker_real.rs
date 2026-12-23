@@ -339,3 +339,154 @@ async fn a_closed_container_is_closed() {
     assert!(!crowd, "300 processes at once");
     assert_eq!(up, archaic_deploy_core::ContainerState::Running);
 }
+
+/// The program itself, over the tunnel, with a service that answers. `ARCHAIC_NODE_BINARY` names another one to try, as the
+/// node of an earlier version beside a control of this one: such a node stops the old container first, and the plan says so.
+#[tokio::test]
+#[ignore = "needs a Docker daemon with registry:2 and busybox"]
+async fn a_change_on_a_real_node_is_what_the_plan_says() {
+    use archaic_deploy_core::{
+        Interrupts, Live, ManagedContainer, Placed, VERSION_HEADER, make_plan,
+    };
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use futures_util::StreamExt;
+
+    let binary = std::env::var("ARCHAIC_NODE_BINARY")
+        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_archaic-deploy-node").to_owned());
+    let serve = r#"ENTRYPOINT ["sh", "-c", "exec httpd -f -p $0 -h /www"]"#;
+    let page = ["sh", "-c", r#"mkdir /www; echo '{"ok":true}' >/www/health"#];
+    let (reg, registry, image) = pushed("answers", &[serve], &page).await;
+    let had_network = Command::new("docker")
+        .args(["network", "inspect", archaic_deploy_node::NETWORK])
+        .output()
+        .unwrap()
+        .status
+        .success();
+    let control = support::control().await;
+    let dir = temp_dir("docker-real-node");
+    let me = support::paired_state(&dir, &control);
+    // a fleet of its own, so that nothing else on this machine is touched
+    let fleet = format!("fleet-test-{}", std::process::id());
+    let state = dir.join("control.json");
+    let text = std::fs::read_to_string(&state).unwrap();
+    std::fs::write(&state, text.replace("fleet-a", &fleet)).unwrap();
+    let mut node = Command::new(&binary)
+        .args([
+            "run",
+            "--allow-registry",
+            &registry,
+            "--heartbeat-secs",
+            "1",
+        ])
+        .arg("--state-dir")
+        .arg(&dir)
+        .spawn()
+        .unwrap();
+    let name = format!("answers-{}", std::process::id());
+    let dep = |port: u16, v: &str| -> Deployment {
+        serde_json::from_value(serde_json::json!({
+            "name": name, "service": "kraken", "image": image,
+            "settings": {"gpu_memory_mib": 0, "args": [], "env": {"V": v}},
+            "placement": {"host": "node1", "gpu": 0, "port": port, "bind": "127.0.0.1", "cpu_only": true},
+            "policy": "always_on",
+        }))
+        .unwrap()
+    };
+    let (old, new) = (dep(free_port(), "1"), dep(free_port(), "2"));
+    let run = async {
+        let conn = control.node_conn(&me, &Default::default()).await;
+        let q = Request::get("/node/v1/events").body(Body::empty()).unwrap();
+        let res = conn.send(q).await.unwrap();
+        let is_old = !res.headers().contains_key(VERSION_HEADER);
+        let mut evs = Box::pin(archaic_deploy_fleet::sse_events(res.into_body(), 1 << 20));
+        let mut seen: Vec<ManagedContainer> = vec![];
+        let mut orders = vec![];
+        for (id, d) in [("p1", &old), ("p2", &new)] {
+            // as a control does it: from the last heartbeat to a plan, and the plan to the node
+            let placed = Placed {
+                deployments: vec![d.clone()],
+                budgets: vec![],
+            };
+            let me = HostName::try_new("node1").unwrap();
+            let live: Vec<_> = seen
+                .iter()
+                .map(|c| Live::from_managed(me.clone(), c))
+                .collect();
+            let mut plan = make_plan(
+                &fleet,
+                &placed,
+                &live,
+                Some(&Default::default()),
+                &Default::default(),
+            )
+            .unwrap();
+            if is_old {
+                plan.on_old_nodes(&[me].into());
+            }
+            let why = plan.items[0].interrupts;
+            let a = NodeApply {
+                plan_id: id.into(),
+                plan_hash: "h".into(),
+                actor: "test".into(),
+                phase: Phase::Start,
+                items: plan.items,
+                deployments: vec![d.clone()],
+                allow_moves: false,
+                force_leases: false,
+                proceed_without: Default::default(),
+            };
+            let q = Request::put("/node/v1/desired")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&a).unwrap()))
+                .unwrap();
+            assert_eq!(conn.send(q).await.unwrap().status(), StatusCode::ACCEPTED);
+            let mut steps = vec![];
+            while let Some(ev) = evs.next().await {
+                match ev.unwrap() {
+                    NodeEvent::Apply(e) if e.plan_id == id => match e.step.outcome {
+                        StepOutcome::Progress { .. } => {}
+                        o => steps.push(o),
+                    },
+                    NodeEvent::Heartbeat(h) if h.desired_plan.as_deref() == Some(id) => {
+                        seen = h.containers;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            orders.push((why, steps));
+        }
+        (is_old, orders, seen)
+    };
+    let r = tokio::time::timeout(Duration::from_secs(180), run).await;
+    let _ = node.kill();
+    let _ = node.wait();
+    let label = format!("label={LABEL_FLEET}={fleet}");
+    for c in docker(&["ps", "-aq", "--filter", &label]).lines() {
+        docker(&["rm", "-f", c]);
+    }
+    let _ = Command::new("docker").args(["rmi", &image]).output();
+    docker(&["stop", &reg]);
+    if !had_network {
+        let _ = Command::new("docker")
+            .args(["network", "rm", archaic_deploy_node::NETWORK])
+            .output();
+    }
+    let _ = std::fs::remove_dir_all(dir);
+    let (is_old, orders, seen) = r.expect("the node did what it was told in time");
+    println!("{binary}: old {is_old}, {orders:?}");
+    let (started, ready, stopped) = (
+        StepOutcome::Started,
+        StepOutcome::Ready,
+        StepOutcome::Stopped,
+    );
+    assert_eq!(orders[0], (None, vec![started.clone(), ready.clone()]));
+    let want = match is_old {
+        true => (Some(Interrupts::OldNode), vec![stopped, started, ready]),
+        false => (None, vec![started, ready, stopped]),
+    };
+    assert_eq!(orders[1], want);
+    let ports: Vec<_> = seen.iter().map(|c| c.port).collect();
+    assert_eq!(ports, [Some(new.placement.port.into_inner())]);
+}

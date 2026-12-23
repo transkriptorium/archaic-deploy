@@ -15,9 +15,10 @@ use std::time::Duration;
 
 use archaic_deploy_catalogue::Store;
 use archaic_deploy_core::{
-    Action, ApplyOpts, ApplyStep, BoxFuture, Clock, ContainerSpec, Deployment, DeploymentName,
-    DeploymentsFile, Fail, Host, HostName, HostSpec, Lease, Live, Manager, Plan, PlanItem, Probe,
-    StepOutcome, Timing, apply_items, container_spec, wait_standing,
+    Action, ApplyOpts, ApplyStep, BoxFuture, Clock, ContainerSpec, ContainerState, Deployment,
+    DeploymentName, DeploymentsFile, Fail, Host, HostName, HostSpec, LABEL_SPEC_HASH, Lease, Live,
+    Manager, Plan, PlanItem, Probe, Skip, State, StepOutcome, Timing, apply_items, container_spec,
+    hash_of, wait_standing,
 };
 use archaic_deploy_fleet::wire::{ApplyEvent, Leases, NodeApply, NodeEvent, Phase};
 use serde::{Deserialize, Serialize};
@@ -327,7 +328,7 @@ impl Node {
         let mut items = Vec::with_capacity(a.items.len());
         for it in &a.items {
             items.push(
-                self.local_item(a.phase, it, &names, &live)
+                self.local_item(a.phase, it, &names, &a.deployments, &live)
                     .map_err(refuse)?,
             );
         }
@@ -361,6 +362,7 @@ impl Node {
         phase: Phase,
         it: &PlanItem,
         names: &BTreeSet<&DeploymentName>,
+        stay: &[Deployment],
         live: &[Live],
     ) -> Result<PlanItem, String> {
         let mut it = it.clone();
@@ -375,7 +377,13 @@ impl Node {
                     && it.to.as_ref().is_some_and(|t| t.host == self.me)
                     && names.contains(&it.name)
             }
-            (Phase::Stop, Action::Delete) => it.host == self.me && !names.contains(&it.name),
+            // one that stays may have a container of before beside its own
+            (Phase::Stop, Action::Delete) => {
+                let own = stay.iter().find(|d| d.name == it.name).map(hash_of);
+                let hash = |l: &&Live| Some(&l.id) == it.container.as_ref();
+                let hash = live.iter().find(hash).and_then(|l| l.spec_hash.clone());
+                it.host == self.me && own.is_none_or(|h| h.is_ok_and(|h| Some(h) != hash))
+            }
             // A move's source: stopped here once its target elsewhere is ready.
             (Phase::Stop, Action::Move) if from_here && it.host != self.me => {
                 it.host = self.me.clone();
@@ -510,8 +518,12 @@ impl Node {
             tokio::spawn(async move {
                 let (mut touched, mut started, mut stopped) =
                     (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+                let mut late = BTreeSet::new();
                 while let Some(mut s) = rx.recv().await {
                     match &s.outcome {
+                        StepOutcome::Skipped(Skip::LateLeases { .. }) => {
+                            late.insert(s.name.clone());
+                        }
                         StepOutcome::Skipped(_) | StepOutcome::Failed(Fail::NotStarted(_)) => {}
                         o => {
                             touched.insert(s.name.clone());
@@ -523,12 +535,12 @@ impl Node {
                             }
                         }
                     }
-                    if let Some(i) = a.items.iter().find(|i| i.name == s.name) {
-                        s.action = i.action;
+                    if a.items.iter().any(|i| i.name == s.name) {
+                        s.action = action_of(&a, &s.name, s.action);
                     }
                     tell(s);
                 }
-                (touched, started, stopped)
+                (touched, started, stopped, late)
             })
         };
         let m = self.m.clone();
@@ -601,7 +613,7 @@ impl Node {
             res = run(of(rest), &a.proceed_without, wait).await.map(drop);
         }
         drop(tx);
-        let (touched, started, stopped) = forward.await.unwrap_or_default();
+        let (touched, started, stopped, late) = forward.await.unwrap_or_default();
         if let Err(e) = &res {
             eprintln!("plan {} phase {:?}: {e}", a.plan_id, a.phase);
             not_started(e, &touched);
@@ -613,6 +625,46 @@ impl Node {
             .map(|i| &i.name)
             .filter(|n| !touched.contains(*n))
             .collect();
+        // An old one that still runs does the work until the new one has taken over. So its declaration stays, and calls go to it.
+        // One that is only left for its last calls does not count.
+        let now = self.host.list_managed().await.unwrap_or_default();
+        let runs = |d: &Deployment| {
+            let hash = hash_of(d).ok();
+            now.iter().any(|c| {
+                c.deployment == d.name
+                    && is_owned(c, &self.fleet)
+                    && c.state == ContainerState::Running
+                    && c.labels.get(LABEL_SPEC_HASH) == hash.as_ref()
+            })
+        };
+        let before = lock(&self.desired).deployments.clone();
+        let goes_on = |new: &Deployment| {
+            before.iter().any(|old| {
+                old.name == new.name
+                    && hash_of(old).ok() != hash_of(new).ok()
+                    && !late.contains(&old.name)
+                    && runs(old)
+            })
+        };
+        for d in a.deployments.iter().filter(|d| goes_on(d) && runs(d)) {
+            let Some(it) = a.items.iter().find(|i| i.name == d.name) else {
+                continue;
+            };
+            let name = container_spec(d, None).map(|s| s.name).unwrap_or_default();
+            tell(ApplyStep {
+                name: d.name.clone(),
+                host: self.me.clone(),
+                action: it.action,
+                outcome: StepOutcome::Progress {
+                    state: State::Loading,
+                    why: Some(format!(
+                        "the new container did not take over and still holds its memory; the old one goes on. On {}: `docker logs \
+                         {name}` shows why, `docker rm -f {name}` removes it",
+                        self.me
+                    )),
+                },
+            });
+        }
         let mut next: BTreeMap<DeploymentName, Deployment> = lock(&self.desired)
             .deployments
             .iter()
@@ -622,7 +674,7 @@ impl Node {
         for d in a
             .deployments
             .iter()
-            .filter(|d| !untouched.contains(&d.name))
+            .filter(|d| !untouched.contains(&d.name) && !goes_on(d))
         {
             next.insert(d.name.clone(), d.clone());
         }
@@ -630,7 +682,14 @@ impl Node {
         // A started deployment's old entry still names the container the phase
         // replaced; forget it first, so the new container is adopted, not restarted.
         if !started.is_empty() {
-            let rest = next.iter().filter(|d| !started.contains(&d.name)).cloned();
+            let kept: BTreeSet<_> = a
+                .deployments
+                .iter()
+                .filter(|d| goes_on(d))
+                .map(|d| &d.name)
+                .collect();
+            let again = |d: &&Deployment| started.contains(&d.name) && !kept.contains(&d.name);
+            let rest = next.iter().filter(|d| !again(d)).cloned();
             if let Err(e) = self.m.adopt(&self.file(rest.collect())).await {
                 eprintln!("adopt: {e}");
             }
@@ -654,8 +713,14 @@ impl Node {
 
 /// The action the control sent for `it` (a stop phase runs a move's source as a delete).
 fn original(a: &NodeApply, it: &PlanItem) -> Action {
-    a.items
-        .iter()
-        .find(|i| i.name == it.name)
-        .map_or(it.action, |i| i.action)
+    action_of(a, &it.name, it.action)
+}
+
+/// One name may be there twice: what is kept, and an old container of it that goes.
+fn action_of(a: &NodeApply, name: &DeploymentName, run: Action) -> Action {
+    let of = |i: &&PlanItem| i.name == *name;
+    if a.items.iter().filter(of).any(|i| i.action == run) {
+        return run;
+    }
+    a.items.iter().find(of).map_or(run, |i| i.action)
 }

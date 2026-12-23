@@ -154,7 +154,7 @@ impl Entry {
     fn status(&self) -> Status {
         Status {
             name: self.d.name.clone(),
-            service: self.d.service,
+            service: self.d.service.clone(),
             state: self.state,
             url: Some(self.url()),
             started_at: self.started_at,
@@ -249,6 +249,8 @@ pub struct Manager {
     launch_policy: std::sync::atomic::AtomicBool,
     /// Adopt only a container whose spec-hash label matches its declaration (the node).
     adopt_by_hash: std::sync::atomic::AtomicBool,
+    /// See `set_beside`.
+    beside: std::sync::atomic::AtomicBool,
     source: Mutex<Option<Arc<Source>>>,
     held: Mutex<Held>,
     owner: Option<String>,
@@ -274,6 +276,7 @@ impl Manager {
             generations: std::sync::atomic::AtomicU64::new(0),
             launch_policy: true.into(),
             adopt_by_hash: false.into(),
+            beside: false.into(),
             source: Mutex::default(),
             held: Mutex::new(Ok(BTreeSet::new())),
             owner: None,
@@ -292,6 +295,12 @@ impl Manager {
     pub fn set_adopt_by_hash(&self, on: bool) {
         self.adopt_by_hash
             .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// With `true`, for an apply: no other container of a deployment is stopped to make room for its start, as it may be the one
+    /// that does the work.
+    pub fn set_beside(&self, on: bool) {
+        self.beside.store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Where a declaration of the file is read again before its container is started or taken over, so that a
@@ -528,13 +537,14 @@ impl Manager {
         }
     }
 
-    /// Stops the container of `name` and forgets the deployment; refused while it is launching.
+    /// Stops the container of `name` and forgets the deployment; refused while it is launching. On a node it only forgets: what
+    /// stops there, a phase of a plan has stopped, and what still runs may be all that does the work.
     async fn retire(&self, name: &DeploymentName) -> Result<(), ManagerError> {
         let (host, cid) = self.with(name, |e| match e.launching {
             true => Err(ManagerError::BadState(name.clone(), e.state)),
             false => Ok((e.on.clone(), e.container.clone())),
         })??;
-        if let Some(id) = cid {
+        if let Some(id) = cid.filter(|_| !self.by_hash()) {
             self.host(&host)?.stop(&id).await?;
         }
         let mut g = self.lock();
@@ -744,8 +754,10 @@ impl Manager {
             if let Some(c) = runs {
                 // the one that failed is taken back only when it answers as declared
                 if had.as_ref() == Some(&c.id)
-                    && evaluate(&Expect::of(d), &self.probe.probe(url, d.service).await)
-                        != Readiness::Ready
+                    && evaluate(
+                        &Expect::of(d),
+                        &self.probe.probe(url, d.service.clone()).await,
+                    ) != Readiness::Ready
                 {
                     continue;
                 }
@@ -802,15 +814,14 @@ impl Manager {
         e.into()
     }
 
-    /// Before a start: another container of the deployment that has ended goes, and one that runs too, as this one takes its place
-    /// and its port. On a node, and in an apply, one that runs stays: what may run side by side is decided there.
-    async fn clear(&self, host: &dyn Host, spec: &ContainerSpec) {
+    /// Before a start: another container of the deployment that has ended goes, and one that runs too when `running`.
+    async fn clear(&self, host: &dyn Host, spec: &ContainerSpec, running: bool) {
         for c in host.list_managed().await.unwrap_or_default() {
             let own = spec.labels.get(LABEL_DEPLOYMENT).map(String::as_str)
                 == Some(c.deployment.as_ref())
                 && c.labels.get(LABEL_FLEET) == spec.labels.get(LABEL_FLEET);
             let runs = c.state == ContainerState::Running;
-            if own && c.name != spec.name && !(runs && self.by_hash()) {
+            if own && c.name != spec.name && (running || !runs) {
                 // if it cannot be stopped, the start says what is in the way
                 let _ = host.stop(&c.id).await;
             }
@@ -825,8 +836,24 @@ impl Manager {
         let host = self
             .host(&d.placement.host)
             .inspect_err(|e| self.record(name, e.to_string()))?;
-        let gpus = host.gpus().await.map_err(|e| self.host_failed(name, e))?;
-        let mib = match check_fit(d, &gpus) {
+        let fleet = self.fleet.lock().ok().and_then(|g| g.clone());
+        let mut spec = container_spec(d, fleet.as_deref())
+            .map_err(|e| self.host_failed(name, HostError::Other(e.to_string())))?;
+        if let Some(o) = &self.owner {
+            spec.labels.insert(LABEL_STARTED_BY.into(), o.clone());
+        }
+        let fits = async || {
+            let gpus = host.gpus().await.map_err(|e| self.host_failed(name, e))?;
+            Ok::<_, ManagerError>(check_fit(d, &gpus))
+        };
+        let mut fit = fits().await?;
+        // a new one that never got ready may still have the room of the one that a node has to bring back
+        if fit.is_err() && self.by_hash() && !self.beside.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            self.clear(host.as_ref(), &spec, true).await;
+            fit = fits().await?;
+        }
+        let mib = match fit {
             Ok(m) => m,
             Err(fe) => {
                 self.with(name, |e| {
@@ -836,13 +863,8 @@ impl Manager {
                 return Err(ManagerError::Fit(fe));
             }
         };
-        let fleet = self.fleet.lock().ok().and_then(|g| g.clone());
-        let mut spec = container_spec(d, fleet.as_deref())
-            .map_err(|e| self.host_failed(name, HostError::Other(e.to_string())))?;
-        if let Some(o) = &self.owner {
-            spec.labels.insert(LABEL_STARTED_BY.into(), o.clone());
-        }
-        self.clear(host.as_ref(), &spec).await;
+        // this one takes its place and its port; on a node, and in an apply, what may run side by side is decided there
+        self.clear(host.as_ref(), &spec, !self.by_hash()).await;
         let id = host
             .start(&spec)
             .await
@@ -954,7 +976,7 @@ impl Manager {
             }
             let now = self.clock.now();
             let timed_out = now.saturating_sub(since) > self.timing.start_timeout_secs;
-            let seen = self.probe.probe(&url, d.service).await;
+            let seen = self.probe.probe(&url, d.service.clone()).await;
             match evaluate(&Expect::of(&d), &seen) {
                 Readiness::Mismatch(m) => {
                     self.fail(name, host, &cid, Event::Mismatch(m.clone()), m, true)

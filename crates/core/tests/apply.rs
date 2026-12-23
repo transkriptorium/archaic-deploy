@@ -271,7 +271,7 @@ async fn of_two_moves_only_the_one_whose_target_still_lives_stops_its_source() {
             r.host.run_outside("c-b-0", &b);
             r.host.set_container_label("c-b-0", LABEL_FLEET, F);
         } else {
-            let well = r.probe.probe(&a.placement.url(), a.service).await;
+            let well = r.probe.probe(&a.placement.url(), a.service.clone()).await;
             r.probe.set("http://10.0.0.5:8301", well);
         }
         // each half of the card
@@ -449,7 +449,7 @@ async fn a_dead_on_demand_service_holds_up_only_what_has_its_name() {
 }
 
 /// One answer that does not come is no reason to leave a source running: the next plan would take it for a deletion.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_moves_target_is_asked_more_than_once() {
     let mut r = rig();
     let d = r.p.deployments[0].clone();
@@ -516,7 +516,7 @@ async fn a_moves_target_is_asked_more_than_once() {
 }
 
 /// Another apply that replaces a container removes it first and makes the new one: for a moment it does not run.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_container_that_is_being_replaced_is_not_given_up() {
     let r = rig();
     let d = r.p.deployments[0].clone();

@@ -802,6 +802,26 @@ fn a_new_service_gets_no_port_that_a_running_container_still_has() {
     assert!(e.to_string().contains("still run"), "{e}");
 }
 
+/// The range is just as large as what runs: a change is planned all the same, on the port of the one it replaces.
+#[test]
+fn a_change_in_a_full_range_takes_the_port_it_has() {
+    let f = cpu_fleet(true);
+    let w = svc_wanted(&f, "kraken", 0);
+    let mut all: Vec<_> = (8300..=8305)
+        .map(|p| on("cpu2", &format!("old-{p}"), p))
+        .collect();
+    all[3] = on("cpu2", "kraken-0", 8303);
+    let p = place_beside(&w, &f, &[], &all).unwrap();
+    assert_eq!(p.deployments[0].placement.port.into_inner(), 8303);
+    let plan = make_plan("f", &p, &all, None, &Default::default()).unwrap();
+    let it = plan
+        .items
+        .iter()
+        .find(|i| i.name.as_ref() == "kraken-0")
+        .unwrap();
+    assert_eq!(it.interrupts, Some(Interrupts::SamePort));
+}
+
 /// With the same content it is the same container. With another one it is to run beside the old one, so it needs a port of its own.
 #[test]
 fn a_service_keeps_the_port_of_its_container_and_a_change_gets_one_of_its_own() {

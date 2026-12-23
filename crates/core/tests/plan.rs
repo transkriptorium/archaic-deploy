@@ -310,7 +310,7 @@ fn a_plan_says_why_two_cannot_run_side_by_side() {
     let (p, mut live) = changed("0.4");
     live[0].port = Some(8300);
     let pl = plan(&p, &live);
-    assert_eq!(pl.items[0].interrupts, Some(Interrupts::PinnedPort));
+    assert_eq!(pl.items[0].interrupts, Some(Interrupts::SamePort));
     let (mut p, live) = changed("0.4");
     let Settings::Vllm(s) = &mut p.deployments[0].settings else {
         panic!()
@@ -372,4 +372,46 @@ fn two_changes_on_one_card_share_its_room() {
         pl.items[1].interrupts,
         Some(Interrupts::NoRoom { .. })
     ));
+}
+
+/// A container of a version before the digits, under the plain name, and beside it the one that brought it back.
+#[test]
+fn of_two_alike_the_one_that_runs_stays() {
+    let p = placed("v/v:1", 8300, "0.4");
+    let good = live_of(&p, Some(F)).remove(0);
+    let mut dead = good.clone();
+    dead.id = ContainerId("dead".into());
+    dead.state = ContainerState::Exited { code: 137 };
+    for live in [[good.clone(), dead.clone()], [dead, good]] {
+        let pl = plan(&p, &live);
+        assert_eq!(actions(&pl), [Action::Keep, Action::Delete]);
+        assert_eq!(pl.items[1].container.as_ref().unwrap().0, "dead");
+        assert!(pl.warnings.is_empty(), "{:?}", pl.warnings);
+    }
+}
+
+#[test]
+fn a_plan_says_what_an_old_node_and_the_operator_do() {
+    let (p, live) = changed("0.4");
+    let name = p.deployments[0].name.clone();
+    let of = |h: &str| std::collections::BTreeSet::from([HostName::try_new(h).unwrap()]);
+    let mut pl = plan(&p, &live);
+    pl.on_old_nodes(&of("gpu2"));
+    assert!(pl.items[0].beside(), "that is another machine");
+    pl.on_old_nodes(&of("gpu1"));
+    assert_eq!(pl.items[0].interrupts, Some(Interrupts::OldNode));
+    assert!(!pl.items[0].beside());
+    let mut pl = plan(&p, &live);
+    assert!(pl.stop_first(&name));
+    assert_eq!(pl.items[0].interrupts, Some(Interrupts::Asked));
+    // a reason that is there stays
+    let (p, mut live) = changed("0.4");
+    live[0].port = Some(8300);
+    let mut pl = plan(&p, &live);
+    pl.on_old_nodes(&of("gpu1"));
+    assert!(pl.stop_first(&name));
+    assert_eq!(pl.items[0].interrupts, Some(Interrupts::SamePort));
+    // nothing is replaced
+    let mut pl = plan(&p, &live_of(&p, Some(F)));
+    assert!(!pl.stop_first(&name));
 }

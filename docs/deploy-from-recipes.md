@@ -34,6 +34,13 @@ Examples: `examples/fleet-hosts.yaml` (one agent host) and `examples/fleet-local
 
 The shipped `pero`, `layout`, `tatr` and `kraken` images are under `registry.example`, a placeholder: deriving refuses it until a layer sets the real `image` (same digest) of every service you use.
 
+A service that is not among the shipped ones gets an entry under `services:` with a name of its own (small letters and digits, single dashes, at most 58 characters, not `vllm-...`), an image and `gpu_memory_mib`. It has to take calls on port 8000 and answer `GET /health` with 200, and with `{"ok": true}` when it answers in JSON, once it is ready. A recipe asks for it by that name:
+
+```yaml
+services:
+  lines: {image: "registry.example/archaic/lines@sha256:...", gpu_memory_mib: 2500}
+```
+
 `--catalogue <file>` layers a file over the shipped catalogue; use it for your own models or mount paths. Repeat the flag to layer several files (for example a shared one, a private one and a host-local one): they merge in order, maps key by key and anything else (a `mounts` list, a value) replaced by the later file, so a later file may hold just the fields it sets. The result is validated once, so an empty `host_path` in one file is fine when a later file fills it, and is refused, naming the entry, when none does. Unknown keys are refused.
 
 ## Naming, placement, policy

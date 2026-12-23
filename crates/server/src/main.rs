@@ -36,6 +36,9 @@ async fn run(a: Args) -> Result<(), String> {
     let text = std::fs::read_to_string(&a.deployments)
         .map_err(|e| format!("{}: {e}", a.deployments.display()))?;
     let file = DeploymentsFile::from_yaml(&text).map_err(|e| e.to_string())?;
+    for s in file.slips() {
+        eprintln!("warning: {s}");
+    }
     let path = a.deployments.clone();
     let source = Arc::new(move || {
         let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;

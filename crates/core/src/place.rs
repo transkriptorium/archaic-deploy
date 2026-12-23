@@ -191,7 +191,7 @@ fn fits_error(cards: &[Card], w: &Wanted) -> PlaceError {
 fn deployment_at(w: &Wanted, fleet: &FleetFile, c: &Card, port: Port) -> Option<Deployment> {
     Some(Deployment {
         name: w.name.clone(),
-        service: w.service,
+        service: w.service.clone(),
         image: w.image.clone(),
         settings: settings(w, c.total).ok()?,
         placement: Placement {
@@ -207,7 +207,8 @@ fn deployment_at(w: &Wanted, fleet: &FleetFile, c: &Card, port: Port) -> Option<
 
 /// The port `w` gets on this card. One whose container is there with the same content keeps that one's, whether it runs or not.
 /// Any other gets the lowest of the range that nothing placed has and no other container of this fleet: until it is ready those
-/// keep running beside it, the one it replaces too, and one that is still wanted keeps its own.
+/// keep running beside it, the one it replaces too, and one that is still wanted keeps its own. When there is none, it takes the
+/// port of the one it replaces, which then has to stop first.
 fn port_for(
     w: &Wanted,
     wanted: &[Wanted],
@@ -228,7 +229,10 @@ fn port_for(
         let hash = d.and_then(|d| hash_of(&d).ok());
         l.deployment == w.name && hash.is_some() && l.spec_hash == hash
     };
-    let own = here().find(same).and_then(port);
+    // a dead one of an earlier version may stand beside the one that runs
+    let mut alike: Vec<&Live> = here().filter(same).collect();
+    alike.sort_by_key(|l| l.state != ContainerState::Running);
+    let own = alike.first().copied().and_then(port);
     if let Some(p) = own.filter(|p| (r.from..=r.to).contains(p) && !used.contains(p)) {
         return Some(p);
     }
@@ -246,6 +250,12 @@ fn port_for(
     (r.from.into_inner()..=r.to.into_inner())
         .filter_map(|p| Port::try_new(p).ok())
         .find(|p| !used.contains(p) && !held.contains(p))
+        .or_else(|| {
+            here()
+                .filter(|l| l.deployment == w.name)
+                .filter_map(port)
+                .find(|p| (r.from..=r.to).contains(p) && !used.contains(p))
+        })
 }
 
 fn inside(m: &Mount, roots: &[String]) -> bool {
@@ -314,7 +324,9 @@ pub const DEPLOYMENT_PLACEHOLDER: &str = "{deployment}";
 pub fn current_from_live(wanted: &[Wanted], fleet: &FleetFile, live: &[Live]) -> Vec<Deployment> {
     let mut out = Vec::new();
     for w in wanted {
-        for l in live.iter().filter(|l| l.deployment == w.name) {
+        let mut own: Vec<_> = live.iter().filter(|l| l.deployment == w.name).collect();
+        own.sort_by_key(|l| l.state != ContainerState::Running);
+        for l in own {
             let (Some(fh), Some(hash), Some(port)) = (
                 fleet.hosts.get(&l.host),
                 l.spec_hash.as_deref(),
@@ -333,7 +345,7 @@ pub fn current_from_live(wanted: &[Wanted], fleet: &FleetFile, live: &[Live]) ->
             let found = slots.into_iter().find_map(|(gpu, total, cpu_only)| {
                 let d = Deployment {
                     name: w.name.clone(),
-                    service: w.service,
+                    service: w.service.clone(),
                     image: w.image.clone(),
                     settings: settings(w, total).ok()?,
                     placement: Placement {
@@ -621,7 +633,7 @@ pub fn place_beside(
         }
         let d = Deployment {
             name: w.name.clone(),
-            service: w.service,
+            service: w.service.clone(),
             image: w.image.clone(),
             settings: settings(w, card.total)?,
             placement: Placement {

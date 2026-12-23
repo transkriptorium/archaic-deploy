@@ -19,6 +19,7 @@ struct Inner {
     calls: Vec<String>,
     next: u32,
     stall_pull: bool,
+    started: Vec<ContainerSpec>,
 }
 
 #[derive(Default, Clone)]
@@ -42,6 +43,10 @@ impl FakeHost {
     pub fn calls(&self) -> Vec<String> {
         self.0.lock().unwrap().calls.clone()
     }
+    /// What it was told to start.
+    pub fn started(&self) -> Vec<ContainerSpec> {
+        self.0.lock().unwrap().started.clone()
+    }
     pub fn containers(&self) -> Vec<ManagedContainer> {
         self.0.lock().unwrap().containers.clone()
     }
@@ -55,6 +60,7 @@ impl ContainerRuntime for FakeHost {
         // without the digits of its content: most tests are not about them
         g.calls.push(format!("start archaic-deploy-{dep}"));
         g.next += 1;
+        g.started.push(spec.clone());
         let id = ContainerId(format!("c-{dep}-{}", g.next));
         g.containers.retain(|c| c.name != spec.name);
         g.containers.push(ManagedContainer {
@@ -121,6 +127,8 @@ pub struct SwitchProbe {
     pub next: Arc<Mutex<std::collections::VecDeque<bool>>>,
     /// How often anything was asked.
     pub asked: Arc<AtomicU64>,
+    /// What never answers, by its port.
+    pub dead: Arc<Mutex<Vec<u16>>>,
 }
 
 impl SwitchProbe {
@@ -131,13 +139,14 @@ impl SwitchProbe {
             inflight: Arc::default(),
             next: Arc::default(),
             asked: Arc::default(),
+            dead: Arc::default(),
         }
     }
 }
 
 #[async_trait]
 impl Probe for SwitchProbe {
-    async fn probe(&self, _: &Url, _: ServiceKind) -> Observed {
+    async fn probe(&self, at: &Url, _: ServiceKind) -> Observed {
         self.inflight.fetch_add(1, Ordering::SeqCst);
         self.asked.fetch_add(1, Ordering::SeqCst);
         let ms = self.delay_ms.load(Ordering::SeqCst);
@@ -145,6 +154,10 @@ impl Probe for SwitchProbe {
         self.inflight.fetch_sub(1, Ordering::SeqCst);
         let next = self.next.lock().unwrap().pop_front();
         let up = next.unwrap_or_else(|| self.up.load(Ordering::SeqCst));
+        let up = up
+            && !at
+                .port()
+                .is_some_and(|p| self.dead.lock().unwrap().contains(&p));
         Observed {
             health: up.then_some(HealthReport {
                 ok: true,

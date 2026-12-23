@@ -95,6 +95,9 @@ pub(crate) fn router(ctx: Arc<Ctx>) -> Router {
         .route("/node/v1/rotate", post(rotate))
         .route("/svc/{deployment}", any(crate::svc::svc))
         .route("/svc/{deployment}/{*path}", any(crate::svc::svc))
+        .layer(axum::middleware::map_response(
+            archaic_deploy_agent::server::say_version,
+        ))
         .with_state(ctx)
 }
 

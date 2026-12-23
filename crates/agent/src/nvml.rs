@@ -29,6 +29,19 @@ impl Nvml {
     }
 }
 
+/// The container that `/proc/<pid>/cgroup` names, empty when the process is in none. `None` when it cannot be told: from inside a
+/// container the paths may begin at its own.
+fn container_of(cgroup: &str) -> Option<String> {
+    let id = |w: &&str| w.len() == 64 && w.bytes().all(|b| b.is_ascii_hexdigit());
+    let mut words = cgroup.split(|c: char| !c.is_ascii_alphanumeric());
+    if let Some(c) = words.find(id) {
+        return Some(c.to_owned());
+    }
+    let mut paths = cgroup.lines().filter_map(|l| l.splitn(3, ':').nth(2));
+    let own = |p: &str| p == "/" || p.starts_with("/..");
+    (!cgroup.trim().is_empty() && !paths.any(own)).then(String::new)
+}
+
 impl NvmlApi for Nvml {
     fn devices(&self) -> Result<Vec<GpuInfo>, HostError> {
         let count = self
@@ -54,6 +67,9 @@ impl NvmlApi for Nvml {
                             UsedGpuMemory::Used(b) => b / MIB,
                             UsedGpuMemory::Unavailable => 0,
                         },
+                        container: std::fs::read_to_string(format!("/proc/{}/cgroup", p.pid))
+                            .ok()
+                            .and_then(|s| container_of(&s)),
                     })
                     .collect();
                 Ok(GpuInfo {
@@ -119,5 +135,28 @@ pub struct NvmlGpus<N: NvmlApi>(pub N);
 impl<N: NvmlApi> GpuSource for NvmlGpus<N> {
     async fn gpus(&self) -> Result<Vec<GpuInfo>, HostError> {
         self.0.devices()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_container_of_a_process_is_read_from_its_cgroup() {
+        let id = "0123456789abcdef".repeat(4);
+        for path in [
+            format!("0::/system.slice/docker-{id}.scope\n"),
+            format!("12:memory:/docker/{id}\n11:cpu:/docker/{id}\n"),
+        ] {
+            assert_eq!(container_of(&path), Some(id.clone()), "{path}");
+        }
+        assert_eq!(
+            container_of("0::/user.slice/user-1000.slice\n"),
+            Some(String::new())
+        );
+        for unknown in ["", "0::/\n", "0::/../../init.scope\n"] {
+            assert_eq!(container_of(unknown), None, "{unknown}");
+        }
     }
 }

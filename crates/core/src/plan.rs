@@ -1,6 +1,6 @@
 //! The pure diff of derived state against live state.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -44,18 +44,27 @@ pub struct PlanItem {
 pub enum Interrupts {
     /// The card has not room for both: so much is missing.
     NoRoom { missing_mib: u64 },
-    /// The hosts file gives the service this port, and only one can have it.
-    PinnedPort,
+    /// The hosts file gives the service this port, or no other one of the range is free.
+    SamePort,
     /// Both would write to the same folder.
     SharedFolder,
+    /// Its node is of a time that always stops the old one first.
+    OldNode,
+    /// Whoever applies the plan wants it so.
+    Asked,
 }
 
 impl std::fmt::Display for Interrupts {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NoRoom { missing_mib } => write!(f, "{missing_mib} MiB short of room for both"),
-            Self::PinnedPort => write!(f, "its port is pinned"),
+            Self::SamePort => write!(
+                f,
+                "both would need the same port: it is pinned, or no other is free"
+            ),
             Self::SharedFolder => write!(f, "both would write to one folder"),
+            Self::OldNode => write!(f, "its node is of a version that stops the old one first"),
+            Self::Asked => write!(f, "asked for"),
         }
     }
 }
@@ -99,6 +108,27 @@ pub struct Plan {
 impl Plan {
     pub fn has_changes(&self) -> bool {
         self.items.iter().any(|i| i.action != Action::Keep)
+    }
+
+    /// These nodes are of a version before 0.6.0, which sends no `VERSION_HEADER`: they stop the old container first, whatever a
+    /// plan says. So the plan has to say it.
+    pub fn on_old_nodes(&mut self, old: &BTreeSet<HostName>) {
+        for i in self.items.iter_mut() {
+            if i.action == Action::Update && i.beside() && old.contains(&i.host) {
+                i.interrupts = Some(Interrupts::OldNode);
+            }
+        }
+    }
+
+    /// Whoever applies the plan wants the old container of `name` to stop first, also when both would fit. `false`: nothing of
+    /// that name is replaced on its machine.
+    pub fn stop_first(&mut self, name: &DeploymentName) -> bool {
+        let mut all = self.items.iter_mut();
+        let Some(i) = all.find(|i| i.name == *name && i.action == Action::Update) else {
+            return false;
+        };
+        i.interrupts.get_or_insert(Interrupts::Asked);
+        true
     }
 }
 
@@ -164,7 +194,7 @@ fn interruptions(
             used.saturating_sub(b.total_mib)
         });
         it.interrupts = if from.port == to.port {
-            Some(Interrupts::PinnedPort)
+            Some(Interrupts::SamePort)
         } else if mounts.iter().any(|m| !m.read_only && !m.scratch) {
             Some(Interrupts::SharedFolder)
         } else if missing > 0 {
@@ -208,6 +238,7 @@ pub fn make_plan(
                 (
                     l.host != d.placement.host,
                     l.spec_hash.as_ref() != Some(hash),
+                    l.state != ContainerState::Running,
                 )
             })
             .map(|i| (i, false))

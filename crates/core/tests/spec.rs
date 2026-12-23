@@ -306,3 +306,28 @@ fn of_two_containers_a_deployments_own_is_the_one_with_its_content() {
         Some(&old)
     );
 }
+
+/// A dead one of a version before the digits has the same content under another name.
+#[test]
+fn of_two_alike_a_deployments_own_is_the_one_that_runs() {
+    let d = dep("vllm", VLLM);
+    let s = container_spec(&d, None).unwrap();
+    let c = |id: &str, state| ManagedContainer {
+        name: String::new(),
+        id: ContainerId(id.into()),
+        deployment: d.name.clone(),
+        state,
+        labels: s.labels.clone(),
+        image: String::new(),
+        port: None,
+        port_ip: None,
+        address: None,
+    };
+    let (good, dead) = (
+        c("good", ContainerState::Running),
+        c("dead", ContainerState::Exited { code: 1 }),
+    );
+    for all in [[good.clone(), dead.clone()], [dead, good]] {
+        assert_eq!(own_container(&all, &d, None).unwrap().id.0, "good");
+    }
+}

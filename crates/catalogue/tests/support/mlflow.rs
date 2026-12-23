@@ -129,6 +129,8 @@ pub struct Shelf {
     pub no_ranges: bool,
     /// Ids whose run or logged model answers 500.
     pub sick: Vec<String>,
+    /// Runs that MLflow never answers for.
+    pub silent: Vec<String>,
     /// With which `raw` is answered; 0 is 200.
     pub raw_status: u16,
     pub metrics: Value,
@@ -183,6 +185,7 @@ impl Fake {
             basic: None,
             no_ranges: false,
             sick: vec![],
+            silent: vec![],
             raw_status: 0,
             metrics: json!([{"key": "val_cer", "value": 0.05, "timestamp": 1, "step": 0}]),
             redirect_files: None,
@@ -279,7 +282,12 @@ async fn answer(State(shelf): State<Arc<Mutex<Shelf>>>, req: Request) -> Respons
         let mut s = shelf.lock().unwrap();
         s.asked.push(format!("{} {}", req.method(), req.uri()));
         let run = req.uri().path().ends_with("runs/get");
-        (s.hang, if run { s.slow_runs } else { Duration::ZERO })
+        let uri = req.uri().to_string();
+        let silent = run && s.silent.iter().any(|id| uri.contains(id.as_str()));
+        (
+            s.hang || silent,
+            if run { s.slow_runs } else { Duration::ZERO },
+        )
     };
     tokio::time::sleep(slow).await;
     if hang {

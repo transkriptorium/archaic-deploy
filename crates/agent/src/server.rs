@@ -1,3 +1,4 @@
+use std::os::unix::fs::MetadataExt as _;
 use std::sync::Arc;
 use std::{
     net::SocketAddr,
@@ -6,7 +7,8 @@ use std::{
 
 use archaic_deploy_core::{
     BindAddr, CONTAINER_PORT, ContainerId, ContainerSpec, DeploymentName, Host, HostError,
-    LABEL_DEPLOYMENT, LABEL_FLEET, LABEL_SPEC_HASH, Port, check_closed, deployment_in, is_digits,
+    LABEL_DEPLOYMENT, LABEL_FLEET, LABEL_SPEC_HASH, Port, VERSION_HEADER, check_closed,
+    deployment_in, is_digits,
 };
 use axum::{
     Json, Router,
@@ -250,7 +252,16 @@ impl AgentPolicy {
             self.own_rw_dir(&own, dep, container, made)?;
         }
         match std::fs::create_dir(p) {
-            Ok(()) => made.push(p.into()),
+            Ok(()) => {
+                made.push(p.into());
+                // nobody can give a folder of one container its owner beforehand: it has that of the deployment's
+                if p != own
+                    && let Ok(m) = std::fs::metadata(&own)
+                    && let Err(e) = std::os::unix::fs::chown(p, Some(m.uid()), Some(m.gid()))
+                {
+                    eprintln!("{}: {e}", p.display());
+                }
+            }
             Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
                 return Err(format!("{}: {e}", p.display()));
             }
@@ -308,7 +319,11 @@ impl AgentPolicy {
         };
         check_closed(&spec.image, spec.closed, args, &spec.env, &spec.mounts)?;
         if spec.closed.is_none() {
-            return Ok(());
+            let label = spec.labels.get(LABEL_DEPLOYMENT);
+            return match label.filter(|n| n.starts_with("glue-")) {
+                Some(n) => Err(format!("{n} runs only `closed`")),
+                None => Ok(()),
+            };
         }
         let port_ok = port.is_some_and(|p| *p == CONTAINER_PORT.to_string())
             && spec.publish.is_some_and(|(_, _, c)| c == CONTAINER_PORT);
@@ -435,6 +450,13 @@ impl AgentPolicy {
     }
 }
 
+/// Whether one of its mounts is a scratch folder: what lies there is of a container that ended.
+pub fn has_scratch(spec: &ContainerSpec) -> bool {
+    let digits = spec.name.rsplit('-').next().unwrap_or_default();
+    let of = |p: &str| FsPath::new(p).file_name().is_some_and(|n| n == digits);
+    is_digits(digits) && spec.mounts.iter().any(|m| !m.read_only && of(&m.host_path))
+}
+
 /// Whether `p` is the scratch folder of this container in its deployment's folder: called by the container's digits.
 fn is_scratch(p: &FsPath, own: &FsPath, container: &str) -> bool {
     let digits = container.rsplit('-').next().unwrap_or_default();
@@ -475,11 +497,19 @@ pub fn router(host: Arc<dyn Host>, key: String, policy: AgentPolicy) -> Router {
             .route("/v1/containers/{id}/stop", post(stop))
             .route("/v1/containers/{id}/logs", get(logs))
             .layer(middleware::from_fn_with_state(app.clone(), auth))
+            .layer(middleware::map_response(say_version))
             .layer(DefaultBodyLimit::max(1 << 20));
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .merge(guarded)
         .with_state(app)
+}
+
+/// So that whoever asks knows what this program can do: see `VERSION_HEADER`.
+pub async fn say_version<B>(mut r: axum::http::Response<B>) -> axum::http::Response<B> {
+    let version = axum::http::HeaderValue::from_static(env!("CARGO_PKG_VERSION"));
+    r.headers_mut().insert(VERSION_HEADER, version);
+    r
 }
 
 async fn list(State(a): State<App>) -> Reply<Vec<archaic_deploy_core::ManagedContainer>> {

@@ -200,6 +200,7 @@ async fn fit_refusal_names_the_holder_and_starts_nothing() {
         pid: Some(4242),
         name: "python".into(),
         used_mib: 15000,
+        container: None,
     };
     r.host.set_gpus(vec![gpu(9000, vec![holder])]);
     let err = r.mgr.deploy(dep("qwen", 8300, "here")).await.unwrap_err();
@@ -688,4 +689,46 @@ async fn combined_host_forwards_pull() {
     host.pull("reg.test/archaic/x@sha256:00").await.unwrap();
     assert_eq!(host.runtime.calls(), ["pull reg.test/archaic/x@sha256:00"]);
     assert!(host.gpus.calls().is_empty());
+}
+
+/// On a node a new one that never got ready may have the room of the one that has to come back. An apply never takes it.
+#[tokio::test]
+async fn a_node_makes_room_from_what_is_left_of_the_same_deployment() {
+    for beside in [false, true] {
+        let r = rig();
+        r.mgr.set_adopt_by_hash(true);
+        r.mgr.set_beside(beside);
+        r.host
+            .add_container("left", "qwen", ContainerState::Running);
+        r.host
+            .set_container_label("left", LABEL_SPEC_HASH, "of another content");
+        r.host
+            .add_container("theirs", "other", ContainerState::Running);
+        r.host.set_gpus(vec![gpu(10, vec![])]);
+        let _ = r
+            .mgr
+            .apply(&file(&[yaml("qwen", 8300, "here", "always_on")]))
+            .await;
+        let want: &[&str] = if beside { &[] } else { &["stop left"] };
+        assert_eq!(r.host.calls(), want);
+    }
+}
+
+/// What stops on a node, a phase of a plan has stopped.
+#[tokio::test]
+async fn a_node_forgets_a_deployment_without_stopping_it() {
+    for node in [true, false] {
+        let r = rig();
+        r.mgr.set_adopt_by_hash(node);
+        r.mgr.deploy(dep("other", 8301, "here")).await.unwrap();
+        r.mgr
+            .apply(&file(&[yaml("qwen", 8300, "here", "always_on")]))
+            .await
+            .unwrap();
+        let other = yaml("else", 8302, "here", "on_demand");
+        r.mgr.apply(&file(&[other])).await.unwrap();
+        assert!(r.mgr.status(&n("qwen")).is_none());
+        let stops = r.host.calls().iter().any(|c| c.starts_with("stop"));
+        assert_eq!(stops, !node, "{:?}", r.host.calls());
+    }
 }

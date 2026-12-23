@@ -10,6 +10,18 @@
 - New: `scratch: true` on a writable mount whose content is worth nothing afterwards. Each container gets an empty folder of its own in it, called by its digits, and it goes with the container. So two of them can run side by side. A node of 0.5.0 refuses it.
 - API: `PlanItem` has `interrupts`, `ApplyOpts` has `stop_first`, `Skip` has `WouldInterrupt`; `hash_of`, `own_container`, `deployment_in`.
 
+### Services by name
+
+- New: a service needs no release of this program any more. `ServiceKind::Named(ServiceName)` is any service by its name, small letters and digits with single dashes between them; the catalogue says what it is, as for `pero` or `layout`: image, memory, mounts. Recipes, pins and policies name it so. In files and on the wire each service is its plain name, as before.
+- A pin or policy with a name that the catalogue does not have is refused when the plan is made, as a slip of the pen would otherwise only show in where things run. Until now an unknown word was refused when the file was read.
+- `ServiceKind` is no longer `Copy`, has `as_str`, `Display` and `FromStr`, and `deployment_name` takes it by reference. **Update the control first:** one of 0.5.0 cannot read the heartbeat of a node that runs a named service.
+
+### Closed services
+
+- New: a service can be `closed`, for what runs or handles code that people write: `function`, `image_function`, `builder` or `publisher`. Its container has a read-only root, no capabilities, no new privileges, no card, a user of its own, and limits on memory, processes and processors; a function and the builder have no way out. The plan says which of the four, and the numbers belong to the machine that starts it. An image called `glue-...` starts only closed, and closed services start only on a node.
+- A node creates a second network, `archaic-deploy-node-closed`, when the first such service starts. `docs/node.md` has the firewall rule for it.
+- API: `ContainerSpec`, `ServiceSettings` and `ServiceEntry` have a field `closed`, `ManagedContainer` has `address`. Every other service keeps its spec hash, so none is replaced.
+
 ### Models
 
 - New: `HuggingFace`, a source for models of the Hub that the settings name by their commit. `Said` has the variant `Files`.
@@ -33,12 +45,6 @@
 - `apply` leaves what still loads when its wait ends, and names it, as documented. A second clock could end the wait first, most of all when several containers started one after the other, and then stopped them.
 - New: a service's image can say what it is, in one label, `archaic-deploy.service` (`ServiceDescription`, `describe_labels`): name and version, ports, health address, memory with and without a card, which models it serves and how it is told which one, its settings. Nothing deploys by it yet.
 - New crate `archaic-deploy-catalogue`: `Registry::read` lists the images of the repositories named in its settings with tags, digest, age, size and what each says about itself. It reads only, with an account that may pull. No new outside package.
-
-### Closed services
-
-- New: a service can be `closed`, for what runs or handles code that people write: `function`, `image_function`, `builder` or `publisher`. Its container has a read-only root, no capabilities, no new privileges, no card, a user of its own, and limits on memory, processes and processors; a function and the builder have no way out. The plan says which of the four, and the numbers belong to the machine that starts it. An image called `glue-...` starts only closed, and closed services start only on a node.
-- A node creates a second network, `archaic-deploy-node-closed`, when the first such service starts. `docs/node.md` has the firewall rule for it.
-- API: `ContainerSpec`, `ServiceSettings` and `ServiceEntry` have a field `closed`, `ManagedContainer` has `address`. Every other service keeps its spec hash, so none is replaced.
 
 ### Models
 

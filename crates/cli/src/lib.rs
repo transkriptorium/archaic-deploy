@@ -455,6 +455,11 @@ async fn exec(cli: &Cli, hosts: Hosts, probe: Probe, out: &mut dyn Write) -> R<i
         _ => None,
     };
     let w = |e: std::io::Error| e.to_string();
+    if let (Cmd::Check | Cmd::Up { .. }, Some(f)) = (&cli.cmd, &file) {
+        for s in f.slips() {
+            writeln!(out, "warning: {s}").map_err(w)?;
+        }
+    }
     match &cli.cmd {
         Cmd::Render {
             live,

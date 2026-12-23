@@ -484,6 +484,12 @@ async fn a_scratch_folder_is_made_for_one_container_and_goes_with_it() {
     assert!(!own.exists());
     // the deployment's own folder, and what else lies in it, is nobody's to remove
     assert!(other.is_dir());
+    // one that died left its folder: when it is started again it begins with an empty one
+    host.start(&with("0123abcd", "0123abcd")).await.unwrap();
+    std::fs::write(own.join("half"), "1").unwrap();
+    host.start(&with("0123abcd", "0123abcd")).await.unwrap();
+    assert_eq!(std::fs::read_dir(&own).unwrap().count(), 0);
+    assert!(other.is_dir());
 }
 
 /// The control sends the spec, and could be wrong or taken over: the walls are checked again where the container starts.
@@ -526,6 +532,16 @@ async fn a_glue_image_starts_only_behind_its_walls() {
         (
             "a mount",
             Box::new(|s| s.mounts = vec![good().mounts.remove(0)]),
+        ),
+        (
+            "no walls, and an image that does not say what it is",
+            Box::new(|s| {
+                *s = good();
+                s.labels
+                    .insert(LABEL_DEPLOYMENT.into(), "glue-vote-0".into());
+                s.name = "archaic-deploy-glue-vote-0".into();
+                s.mounts.clear();
+            }),
         ),
         (
             "walls for another image",

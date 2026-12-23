@@ -89,7 +89,7 @@ fn names_are_stable_and_valid() {
         ]
     );
     let long = ModelId::try_new(format!("org/{}", "x".repeat(100))).unwrap();
-    let n = deployment_name(ServiceKind::Vllm, Some(&long), 12).unwrap();
+    let n = deployment_name(&ServiceKind::Vllm, Some(&long), 12).unwrap();
     assert_eq!(n.as_ref().len(), 63);
     assert!(n.as_ref().ends_with("-12"));
 }
@@ -176,7 +176,7 @@ fn want(recipe: &str, model: &str) -> RecipeReqs {
 #[test]
 fn model_id_without_letters_or_digits_is_an_error_not_a_panic() {
     let m = ModelId::try_new("///").unwrap();
-    let e = deployment_name(ServiceKind::Vllm, Some(&m), 0).unwrap_err();
+    let e = deployment_name(&ServiceKind::Vllm, Some(&m), 0).unwrap_err();
     assert!(matches!(e, DeriveError::BadModelId(_)));
     let e = derive(&[want("a", "///")], &cat_with(&["///"]), &fleet("")).unwrap_err();
     assert!(matches!(e, DeriveError::BadModelId(_)));
@@ -270,4 +270,137 @@ fn real_catalogue() -> Catalogue {
         "services:\n  layout:\n    image: \"reg.test/archaic/deploy-layout@{LAYOUT_DIGEST}\"\n  pero:\n    image: \"reg.test/archaic/deploy-pero@{PERO_DIGEST}\"\n"
     )])
     .unwrap()
+}
+
+/// A service that this program has never heard of: the catalogue says what it is.
+#[test]
+fn a_service_is_deployed_by_its_name() {
+    let mut cat = real_catalogue();
+    cat.services.extend(
+        Catalogue::from_yaml(&format!(
+            "services:\n  scale-9-9-9:\n    image: \"reg.test/archaic/scale@{LAYOUT_DIGEST}\"\n    gpu_memory_mib: 0\n    replicas: 2\n"
+        ))
+        .unwrap()
+        .services,
+    );
+    let r = RecipeReqs::from_json(
+        r#"{"recipe":"a","models":{},"services":{"scale-9-9-9":{"concurrency":1}}}"#,
+    )
+    .unwrap();
+    let all = derive(std::slice::from_ref(&r), &cat, &fleet("")).unwrap();
+    let names: Vec<&str> = all.iter().map(|w| w.name.as_ref()).collect();
+    assert_eq!(names, ["scale-9-9-9-0", "scale-9-9-9-1"]);
+    let f = fleet("pins:\n  - {service: scale-9-9-9, host: gpu1, replica: 1, port: 8400}\n");
+    let mut placed = place(
+        &derive(std::slice::from_ref(&r), &cat, &f).unwrap(),
+        &f,
+        &[],
+    )
+    .unwrap();
+    let d = placed.deployments.remove(1);
+    assert_eq!(d.placement.port, Port::try_new(8400).unwrap());
+    // on the wire and in files it is the plain name, as those that are known
+    let v = serde_json::to_value(&d).unwrap();
+    assert_eq!(v["service"], "scale-9-9-9");
+    assert_eq!(serde_json::from_value::<Deployment>(v).unwrap(), d);
+    // one that nobody describes, and a slip in the hosts file
+    let e = derive(&[r], &real_catalogue(), &fleet("")).unwrap_err();
+    assert!(
+        matches!(&e, DeriveError::UnknownService(s) if s == "scale-9-9-9"),
+        "{e}"
+    );
+    let e = derive(
+        &[],
+        &cat,
+        &fleet("pins:\n  - {service: perro, host: gpu1}\n"),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&e, DeriveError::UnknownService(s) if s == "perro"),
+        "{e}"
+    );
+    let policy = "policies:\n  - {service: perro, policy: always_on}\n";
+    assert!(derive(&[], &cat, &fleet(policy)).is_err());
+}
+
+#[test]
+fn a_services_name_has_one_form() {
+    // the known ones are themselves, and never a name
+    for (n, k) in [
+        ("vllm", ServiceKind::Vllm),
+        ("pero", ServiceKind::Pero),
+        ("gridsep", ServiceKind::Gridsep),
+    ] {
+        assert_eq!(n.parse::<ServiceKind>().unwrap(), k);
+        assert_eq!(serde_json::to_value(&k).unwrap(), n);
+        assert!(ServiceName::try_new(n).is_err());
+    }
+    let longest = "a".repeat(MAX_SERVICE_NAME);
+    for n in ["lines", "glue-scale-9-9-9", "a", longest.as_str()] {
+        let k: ServiceKind = n.parse().unwrap();
+        assert_eq!((k.as_str(), k.to_string()), (n, n.to_owned()));
+        // with any number of replicas it is a deployment's name, and none of vLLM's
+        assert!(deployment_name(&k, None, 9999).is_ok());
+    }
+    let long = "a".repeat(MAX_SERVICE_NAME + 1);
+    for n in [
+        "",
+        "Lines",
+        "9lines",
+        "-a",
+        "a-",
+        "a--b",
+        "a_b",
+        "a/b",
+        "a b",
+        "a\nb",
+        "é",
+        "vllm-org-a",
+        long.as_str(),
+    ] {
+        assert!(n.parse::<ServiceKind>().is_err(), "{n:?}");
+    }
+    // what is said of it holds no control characters, and not all of it
+    let e = format!("a\u{1b}[31m{long}{long}")
+        .parse::<ServiceKind>()
+        .unwrap_err();
+    assert!(!e.0.contains('\u{1b}') && e.0.len() == 80, "{e:?}");
+}
+
+#[test]
+fn a_slip_in_a_name_is_said_with_the_nearest_known_one() {
+    for (slip, known) in [
+        ("perro", "pero"),
+        ("peor", "pero"),
+        ("tater", "tatr"),
+        ("krakn", "kraken"),
+    ] {
+        assert_eq!(near(slip), Some(known), "{slip}");
+        let e = DeriveError::UnknownService(slip.into()).to_string();
+        assert!(e.ends_with(&format!("did you mean {known}?")), "{e}");
+    }
+    for own in ["lines", "glue-scale-9-9-9", "pero", "x"] {
+        assert_eq!(near(own), None, "{own}");
+    }
+    let file = |s: &str| {
+        let d = serde_json::json!({"hosts": {"h": {"kind": "local"}}, "deployments": [{
+            "name": "a", "service": s, "image": "reg.test/x:1", "settings": {"gpu_memory_mib": 0},
+            "placement": {"host": "h", "gpu": 0, "port": 8300, "bind": "127.0.0.1"}, "policy": "always_on"}]});
+        DeploymentsFile::from_yaml(&d.to_string()).unwrap().slips()
+    };
+    assert!(
+        matches!(&file("perro")[..], [w] if w.contains("was pero meant?")),
+        "{:?}",
+        file("perro")
+    );
+    assert!(file("lines").is_empty() && file("pero").is_empty());
+}
+
+/// 58 characters, a dash and five digits are one too many.
+#[test]
+fn a_name_that_gets_too_long_is_an_error() {
+    let s: ServiceKind = "a".repeat(MAX_SERVICE_NAME).parse().unwrap();
+    assert!(deployment_name(&s, None, 9999).is_ok());
+    let e = deployment_name(&s, None, 10_000).unwrap_err();
+    assert!(matches!(e, DeriveError::NameTooLong(_)), "{e}");
 }

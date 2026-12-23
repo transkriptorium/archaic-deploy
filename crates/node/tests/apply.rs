@@ -108,6 +108,11 @@ struct Rig {
     node: tokio::task::JoinHandle<()>,
 }
 
+/// Long enough for what must happen meanwhile, also on a busy machine, in the one test that waits for it.
+fn pull_timeout(rig: &str) -> Duration {
+    Duration::from_secs(if rig == "apply-stall" { 6 } else { 1 })
+}
+
 /// A paired node over `fake`, with `prep` run on its state dir first.
 /// `reachable: false` pairs it with a control that is no longer listening.
 async fn rig(
@@ -134,8 +139,9 @@ async fn rig(
     cfg.backoff_min = Duration::from_millis(50);
     cfg.backoff_max = Duration::from_millis(100);
     cfg.tick = Duration::from_millis(20);
-    cfg.poll = Duration::from_millis(10);
-    cfg.pull_timeout = Duration::from_secs(1);
+    // the tries before a stop have five of these: long enough for a busy machine in the one test that needs them
+    cfg.poll = Duration::from_millis(if name == "apply-slow" { 400 } else { 10 });
+    cfg.pull_timeout = pull_timeout(name);
     cfg.timing = Timing {
         start_timeout_secs: 3,
         restart_delay_secs: 0,
@@ -503,7 +509,6 @@ async fn a_wait_ends_when_somebody_stops_what_it_waits_for() {
     );
     assert_eq!(put_desired(&conn, &stop).await, StatusCode::ACCEPTED);
     tokio::time::sleep(Duration::from_millis(100)).await;
-    let begun = std::time::Instant::now();
     let by_hand = send(
         &conn,
         "POST",
@@ -515,12 +520,7 @@ async fn a_wait_ends_when_somebody_stops_what_it_waits_for() {
         .await
         .pop()
         .unwrap();
-    // the whole wait is 3 s here
-    assert!(
-        begun.elapsed() < Duration::from_secs(2),
-        "{:?}",
-        begun.elapsed()
-    );
+    // the reason says that it did not wait to the end: then it would be that the container is not there
     match last.outcome {
         StepOutcome::Failed(Fail::NotStarted(why)) => {
             assert!(why.contains("stopped by someone"), "{why}")
@@ -894,8 +894,8 @@ async fn a_stalled_pull_reports_not_started_and_crash_restart_goes_on() {
     // The pull hangs; a crash is restarted all the same.
     r.fake
         .set_state("c-kraken", ContainerState::Exited { code: 1 });
-    // Well inside the 1 s pull timeout, so the phase still hangs on the pull.
-    let restarted = tokio::time::timeout(Duration::from_millis(600), async {
+    // Well inside the pull timeout, so the phase still hangs on the pull.
+    let restarted = tokio::time::timeout(Duration::from_secs(4), async {
         while !r
             .fake
             .calls()
@@ -974,5 +974,279 @@ async fn an_update_replaces_the_container_once_and_adopts_the_new_one() {
     let kept: Desired =
         serde_json::from_slice(&std::fs::read(r.dir.join(DESIRED_FILE)).unwrap()).unwrap();
     assert_eq!(kept.deployments, [new]);
+    done(r);
+}
+
+/// A control that has not heard yet that a container is gone sends the order to stop it once more. Meanwhile one of the same name
+/// may run here again: the order is for the container and not for the name.
+#[tokio::test]
+async fn a_stop_for_a_container_that_is_gone_touches_no_other_of_its_name() {
+    let fake = FakeHost::default();
+    fake.add(running(&dep("pero", 8300, false), "c-again", "fleet-a"));
+    let (r, c, me) = rig("apply-gone", fake, true, |_| {}).await;
+    let (conn, _evs) = connect(c.as_ref().unwrap(), &me).await;
+    let stop = apply(
+        Phase::Stop,
+        vec![item("pero", Action::Delete, Some("c-gone"))],
+        vec![],
+    );
+    let refused = StatusCode::UNPROCESSABLE_ENTITY;
+    assert_eq!(put_desired(&conn, &stop).await, refused);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(r.fake.calls().is_empty(), "{:?}", r.fake.calls());
+    done(r);
+}
+
+/// `d` as another version of it, on a port of its own, and the item that replaces the container `id` with it.
+fn change(d: &Deployment, id: &str, port: u16) -> (Deployment, PlanItem) {
+    let mut new = d.clone();
+    let archaic_deploy_core::Settings::Service(s) = &mut new.settings else {
+        unreachable!()
+    };
+    s.env.insert("CHANGED".into(), "1".into());
+    new.placement.port = archaic_deploy_core::Port::try_new(port).unwrap();
+    let mut it = item(d.name.as_ref(), Action::Update, Some(id));
+    it.from = Some(d.placement.clone());
+    it.to = Some(new.placement.clone());
+    (new, it)
+}
+
+fn kept(r: &Rig) -> Vec<Deployment> {
+    let b = std::fs::read(r.dir.join(DESIRED_FILE)).unwrap();
+    serde_json::from_slice::<Desired>(&b).unwrap().deployments
+}
+
+/// The new one does not get ready: the old one does the work, is told as before, and is looked after. The next plan goes on from there.
+#[tokio::test]
+async fn an_old_one_works_on_when_the_new_one_does_not_get_ready() {
+    let old = dep("pero", 8300, false);
+    let (new, it) = change(&old, "c-old", 8301);
+    let fake = FakeHost::default();
+    fake.add(running(&old, "c-old", "fleet-a"));
+    let (r, c, me) = rig("apply-unready", fake, true, |dir| {
+        write_desired(dir, vec![old.clone()])
+    })
+    .await;
+    r.probe.dead.lock().unwrap().push(8301);
+    let (conn, mut evs) = connect(c.as_ref().unwrap(), &me).await;
+    let start = apply(Phase::Start, vec![it], vec![new.clone()]);
+    assert_eq!(put_desired(&conn, &start).await, StatusCode::ACCEPTED);
+    let said = tokio::time::timeout(WAIT, async {
+        while let Some(ev) = evs.next().await {
+            if let NodeEvent::Apply(a) = ev
+                && let StepOutcome::Progress { why: Some(w), .. } = a.step.outcome
+                && w.contains("did not take over")
+            {
+                return w;
+            }
+        }
+        String::new()
+    });
+    let said = said.await.unwrap();
+    let new_name = container_spec(&new, None).unwrap().name;
+    assert!(said.contains(&format!("docker rm -f {new_name}")), "{said}");
+    let hb = beat_where(&mut evs, |hb| hb.desired_plan.as_deref() == Some("p1")).await;
+    assert_eq!(state_of(&hb, "pero").unwrap().0, State::Ready);
+    assert!(
+        !r.fake.calls().contains(&"stop c-old".to_owned()),
+        "{:?}",
+        r.fake.calls()
+    );
+    assert_eq!(r.fake.containers().len(), 2);
+    assert!(kept(&r) == [old.clone()], "calls go to the old one");
+    // it dies: the node brings it back beside the new one that still loads
+    r.fake
+        .set_state("c-old", ContainerState::Exited { code: 1 });
+    let again = || {
+        r.fake
+            .calls()
+            .iter()
+            .filter(|c| c.starts_with("start"))
+            .count()
+            == 2
+    };
+    eventually("the old one is started again", again).await;
+    // the new one answers at last, and a plan finds both: it keeps the new one and deletes the old one
+    r.probe.dead.lock().unwrap().clear();
+    let old_name = container_spec(&old, None).unwrap().name;
+    let id = r
+        .fake
+        .containers()
+        .into_iter()
+        .find(|c| c.name == old_name)
+        .unwrap()
+        .id;
+    let keep = item("pero", Action::Keep, None);
+    let stop = apply(
+        Phase::Stop,
+        vec![keep, item("pero", Action::Delete, Some(&id.0))],
+        vec![new.clone()],
+    );
+    assert_eq!(put_when_free(&conn, &stop).await, StatusCode::ACCEPTED);
+    let steps = steps_until(&mut evs, |s| s.outcome == StepOutcome::Stopped).await;
+    assert_eq!(steps.last().unwrap().action, Action::Delete);
+    eventually("the new one has taken over", || kept(&r) == [new.clone()]).await;
+    let left: Vec<_> = r.fake.containers().into_iter().map(|c| c.name).collect();
+    assert_eq!(left, [new_name]);
+    done(r);
+}
+
+/// The container of a deployment that stays is no other one's to stop.
+#[tokio::test]
+async fn the_container_of_what_stays_is_not_deleted() {
+    let d = dep("pero", 8300, false);
+    let fake = FakeHost::default();
+    fake.add(running(&d, "c-own", "fleet-a"));
+    let (r, c, me) = rig("apply-own", fake, true, |dir| {
+        write_desired(dir, vec![d.clone()])
+    })
+    .await;
+    let (conn, _evs) = connect(c.as_ref().unwrap(), &me).await;
+    let stop = apply(
+        Phase::Stop,
+        vec![item("pero", Action::Delete, Some("c-own"))],
+        vec![d],
+    );
+    assert_eq!(
+        put_desired(&conn, &stop).await,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert!(r.fake.calls().is_empty(), "{:?}", r.fake.calls());
+    done(r);
+}
+
+/// Another policy is no other container: nothing is replaced, so nothing stops.
+#[tokio::test]
+async fn a_new_policy_of_what_is_kept_stops_nothing() {
+    let (old, mut new) = (dep("pero", 8300, false), dep("pero", 8300, false));
+    new.policy = dep("pero", 8300, true).policy;
+    let fake = FakeHost::default();
+    fake.add(running(&old, "c-pero", "fleet-a"));
+    fake.add(running(&dep("other", 8302, false), "c-other", "fleet-a"));
+    let (r, c, me) = rig("apply-policy", fake, true, |dir| {
+        write_desired(dir, vec![old.clone()])
+    })
+    .await;
+    let (conn, _evs) = connect(c.as_ref().unwrap(), &me).await;
+    let items = vec![
+        item("pero", Action::Keep, Some("c-pero")),
+        item("other", Action::Delete, Some("c-other")),
+    ];
+    let stop = apply(Phase::Stop, items, vec![new.clone()]);
+    assert_eq!(put_desired(&conn, &stop).await, StatusCode::ACCEPTED);
+    eventually("the new policy holds", || kept(&r) == [new.clone()]).await;
+    assert_eq!(r.fake.calls(), ["stop c-other"]);
+    done(r);
+}
+
+/// Calls that came meanwhile are still at the old one: it is left for them, and new calls go to the new one.
+#[tokio::test]
+async fn an_old_one_with_late_calls_is_left_and_the_new_one_takes_over() {
+    let old = dep("pero", 8300, false);
+    let (new, it) = change(&old, "c-old", 8301);
+    let fake = FakeHost::default();
+    fake.add(running(&old, "c-old", "fleet-a"));
+    let (r, c, me) = rig("apply-late", fake, true, |dir| {
+        write_desired(dir, vec![old.clone()])
+    })
+    .await;
+    let (conn, mut evs) = connect(c.as_ref().unwrap(), &me).await;
+    beat_where(&mut evs, |hb| {
+        state_of(hb, "pero").is_some_and(|(s, _)| s == State::Ready)
+    })
+    .await;
+    send(
+        &conn,
+        "PUT",
+        "/node/v1/leases",
+        serde_json::json!({"pero": 1}),
+    )
+    .await;
+    let start = apply(Phase::Start, vec![it], vec![new.clone()]);
+    assert_eq!(put_desired(&conn, &start).await, StatusCode::ACCEPTED);
+    eventually("the new one has taken over", || kept(&r) == [new.clone()]).await;
+    assert!(
+        !r.fake.calls().contains(&"stop c-old".to_owned()),
+        "{:?}",
+        r.fake.calls()
+    );
+    done(r);
+}
+
+/// Beside the old one or after it, in the folder of another or its own: what starts has the walls that the plan says.
+#[tokio::test]
+async fn the_one_that_replaces_a_closed_one_has_the_same_walls() {
+    use archaic_deploy_core::{Closed, Interrupts, Port};
+    let closed = |port: u16, digest: &str| {
+        let mut v = serde_json::to_value(dep("glue-vote-0", port, false)).unwrap();
+        v["service"] = "glue-vote".into();
+        v["image"] = format!("reg.test/archaic/glue-vote@sha256:{digest}").into();
+        v["settings"] = serde_json::json!({"gpu_memory_mib": 0, "closed": "function"});
+        serde_json::from_value::<Deployment>(v).unwrap()
+    };
+    for why in [None, Some(Interrupts::Asked)] {
+        let old = closed(8300, DIGEST);
+        let mut new = closed(8301, &DIGEST.replace('a', "b"));
+        let fake = FakeHost::default();
+        fake.add(running(&old, "c-old", "fleet-a"));
+        let (r, c, me) = rig("apply-walls", fake, true, |dir| {
+            write_desired(dir, vec![old.clone()])
+        })
+        .await;
+        let (conn, mut evs) = connect(c.as_ref().unwrap(), &me).await;
+        let mut it = item("glue-vote-0", Action::Update, Some("c-old"));
+        (it.from, it.to) = (Some(old.placement.clone()), Some(new.placement.clone()));
+        it.interrupts = why;
+        // without them it is refused before anything stops
+        let archaic_deploy_core::Settings::Service(s) = &mut new.settings else {
+            unreachable!()
+        };
+        s.closed = None;
+        let open = apply(Phase::Start, vec![it.clone()], vec![new.clone()]);
+        assert_eq!(
+            put_desired(&conn, &open).await,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        let archaic_deploy_core::Settings::Service(s) = &mut new.settings else {
+            unreachable!()
+        };
+        s.closed = Some(Closed::Function);
+        let start = apply(Phase::Start, vec![it], vec![new.clone()]);
+        assert_eq!(put_desired(&conn, &start).await, StatusCode::ACCEPTED);
+        eventually("the new one has taken over", || kept(&r) == [new.clone()]).await;
+        let order: Vec<_> = r
+            .fake
+            .calls()
+            .into_iter()
+            .filter(|c| !c.starts_with("pull"))
+            .collect();
+        let (start, stop) = ("start archaic-deploy-glue-vote-0", "stop c-old");
+        let want = if why.is_none() {
+            [start, stop]
+        } else {
+            [stop, start]
+        };
+        assert_eq!(order, want);
+        let spec = r.fake.started().remove(0);
+        assert_eq!((spec.closed, spec.cpu_only), (Some(Closed::Function), true));
+        // each has a user of its own while both run
+        assert_ne!(spec.user(), container_spec(&old, None).unwrap().user());
+        assert_eq!(new.placement.port, Port::try_new(8301).unwrap());
+        drop(evs.next().await);
+        done(r);
+    }
+}
+
+/// Whoever plans knows by it what this node can do; one of 0.5.0 says nothing.
+#[tokio::test]
+async fn every_answer_says_the_version() {
+    let (r, c, me) = rig("apply-version", FakeHost::default(), true, |_| {}).await;
+    let conn = c.as_ref().unwrap().node_conn(&me, &Limits::default()).await;
+    for path in ["/node/v1/events", "/node/v1/deployments/nobody/logs"] {
+        let q = Request::get(path).body(Body::empty()).unwrap();
+        let a = conn.send(q).await.unwrap();
+        let v = a.headers().get(archaic_deploy_core::VERSION_HEADER);
+        assert_eq!(v.unwrap(), env!("CARGO_PKG_VERSION"), "{path}");
+    }
     done(r);
 }

@@ -31,6 +31,9 @@ struct Fake {
     said: Vec<String>,
     /// MiB of the card that something else takes.
     taken: u64,
+    /// Who has the card: a container's id, empty for none, and MiB.
+    holders: Vec<(String, u64)>,
+    refuses: bool,
     /// Another apply made it first, so Docker refuses the name; it runs a moment later.
     beaten: bool,
 }
@@ -85,18 +88,6 @@ impl ContainerRuntime for Fake {
                 c.id.0 = "theirs".into();
                 c.state = ContainerState::Exited { code: -1 };
             }
-            tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                for c in st
-                    .lock()
-                    .unwrap()
-                    .0
-                    .iter_mut()
-                    .filter(|c| c.id.0 == "theirs")
-                {
-                    c.state = ContainerState::Running;
-                }
-            });
             return Err(HostError::Other("the name is already in use".into()));
         }
         tokio::time::sleep(self.start_takes).await;
@@ -161,10 +152,22 @@ impl ContainerRuntime for Fake {
         Ok(self.said.clone())
     }
     async fn list_managed(&self) -> Result<Vec<ManagedContainer>, HostError> {
-        Ok(self.containers())
+        let now = self.containers();
+        // the other apply's container has been seen once before it runs
+        let mut g = self.st.lock().unwrap();
+        for c in g.0.iter_mut().filter(|c| c.id.0 == "theirs") {
+            c.state = ContainerState::Running;
+        }
+        Ok(now)
     }
     async fn pull(&self, _: &str) -> Result<(), HostError> {
         Ok(())
+    }
+    async fn takes(&self, _: &ContainerSpec) -> Result<(), HostError> {
+        match self.refuses {
+            true => Err(HostError::Refused("update the agent".into())),
+            false => Ok(()),
+        }
     }
 }
 
@@ -175,7 +178,16 @@ impl GpuSource for Fake {
             index: 0,
             total_mib: 49152,
             free_mib: 49152 - self.taken,
-            holders: vec![],
+            holders: self
+                .holders
+                .iter()
+                .map(|(c, mib)| GpuHolder {
+                    pid: None,
+                    name: "p".into(),
+                    used_mib: *mib,
+                    container: Some(c.clone()),
+                })
+                .collect(),
         }])
     }
 }
@@ -1022,7 +1034,8 @@ async fn move_to_another_host_starts_first_and_stops_the_old_one_after() {
 
 /// Not ready for its first probes, then ready: the wait sees "starting" before "ready".
 struct SlowProbe {
-    begun: std::time::Instant,
+    /// So many answers are not good yet: not a time, which is over before the first question on a busy machine.
+    slow: std::sync::atomic::AtomicUsize,
     /// The hosts' own log: here goes the first good answer, among what the hosts were told to do.
     log: Log,
 }
@@ -1030,7 +1043,8 @@ struct SlowProbe {
 #[async_trait]
 impl Probe for SlowProbe {
     async fn probe(&self, u: &Url, k: ServiceKind) -> Observed {
-        if self.begun.elapsed() < std::time::Duration::from_millis(200) {
+        let one = std::sync::atomic::Ordering::SeqCst;
+        if self.slow.try_update(one, one, |n| n.checked_sub(1)).is_ok() {
             return Observed::default();
         }
         {
@@ -1096,7 +1110,7 @@ async fn apply_prints_each_line_as_it_happens_and_stops_the_old_one_after_ready(
         args,
         Some(hosts),
         Some(Arc::new(SlowProbe {
-            begun: std::time::Instant::now(),
+            slow: 3.into(),
             log: log.clone(),
         })),
         &mut tap,
@@ -1470,14 +1484,11 @@ async fn without_room_nothing_stops_unless_it_is_confirmed_by_name() {
     let f = Fake::with(live);
     let (_, out, _) = run("plan", "transcribe-pages", &[], &f, true).await;
     let way = format!("--stop-first {}", own.name);
-    assert!(
-        out.contains("its port is pinned") && out.contains(&way),
-        "{out}"
-    );
+    assert!(out.contains("it is pinned") && out.contains(&way), "{out}");
     let (code, out, _) = apply(&["--force-leases"], &f).await;
     assert_eq!(code, 1, "{out}");
     assert!(f.calls().is_empty(), "{:?}", f.calls());
-    // a name for which it says nothing is a mistake
+    // a name of which nothing is replaced is a mistake
     let other = unpinned().name.to_string();
     let (code, _, err) = apply(&["--force-leases", "--stop-first", &other], &f).await;
     assert_eq!(code, 1);
@@ -1493,4 +1504,75 @@ async fn without_room_nothing_stops_unless_it_is_confirmed_by_name() {
         format!("start archaic-deploy-{}", own.name),
     ];
     assert_eq!(f.calls(), calls);
+}
+
+/// The operator may know a reason that the plan does not see.
+#[tokio::test]
+async fn the_old_one_stops_first_when_asked_though_both_would_fit() {
+    let (live, name) = with_an_old_one();
+    let f = Fake::with(live);
+    let extra = ["--force-leases", "--stop-first", name.as_str()];
+    let (code, out, err) = scratch("apply", &extra, &f, true).await;
+    assert_eq!(code, 0, "{out}{err}");
+    assert_eq!(
+        f.calls(),
+        [
+            format!("stop c-{name}"),
+            format!("start archaic-deploy-{name}")
+        ]
+    );
+}
+
+/// What can be known beforehand is asked before the old one stops.
+#[tokio::test]
+async fn nothing_stops_for_what_cannot_start() {
+    let (live, name) = with_an_old_one();
+    let old = format!("c-{name}");
+    let extra = ["--force-leases", "--stop-first", name.as_str()];
+    let host = |holders: &[(&str, u64)], refuses| {
+        let holders: Vec<_> = holders.iter().map(|(c, m)| (c.to_string(), *m)).collect();
+        Arc::new(Fake {
+            st: made((live.clone(), vec![])),
+            taken: holders.iter().map(|h| h.1).sum(),
+            holders,
+            refuses,
+            ..Fake::default()
+        })
+    };
+    // somebody else has nearly all of the card, and the old one little of it
+    for (f, why) in [
+        (
+            host(&[("", 48000), (&old, 1000)], false),
+            "without the old containers",
+        ),
+        (host(&[], true), "update the agent"),
+    ] {
+        let (code, out, err) = scratch("apply", &extra, &f, true).await;
+        assert_eq!(code, 1, "{out}{err}");
+        assert!(
+            err.contains(why) && err.contains("nothing was stopped"),
+            "{err}"
+        );
+        assert!(f.calls().is_empty(), "{:?}", f.calls());
+    }
+}
+
+/// A dead container of a version before the digits is brought back under its new name, once, and does not stay in the way.
+#[tokio::test]
+async fn a_dead_one_of_before_comes_back_once() {
+    let mut live = applied();
+    let own = pinned();
+    let c = live.iter_mut().find(|c| c.deployment == own.name).unwrap();
+    c.name = format!("archaic-deploy-{}", own.name);
+    c.state = ContainerState::Exited { code: 137 };
+    let f = Fake::with(live);
+    let (code, out, err) = apply(&["--force-leases"], &f).await;
+    assert_eq!(code, 0, "{out}{err}");
+    let calls = [
+        format!("stop c-{}", own.name),
+        format!("start archaic-deploy-{}", own.name),
+    ];
+    assert_eq!(f.calls(), calls);
+    let (code, out, err) = apply(&["--force-leases"], &f).await;
+    assert_eq!((code, f.calls().len()), (0, 2), "{out}{err}");
 }

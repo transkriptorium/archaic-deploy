@@ -7,10 +7,10 @@
 //! only inside, after the `PolicyHost` was taken (as `run` does).
 
 use archaic_deploy_agent::AgentPolicy;
-use archaic_deploy_agent::server::unmake;
+use archaic_deploy_agent::server::{has_scratch, unmake};
 use archaic_deploy_core::{
     ContainerId, ContainerRuntime, ContainerSpec, ContainerState, GpuInfo, GpuSource, HostError,
-    LABEL_FLEET, ManagedContainer,
+    LABEL_DEPLOYMENT, LABEL_FLEET, ManagedContainer,
 };
 use async_trait::async_trait;
 
@@ -112,7 +112,21 @@ impl<H: ContainerRuntime> ContainerRuntime for PolicyHost<H> {
         if r.is_err() {
             unmake(&made);
         }
-        self.inner.start(&r?).await
+        let spec = r?;
+        if has_scratch(&spec) {
+            // a dead container of the same content left its folder: each begins with an empty one
+            let all = self.inner.list_managed().await?;
+            if let Some(c) = all.iter().find(|c| c.name == spec.name) {
+                self.inner.stop(&c.id).await?;
+            }
+            let dep = spec.labels.get(LABEL_DEPLOYMENT).cloned();
+            self.policy
+                .clear_scratch(&spec.name, &dep.unwrap_or_default());
+            self.policy
+                .check_making(&spec, &mut made)
+                .map_err(HostError::Refused)?;
+        }
+        self.inner.start(&spec).await
     }
     // An id the runtime does not list may still name an unlabelled container
     // (the gateway, say), so it never reaches the runtime: gone is stopped.

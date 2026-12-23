@@ -83,14 +83,21 @@ pub(crate) async fn apply(c: Computed, probe: Probe, o: &Opts<'_>, out: &mut dyn
         })?;
         proceed_without.insert(it.name.clone());
     }
+    let mut plan = plan.clone();
     let mut stop_first = BTreeSet::new();
     for n in o.stop_first {
-        let it = plan.items.iter().find(|i| i.name.as_ref() as &str == n);
-        let it = it.filter(|i| i.interrupts.is_some()).ok_or_else(|| {
-            format!("--stop-first {n}: no change of that name has to stop anything first; nothing was changed")
-        })?;
-        stop_first.insert(it.name.clone());
+        let mut names = plan.items.iter().map(|i| &i.name);
+        let name = names.find(|x| x.as_ref() as &str == n).cloned();
+        match name.filter(|x| plan.stop_first(x)) {
+            Some(x) => stop_first.insert(x),
+            None => {
+                return Err(format!(
+                    "--stop-first {n}: no container of that name is replaced; nothing was changed"
+                ));
+            }
+        };
     }
+    let plan = &plan;
     let ao = ApplyOpts {
         allow_moves: o.allow_moves,
         force_leases: o.force_leases,

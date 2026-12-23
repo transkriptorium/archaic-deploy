@@ -389,7 +389,7 @@ pub async fn standing<'a>(
                 (State::Pending, Some(why))
             }
             (Some(ContainerState::Running), _) => {
-                let seen = probe.probe(&d.placement.url(), d.service).await;
+                let seen = probe.probe(&d.placement.url(), d.service.clone()).await;
                 match evaluate(&Expect::of(d), &seen) {
                     Readiness::Ready => (State::Ready, None),
                     Readiness::Loading => (State::Loading, None),
@@ -528,6 +528,10 @@ async fn start_dead(
             // the same look at the card as before any other start
             let gpus = host.gpus().await.map_err(|e| e.to_string())?;
             check_fit(d, &gpus).map_err(|e| e.to_string())?;
+            // one of an earlier version has another name, and would stay beside the new one
+            if now.iter().any(|c| c.id == *id && c.name != spec.name) {
+                host.stop(id).await.map_err(|e| e.to_string())?;
+            }
             host.start(&spec).await.map_err(|e| e.to_string())?;
             Ok(())
         }
@@ -569,6 +573,59 @@ async fn start_dead(
         again.insert(d.name.clone(), failed);
     }
     again
+}
+
+/// Before the first old container stops: whether the machines take the new ones, and whether a card would have the room for them
+/// without the old ones. Where a machine cannot say whose the memory is, that shows only later.
+async fn check_first(
+    starts: &[&PlanItem],
+    first: &[&PlanItem],
+    file: &DeploymentsFile,
+    fleet: &str,
+    hosts: &BTreeMap<HostName, Arc<dyn Host>>,
+) -> R<()> {
+    let of = |i: &PlanItem| file.deployments.iter().find(|d| d.name == i.name);
+    let mut cards: BTreeMap<&HostName, Vec<GpuInfo>> = BTreeMap::new();
+    for d in first.iter().filter_map(|i| of(i)) {
+        let at = &d.placement.host;
+        let host = hosts
+            .get(at)
+            .ok_or_else(|| format!("host {at}: not configured"))?;
+        let spec = container_spec(d, Some(fleet)).map_err(|e| e.to_string())?;
+        let no = |e| format!("{}: {e}; nothing was stopped", d.name);
+        host.takes(&spec).await.map_err(|e| no(e.to_string()))?;
+        if !cards.contains_key(at) {
+            cards.insert(at, host.gpus().await.map_err(|e| no(e.to_string()))?);
+        }
+    }
+    for (at, card) in cards
+        .iter()
+        .flat_map(|(h, c)| c.iter().map(move |c| (*h, c)))
+    {
+        let here = |d: &&Deployment| {
+            (&d.placement.host, d.placement.gpu) == (at, card.index) && !d.placement.cpu_only
+        };
+        let coming: Vec<_> = starts.iter().filter_map(|i| of(i)).filter(here).collect();
+        let going: Vec<_> = first.iter().filter_map(|i| i.container.as_ref()).collect();
+        let Some(freed) = card.holders.iter().try_fold(0, |sum, h| {
+            let c = h.container.as_ref()?;
+            let goes = going.iter().any(|g| g.0 == *c);
+            Some(sum + if goes { h.used_mib } else { 0 })
+        }) else {
+            continue;
+        };
+        let need: u64 = coming.iter().map(|d| requested_mib(d, card)).sum();
+        let room = card.free_mib + freed;
+        if need > room {
+            let names: Vec<_> = coming.iter().map(|d| d.name.to_string()).collect();
+            return Err(format!(
+                "{at} GPU {}: {} need {need} MiB, and without the old containers {room} MiB are free; nothing was stopped",
+                card.index,
+                names.join(", ")
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -680,6 +737,9 @@ pub async fn apply_items(
         .copied()
         .filter(|i| i.action != Action::Create)
         .partition(|i| i.beside());
+    if !first.is_empty() {
+        check_first(&starts, &first, file, fleet, hosts).await?;
+    }
     let mut stopped = Vec::new();
     stop_items(&first, plan, live, hosts, &mut stopped, sink).await?;
     let ask = probe.clone();
@@ -711,6 +771,7 @@ pub async fn apply_items(
         m.set_fleet(Some(fleet.to_string()));
         // the old one may still run beside it: that is not the one to take over
         m.set_adopt_by_hash(true);
+        m.set_beside(true);
         m.apply(&sub).await.map_err(|e| e.to_string())?;
         for x in sub
             .deployments

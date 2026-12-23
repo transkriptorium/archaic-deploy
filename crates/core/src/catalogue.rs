@@ -170,7 +170,7 @@ impl Catalogue {
         }
         for (kind, e) in &cat.services {
             if *kind == ServiceKind::Vllm {
-                return Err(CatalogueError::BadService(*kind));
+                return Err(CatalogueError::BadService(kind.clone()));
             }
             check_image(&e.image)?;
             if e.mounts.iter().any(|m| m.host_path.trim().is_empty()) {

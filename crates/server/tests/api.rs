@@ -135,6 +135,7 @@ async fn fit_refusal_is_409_with_holder_name() {
             pid: Some(7),
             name: "other-job".into(),
             used_mib: 22000,
+            container: None,
         }],
     }]);
     let (s, body) = call(

@@ -188,3 +188,24 @@ fn debug_never_shows_the_key() {
     let c = AgentClient::new(Url::parse("http://h:1").unwrap(), "s3cret".into());
     assert!(!format!("{c:?}").contains("s3cret"));
 }
+
+/// The digits at the end of the name make it longer than an agent of 0.5.0 takes: that is known before anything stops.
+#[tokio::test]
+async fn an_old_agent_is_asked_before_a_long_name_is_sent() {
+    let long = |n: usize| {
+        let mut s = spec("registry.example/vllm:1");
+        s.name = format!("archaic-deploy-{}-0123abcd", "a".repeat(n));
+        s
+    };
+    let new = AgentClient::new(agent(Arc::new(FakeHost::new())).await, "k".into());
+    assert!(new.takes(&long(63)).await.is_ok());
+    // one of before: the same answers, and no word about its version
+    let old = Router::new().route(
+        "/v1/containers",
+        get(|| async { axum::Json(serde_json::json!([])) }),
+    );
+    let old = AgentClient::new(spawn(old).await, "k".into());
+    assert!(old.takes(&long(54)).await.is_ok());
+    let e = old.takes(&long(55)).await.unwrap_err();
+    assert!(e.to_string().contains("update the agent"), "{e}");
+}
