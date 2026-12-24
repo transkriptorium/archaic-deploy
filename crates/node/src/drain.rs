@@ -10,7 +10,7 @@ use archaic_deploy_core::{ContainerId, DeploymentName};
 use archaic_deploy_fleet::wire::Draining;
 use serde::{Deserialize, Serialize};
 
-use crate::state::write_private;
+use crate::state::write_apart;
 
 /// So that a node that is started again stops what it was about to stop. A file of its own: an older node drops a `desired.json` with
 /// a field that it does not know.
@@ -40,7 +40,7 @@ pub(crate) struct Drain {
     secs: u64,
     inner: Mutex<Inner>,
     /// Held by whoever writes the file, so that the last state is the last one written.
-    file: Mutex<()>,
+    file: tokio::sync::Mutex<()>,
 }
 
 /// A call that is going on, until this is dropped.
@@ -77,7 +77,7 @@ impl Drain {
             left,
             ..Inner::default()
         });
-        let file = Mutex::default();
+        let file = Default::default();
         Arc::new(Drain {
             dir,
             secs,
@@ -90,13 +90,11 @@ impl Drain {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Never while `inner` is held: every call takes that lock, and a disk can stand still for seconds.
-    fn write(&self) {
-        let _one = self.file.lock().unwrap_or_else(PoisonError::into_inner);
+    /// Writes down what is on its way out. The changes below only change it here, as every call takes that lock.
+    pub(crate) async fn write(&self) {
+        let _one = self.file.lock().await;
         let bytes = serde_json::to_vec_pretty(&self.lock().left).expect("serialises");
-        if let Err(e) = write_private(&self.dir, FILE, &bytes) {
-            eprintln!("{e}");
-        }
+        write_apart(&self.dir, FILE, bytes).await;
     }
 
     /// `None`: that container is being stopped, so look again where calls go now.
@@ -128,8 +126,6 @@ impl Drain {
             hash,
             until: now + self.secs,
         });
-        drop(g);
-        self.write();
     }
 
     /// True when it has no calls, and then it gets none any more.
@@ -146,8 +142,6 @@ impl Drain {
     pub(crate) fn forget(&self, id: &ContainerId) {
         let mut g = self.lock();
         g.left.retain(|l| l.container != *id);
-        drop(g);
-        self.write();
     }
 
     /// The old ones of `name` that still take calls when the new one can't.
@@ -196,13 +190,7 @@ impl Drain {
         {
             return false;
         }
-        let before = g.left.len();
         g.left.retain(|l| !back(l));
-        let changed = g.left.len() != before;
-        drop(g);
-        if changed {
-            self.write();
-        }
         true
     }
 
@@ -224,41 +212,27 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    /// The disk stands still while the node writes down what is on its way out: calls come and go all the same.
-    #[test]
-    fn a_disk_that_stands_still_holds_up_no_call() {
+    /// The disk stands still while the node writes down what is on its way out. On one thread, which has to serve the calls too: they
+    /// come and go all the same.
+    #[tokio::test]
+    async fn a_disk_that_stands_still_holds_up_no_call() {
         let dir = std::env::temp_dir().join(format!("node-drain-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let d = Drain::load(dir.clone(), 600, &BTreeSet::new());
-        let id = |s: &str| ContainerId(s.into());
-        let stall = d.file.lock().unwrap();
-        let adds = std::thread::spawn({
+        let stall = d.file.lock().await;
+        let name = DeploymentName::try_new("pero-0").unwrap();
+        let old = ContainerId("old".into());
+        d.add(&name, &old, None, 1);
+        let write = tokio::spawn({
             let d = d.clone();
-            move || {
-                let name = DeploymentName::try_new("pero-0").unwrap();
-                d.add(&name, &ContainerId("old".into()), None, 1);
-            }
+            async move { d.write().await }
         });
-        let (tx, rx) = std::sync::mpsc::channel();
-        let calls = std::thread::spawn({
-            let d = d.clone();
-            move || {
-                while d.standing().is_empty() {
-                    std::thread::yield_now();
-                }
-                let call = d.enter(&id("old"));
-                tx.send(call.is_some()).unwrap();
-            }
-        });
-        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(true));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(d.enter(&old).is_some() && !write.is_finished());
         drop(stall);
-        adds.join().unwrap();
-        calls.join().unwrap();
-        assert!(
-            std::fs::read_to_string(dir.join(FILE))
-                .unwrap()
-                .contains("old")
-        );
+        write.await.unwrap();
+        let written = std::fs::read_to_string(dir.join(FILE)).unwrap();
+        assert!(written.contains("old"));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

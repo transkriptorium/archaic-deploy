@@ -25,6 +25,13 @@ pub struct PolicyHost<H> {
 }
 
 impl<H: ContainerRuntime> PolicyHost<H> {
+    /// On a thread of its own: such a folder can be large, and a disk can stand still (see `write_apart`).
+    async fn clear(&self, container: &str, dep: &str) {
+        let (policy, container, dep) = (self.policy.clone(), container.to_owned(), dep.to_owned());
+        let clear = move || policy.clear_scratch(&container, &dep);
+        let _ = tokio::task::spawn_blocking(clear).await;
+    }
+
     /// `fleet` comes from the node's `control.json`, never from the wire.
     /// Only a policy made by `AgentPolicy::for_node` is taken.
     pub fn new(inner: H, policy: AgentPolicy, fleet: String) -> Result<Self, String> {
@@ -120,8 +127,7 @@ impl<H: ContainerRuntime> ContainerRuntime for PolicyHost<H> {
                 self.inner.stop(&c.id).await?;
             }
             let dep = spec.labels.get(LABEL_DEPLOYMENT).cloned();
-            self.policy
-                .clear_scratch(&spec.name, &dep.unwrap_or_default());
+            self.clear(&spec.name, &dep.unwrap_or_default()).await;
             self.policy
                 .check_making(&spec, &mut made)
                 .map_err(HostError::Refused)?;
@@ -135,7 +141,7 @@ impl<H: ContainerRuntime> ContainerRuntime for PolicyHost<H> {
             let all = self.inner.list_managed().await?;
             self.inner.stop(id).await?;
             if let Some(c) = all.iter().find(|c| c.id == *id) {
-                self.policy.clear_scratch(&c.name, c.deployment.as_ref());
+                self.clear(&c.name, c.deployment.as_ref()).await;
             }
         }
         Ok(())

@@ -439,9 +439,7 @@ pub async fn run<H: Host + 'static>(
                     }
                     ctx.control_seen(served.control_fp());
                     tokio::select! {
-                        r = &mut served => if let Err(e) = r {
-                            eprintln!("tunnel ended: {e}");
-                        },
+                        why = &mut served => eprintln!("tunnel ended: {why}"),
                         // A rotation was acknowledged: let the reply out, then redial.
                         () = ctx.redial.notified() => {
                             let _ = tokio::time::timeout(Duration::from_millis(200), &mut served).await;

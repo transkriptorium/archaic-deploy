@@ -801,7 +801,8 @@ async fn a_change_in_use_loses_no_call() {
         }
         (all, slow.unwrap().await.unwrap(), both, call("v").await)
     };
-    let r = tokio::time::timeout(Duration::from_secs(120), run).await;
+    // long enough for a disk that is made slow
+    let r = tokio::time::timeout(Duration::from_secs(400), run).await;
     let _ = node.kill();
     let _ = node.wait();
     let label = format!("label={LABEL_FLEET}={fleet}");

@@ -336,9 +336,10 @@ async fn dead_peer_is_noticed_within_ping_timeout() {
     // The node's side is never polled: the socket stays open, nothing answers.
     let (conn, _silent_node) = tunnel(Router::new(), l).await;
     let t = Instant::now();
-    tokio::time::timeout(Duration::from_secs(3), conn.closed())
+    let why = tokio::time::timeout(Duration::from_secs(3), conn.closed())
         .await
         .expect("a silent peer was never noticed");
+    assert!(why.contains("this side closed it"), "{why}");
     assert!(
         t.elapsed() < Duration::from_millis(1500),
         "{:?}",
@@ -562,4 +563,21 @@ async fn a_node_can_tell_that_it_was_turned_away() {
     let why = dial(&e.addr, tls, Router::new(), &limits).await;
     let why = why.err().expect("nobody is there");
     assert!(!why.turned_away(), "{why:?}");
+}
+
+/// The node's program is gone: whoever calls is told that the tunnel ended, and not only that there was an error.
+#[tokio::test]
+async fn a_call_over_a_tunnel_that_ended_says_so() {
+    let (conn, node) = tunnel(Router::new(), Limits::default()).await;
+    let node = tokio::spawn(node);
+    let ask = || conn.send(Request::get("/svc/a/b").body(Body::empty()).unwrap());
+    assert!(ask().await.is_ok());
+    node.abort();
+    let _ = node.await;
+    let e = ask().await.unwrap_err();
+    assert!(
+        matches!(&e, TunnelError::Ended(why) if !why.is_empty()),
+        "{e:?}"
+    );
+    assert!(!e.to_string().contains("this side"), "{e}");
 }

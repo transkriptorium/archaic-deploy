@@ -86,12 +86,31 @@ pub enum TunnelError {
     Refused(StatusCode),
     #[error("the connection ended without an upgrade")]
     NoUpgrade,
-    #[error("no tunnel within {0:?}")]
+    #[error("no answer within {0:?}")]
     TimedOut(Duration),
+    #[error("the tunnel ended: {0}")]
+    Ended(String),
     #[error("an SSE event over {0} bytes")]
     EventTooLarge(usize),
     #[error("bad SSE event: {0}")]
     BadEvent(String),
+}
+
+/// Which side ended a tunnel, and why, as far as this side can tell: hyper alone says "connection error".
+fn why_ended(r: &Result<(), hyper::Error>) -> String {
+    let Err(e) = r else {
+        return "the other side closed it".into();
+    };
+    if e.is_timeout() {
+        return "this side closed it, as the other one did not answer its pings".into();
+    }
+    let mut why = format!("the connection broke: {e}");
+    let mut cause = std::error::Error::source(e);
+    while let Some(c) = cause {
+        why += &format!(": {c}");
+        cause = c.source();
+    }
+    why
 }
 
 impl TunnelError {
@@ -125,9 +144,10 @@ impl Served {
 }
 
 impl Future for Served {
-    type Output = Result<(), TunnelError>;
+    /// Why it ended.
+    type Output = String;
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        self.0.as_mut().poll(cx).map_err(TunnelError::from)
+        self.0.as_mut().poll(cx).map(|r| why_ended(&r))
     }
 }
 
@@ -283,10 +303,10 @@ pub(crate) async fn accept_upgraded(io: Upgraded, l: &Limits) -> Result<NodeConn
         .keep_alive_while_idle(true)
         .handshake(io)
         .await?;
-    let (done, closed) = watch::channel(());
+    let (done, closed) = watch::channel(None);
     tokio::spawn(async move {
-        let _ = conn.await;
-        drop(done);
+        let why = why_ended(&conn.await);
+        let _ = done.send(Some(why));
     });
     Ok(NodeConn { send, closed })
 }
@@ -295,7 +315,8 @@ pub(crate) async fn accept_upgraded(io: Upgraded, l: &Limits) -> Result<NodeConn
 #[derive(Debug, Clone)]
 pub struct NodeConn {
     send: SendRequest<Body>,
-    closed: watch::Receiver<()>,
+    /// Why it ended, once it has.
+    closed: watch::Receiver<Option<String>>,
 }
 
 impl NodeConn {
@@ -323,15 +344,21 @@ impl NodeConn {
             send.send_request(req).await
         };
         match tokio::time::timeout(timeout, head).await {
-            Ok(res) => Ok(res?),
+            Ok(Ok(res)) => Ok(res),
+            // the end of the tunnel is known a moment after the call that it broke
+            Ok(Err(e)) => {
+                let ended = tokio::time::timeout(Duration::from_millis(200), self.closed()).await;
+                Err(ended.map_or(e.into(), TunnelError::Ended))
+            }
             Err(_) => Err(TunnelError::TimedOut(timeout)),
         }
     }
 
-    /// Resolves once the connection has ended, for whatever reason.
-    pub async fn closed(&self) {
+    /// Resolves once the connection has ended, and says why.
+    pub async fn closed(&self) -> String {
         let mut c = self.closed.clone();
-        while c.changed().await.is_ok() {}
+        let why = c.wait_for(Option::is_some).await;
+        why.ok().and_then(|w| w.clone()).unwrap_or_default()
     }
 }
 

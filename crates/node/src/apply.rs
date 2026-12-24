@@ -27,7 +27,7 @@ use tokio::sync::{OwnedMutexGuard, broadcast};
 use crate::drain::Drain;
 use crate::owned::{AtItsAddress, is_owned};
 use crate::policy::PolicyHost;
-use crate::state::write_private;
+use crate::state::write_apart;
 
 pub const DESIRED_FILE: &str = "desired.json";
 /// Leases held per deployment at most; only zero or not matters to idle-stop.
@@ -124,6 +124,7 @@ impl Handover for Switch {
             if idle {
                 n.drain.forget(old);
             }
+            n.drain.write().await;
             Ok(idle)
         })
     }
@@ -304,7 +305,10 @@ impl Node {
         };
         for id in self.drain.due(self.clock.now(), &needed) {
             match self.host.stop(&id).await {
-                Ok(()) => self.drain.forget(&id),
+                Ok(()) => {
+                    self.drain.forget(&id);
+                    self.drain.write().await;
+                }
                 Err(e) => eprintln!("{}: not stopped, tried again: {e}", id.0),
             }
         }
@@ -526,7 +530,7 @@ impl Node {
 
     /// What takes the place of a container that stops first is written down before it does. A node that is started again in the
     /// middle goes on with the new one, and does not bring the old one back beside it. The phase writes the list anew at its end.
-    fn before_the_stop(&self, a: &NodeApply, items: &[PlanItem]) {
+    async fn before_the_stop(&self, a: &NodeApply, items: &[PlanItem]) {
         let mut d = lock(&self.desired).clone();
         let mut any = false;
         for i in items
@@ -546,15 +550,13 @@ impl Node {
             }
         }
         if any {
-            self.write(&d);
+            self.write(&d).await;
         }
     }
 
-    fn write(&self, d: &Desired) {
+    async fn write(&self, d: &Desired) {
         let bytes = serde_json::to_vec_pretty(d).expect("desired serialises");
-        if let Err(e) = write_private(&self.dir, DESIRED_FILE, &bytes) {
-            eprintln!("{e}");
-        }
+        write_apart(&self.dir, DESIRED_FILE, bytes).await;
     }
 
     async fn run_phase(
@@ -621,8 +623,12 @@ impl Node {
             .iter()
             .filter_map(|d| hash_of(d).ok())
             .collect();
+        let ending = !self.drain.standing().is_empty();
         while !self.drain.keep(&wanted) {
             tokio::time::sleep(self.poll).await;
+        }
+        if ending {
+            self.drain.write().await;
         }
         let switch = Arc::new(Switch {
             node: self.clone(),
@@ -728,7 +734,7 @@ impl Node {
             None => self.busy.clone().lock_owned().await,
         };
         if a.phase == Phase::Start {
-            self.before_the_stop(&a, &rest);
+            self.before_the_stop(&a, &rest).await;
         }
         if res.is_ok() && !rest.is_empty() {
             res = run(of(rest), &a.proceed_without, wait).await.map(drop);
@@ -828,7 +834,7 @@ impl Node {
             plan_id: Some(a.plan_id.clone()),
             deployments: next,
         };
-        self.write(&d);
+        self.write(&d).await;
         *lock(&self.desired) = d;
     }
 }
