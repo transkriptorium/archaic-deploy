@@ -116,8 +116,9 @@ impl Handover for Switch {
                 return Ok(true);
             };
             let was = all.iter().find(|c| c.id == *old).and_then(of);
-            n.drain.add(name, old, was, n.clock.now());
+            // in this order: on the list while the calls still go to it, it could be closed under them
             n.m.take_over(d.clone(), new);
+            n.drain.add(name, old, was, n.clock.now());
             lock(&self.done).insert(name.clone());
             let idle = n.drain.close_if_idle(old);
             if idle {

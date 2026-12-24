@@ -102,8 +102,7 @@ impl Drain {
         })
     }
 
-    /// `old` gets no new calls from now on: the caller has switched to the new one. Before that it is on the list, so that a call
-    /// finds one of the two at any time (`old_of`).
+    /// The new calls go to the new one already; `old` ends its own, and helps out while the new one can't (`old_of`).
     pub(crate) fn add(
         &self,
         name: &DeploymentName,
