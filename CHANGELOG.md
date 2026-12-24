@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.6.2
+
+Whether a model may be hosted for money. Nothing else has changed, and nothing on a node.
+
+- **A yes no longer hides a no.** A tag `archaic.commercial: yes` won over a licence that forbids it, and over a `commercial: no` in our own list of facts. Now a no wins over a yes, except over a yes of our own list, which wins over tags and cards in both directions, for the licence too. For all other facts a tag wins over the list, as before.
+- **A yes of the list over a licence that forbids it needs a `reason`** beside it, such as a contract. An entry of today without one gives `contradiction` from now on.
+- **New answer `contradiction`** (`Commercial::Contradiction`): somebody says yes and the licence says no. It counts as not known. Whoever compares with `no` alone has to compare with `yes`.
+- `non-commercial` and `non commercial` in a licence's name forbid it too, as `noncommercial` and `NC` did. `true`, `false` and capitals are understood in `commercial`.
+- `ModelFacts` has `reason`, and `overruled`: the licence that forbade it before our list named another one. Each fact says who says it (`from`), as before.
+
 ## 0.6.1
 
 From 0.6.0 the control and the nodes can be updated in any order. From 0.5.0 it is as 0.6.0 says below: the control first, and the way back too, only that no dead container has to be removed by hand any more.
