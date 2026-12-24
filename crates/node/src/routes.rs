@@ -124,7 +124,11 @@ async fn rotate(
 
 /// Heartbeats on the interval, and each apply step as it happens.
 async fn events(State(ctx): State<Arc<Ctx>>, headers: HeaderMap) -> impl IntoResponse {
-    let knows = headers.contains_key(archaic_deploy_core::VERSION_HEADER);
+    let version = headers.get(archaic_deploy_core::VERSION_HEADER);
+    let knows = version.and_then(|v| v.to_str().ok()).is_some_and(|v| {
+        let mut parts = v.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
+        (parts.next(), parts.next()) >= (Some(0), Some(7))
+    });
     ctx.knows.store(knows, std::sync::atomic::Ordering::Relaxed);
     let rx = ctx.node.subscribe();
     let mut tick = tokio::time::interval(ctx.every);

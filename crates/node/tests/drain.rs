@@ -364,6 +364,32 @@ async fn new_calls_go_to_the_new_one_and_the_old_one_ends_its_own() {
     r.end();
 }
 
+/// A control of before 0.7.0 refuses a heartbeat with a field that it does not know, and would take the node for silent.
+#[tokio::test]
+async fn an_older_control_is_not_told_what_it_does_not_know() {
+    for (version, told) in [("0.6.2", false), ("0.7.0", true), ("1.0.0", true)] {
+        let r = rig("drain-older").await;
+        let slow = r.slow_call().await;
+        let (v1, v2) = (r.v1.clone(), r.v2.clone());
+        r.change(&v1, &v2).await;
+        let req = Request::get("/node/v1/events").header("archaic-deploy-version", version);
+        let res = r.conn.send(req.body(Body::empty()).unwrap()).await.unwrap();
+        let evs = sse_events(res.into_body(), 1 << 20);
+        let beats = evs.filter_map(|e| {
+            std::future::ready(match e.unwrap() {
+                NodeEvent::Heartbeat(hb) => Some(hb),
+                _ => None,
+            })
+        });
+        let beat = std::pin::pin!(beats).next().await.unwrap();
+        assert!(!slow.is_finished() && beat.containers.len() == 2);
+        assert_eq!(!beat.draining.is_empty(), told, "{version}");
+        r.go.add_permits(1);
+        slow.await.unwrap();
+        r.end();
+    }
+}
+
 /// Without calls it goes at once, inside the phase, as before.
 #[tokio::test]
 async fn an_old_one_without_calls_goes_at_once() {

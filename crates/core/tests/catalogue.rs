@@ -123,10 +123,7 @@ fn an_error_does_not_say_what_stands_there() {
     let image = format!("reg.test/x@sha256:{}", "a".repeat(64));
     let service = |more: &str| format!("services:\n  pero: {{image: \"{image}\", {more}}}\n");
     for (yaml, says) in [
-        (
-            service("env: \"hush, expected nothing\""),
-            "services pero: ",
-        ),
+        (service("env: \"no, expected hush\""), "services pero: "),
         (service("env: hush"), "expected a map"),
         (service("replicas: hush"), "expected u32"),
         (service("replicas: -7"), "invalid value"),
@@ -139,6 +136,8 @@ fn an_error_does_not_say_what_stands_there() {
             "{e}"
         );
     }
+    let bare = archaic_deploy_core::without_value(&"a.b: invalid type: string \"hush\"");
+    assert_eq!(bare, "a.b: invalid type");
     // the names of fields stay: they are what one looks for
     let e = Catalogue::from_yaml(&service("replica: 2")).unwrap_err();
     assert!(e.to_string().contains("unknown field `replica`"), "{e}");

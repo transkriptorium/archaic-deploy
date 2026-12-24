@@ -299,7 +299,8 @@ impl NodeConn {
         // so that the node knows what this side can read
         let version = HeaderValue::from_static(env!("CARGO_PKG_VERSION"));
         req.headers_mut()
-            .insert(archaic_deploy_core::VERSION_HEADER, version);
+            .entry(archaic_deploy_core::VERSION_HEADER)
+            .or_insert(version);
         let mut send = self.send.clone();
         let head = async {
             send.ready().await?;
