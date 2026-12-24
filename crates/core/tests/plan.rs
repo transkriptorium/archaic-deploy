@@ -465,7 +465,7 @@ fn what_a_refused_recipe_needs_is_not_taken_for_unneeded() {
         .iter()
         .map(|n| n.to_string())
         .collect();
-    assert_eq!(left, ["layout-0"]);
+    assert_eq!(left, ["layout-0", "vllm-org-a-0"]);
     // it stands before everything else, and a plan without it is written as before
     let v = serde_json::to_string(&pl).unwrap();
     assert!(v.find("refused").unwrap() < v.find("items").unwrap());
@@ -533,4 +533,60 @@ fn a_new_one_waits_for_the_place_of_what_stays_for_a_refused_recipe() {
     // without a refused recipe it is as ever: tried, as the other one goes afterwards
     let pl = ask("stray-0", 8301, 700, vec![]);
     assert!(starts(&pl) && pl.waiting.is_empty());
+}
+
+/// Another recipe wants the same service otherwise. It runs for the refused one too, so it is not touched: the change waits, and so
+/// does whoever needs the place that it would leave.
+#[test]
+fn a_change_of_what_a_refused_recipe_needs_waits() {
+    let p = placed("v/v:2", 8300, "0.4");
+    let old = placed("v/v:1", 8300, "0.4");
+    let name = p.deployments[0].name.clone();
+    let refused = || {
+        vec![Refused {
+            recipe: "lost".into(),
+            why: "no".into(),
+            models: vec![ModelId::try_new("org/a").unwrap()],
+            services: vec![],
+            left_alone: vec![],
+        }]
+    };
+    let live = live_of(&old, Some(F));
+    let ask = |p: &Placed, live: &[Live]| {
+        let mut pl = plan(p, live);
+        pl.refuse(refused(), p, live, &BTreeMap::new());
+        pl
+    };
+    assert_eq!(plan(&p, &live).items[0].action, Action::Update);
+    let pl = ask(&p, &live);
+    assert!(pl.items.is_empty(), "{:?}", pl.items);
+    assert_eq!(pl.refused[0].left_alone, [name.clone()]);
+    let [w] = &pl.waiting[..] else {
+        panic!("{:?}", pl.waiting)
+    };
+    assert_eq!(w.name, name);
+    assert_eq!(
+        w.why,
+        "is to be changed (spec differs), and stays as it runs as long as recipe lost, which needs it, is refused"
+    );
+    // unchanged it is kept, and named all the same
+    let pl = ask(&old, &live);
+    assert_eq!(pl.items[0].action, Action::Keep);
+    assert_eq!(pl.refused[0].left_alone, [name.clone()]);
+    assert!(pl.waiting.is_empty());
+    // one that is dead does no work for anybody: it is replaced
+    let mut dead = live.clone();
+    dead[0].state = ContainerState::Exited { code: 1 };
+    let pl = ask(&p, &dead);
+    assert!(pl.waiting.is_empty() && pl.items.iter().any(|i| i.action != Action::Keep));
+    // it would move away, and a new one is to have its port
+    let mut moved = placed("v/v:1", 8301, "0.4");
+    let mut new = moved.deployments[0].clone();
+    new.name = DeploymentName::try_new("vllm-org-b-0").unwrap();
+    new.placement.port = old.deployments[0].placement.port;
+    moved.deployments.push(new.clone());
+    let pl = ask(&moved, &live);
+    assert!(pl.items.is_empty(), "{:?}", pl.items);
+    let why = &pl.waiting.iter().find(|w| w.name == new.name).unwrap().why;
+    assert!(why.contains(&format!("which {name} has")), "{why}");
 }

@@ -217,7 +217,9 @@ pub fn check_fresh(saved: &Plan, now: &Plan) -> R<()> {
     if bare(saved) != bare(now) {
         return Err("plan is stale: the planned items differ".into());
     }
-    if (&saved.refused, &saved.waiting) != (&now.refused, &now.waiting) {
+    if (&saved.refused, &saved.waiting, &saved.without_entry)
+        != (&now.refused, &now.waiting, &now.without_entry)
+    {
         return Err("plan is stale: other recipes are refused, or for another reason".into());
     }
     Ok(())
@@ -241,7 +243,10 @@ pub fn derive_placed(
 }
 
 /// `derive_placed`, where a recipe that the catalogue cannot serve does not stop the others (see `derive_each`), and with the
-/// functions that run (see `functions_told`). Gives the refused ones, and the functions that the catalogue forgot.
+/// functions that run (see `functions_told`). Gives the refused ones, and the functions whose entry is missing.
+///
+/// Only for whoever knows no more than what runs, as the command line. A function that sleeps has no container and is not seen here:
+/// a control, which knows what it told its nodes, calls `functions_told` with that and `derive_each` itself.
 #[allow(clippy::type_complexity)]
 pub fn derive_placed_each(
     reqs: &[RecipeReqs],
@@ -249,13 +254,17 @@ pub fn derive_placed_each(
     fleet: &FleetFile,
     live: &[Live],
 ) -> R<(DeploymentsFile, Placed, Vec<Refused>, Vec<DeploymentName>)> {
-    let ours = live.iter().filter(|l| l.is_ours(&fleet.fleet));
-    let (stay, forgotten) = functions_told(ours.map(|l| &l.deployment), cat);
+    let ours = || live.iter().filter(|l| l.is_ours(&fleet.fleet));
+    let (stay, missing) = functions_told(ours().map(|l| &l.deployment), cat);
     let reqs: Vec<_> = reqs.iter().cloned().chain([stay]).collect();
-    let (wanted, refused) = derive_each(&reqs, cat, fleet).map_err(|e| e.to_string())?;
+    let runs = |n: &DeploymentName| {
+        ours().any(|l| l.deployment == *n && l.state == ContainerState::Running)
+    };
+    let (wanted, refused) = derive_each(&reqs, cat, fleet, &runs).map_err(|e| e.to_string())?;
     let current = current_from_live(&wanted, fleet, live);
-    let (file, placed) = place_checked(&wanted, fleet, &current, live)?;
-    Ok((file, placed, refused, forgotten))
+    let (file, placed) =
+        place_checked(&wanted, fleet, &current, live).map_err(|e| Refused::beside(&refused, e))?;
+    Ok((file, placed, refused, missing))
 }
 
 /// `place` (keeping `current` where it still fits), then the per-card fit and file checks

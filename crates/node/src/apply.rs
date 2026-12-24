@@ -347,6 +347,7 @@ impl Node {
             foreign,
             refused: vec![],
             waiting: vec![],
+            without_entry: vec![],
             warnings: vec![],
             derived_hash: String::new(),
             live_hash: String::new(),

@@ -414,7 +414,7 @@ fn a_recipe_that_cannot_be_served_stops_no_other() {
     )
     .unwrap();
     let f = fleet("");
-    let (wanted, refused) = derive_each(&[lost.clone(), pero_req()], &cat, &f).unwrap();
+    let (wanted, refused) = derive_each(&[lost.clone(), pero_req()], &cat, &f, &|_| false).unwrap();
     assert!(wanted.iter().all(|w| w.service == ServiceKind::Pero) && !wanted.is_empty());
     let [r] = &refused[..] else {
         panic!("{refused:?}")
@@ -444,13 +444,46 @@ fn a_recipe_that_cannot_be_served_stops_no_other() {
     ] {
         assert!(!needs(n), "{n}");
     }
+    // what runs and only the refused one needs is wanted still; what does not run is not started for it
+    let runs = |n: &DeploymentName| n.as_ref() == "layout-0";
+    let (wanted, _) = derive_each(&[lost.clone(), pero_req()], &cat, &f, &runs).unwrap();
+    let names: Vec<&str> = wanted.iter().map(|w| w.name.as_ref()).collect();
+    assert!(names.contains(&"layout-0"), "{names:?}");
+    assert!(!names.iter().any(|n| n.starts_with("lines")), "{names:?}");
     // the hosts file is not one recipe's fault
     let bad = fleet("pins:\n  - {service: perro, host: gpu1}\n");
-    assert!(derive_each(&[pero_req()], &cat, &bad).is_err());
+    assert!(derive_each(&[pero_req()], &cat, &bad, &|_| false).is_err());
     // with all of them good it says what `derive` says
-    let (w, none) = derive_each(&[pero_req()], &cat, &f).unwrap();
+    let (w, none) = derive_each(&[pero_req()], &cat, &f, &|_| false).unwrap();
     assert_eq!(
         (w, none),
         (derive(&[pero_req()], &cat, &f).unwrap(), vec![])
     );
+}
+
+/// `main` serves live and is refused for a service that is missing; `small` wants less of the same model. What `main` needs of it still
+/// counts, or the model would get a small context and could fall asleep because of a mistake that has nothing to do with it.
+#[test]
+fn a_refused_recipe_still_says_how_much_it_needs() {
+    let cat = real_catalogue();
+    let model = cat.vllm.keys().next().unwrap().clone();
+    let recipe = |name: &str, context: u64, services: serde_json::Value| {
+        let r = serde_json::json!({"recipe": name, "services": services,
+            "models": {"vllm": {"model": model, "min_context": context}}});
+        RecipeReqs::from_json(&r.to_string()).unwrap()
+    };
+    let main = recipe(
+        "main",
+        32768,
+        serde_json::json!({"nowhere": {"concurrency": 1}}),
+    );
+    let small = recipe("small", 2048, serde_json::json!({}));
+    let f = fleet("live_recipes: [main]\n");
+    let (wanted, refused) = derive_each(&[main, small], &cat, &f, &|_| false).unwrap();
+    assert_eq!(refused.len(), 1);
+    assert!(!wanted.is_empty());
+    for w in &wanted {
+        assert_eq!(w.min_context, Some(32768));
+        assert_eq!(w.policy.kind, PolicyKind::AlwaysOn);
+    }
 }

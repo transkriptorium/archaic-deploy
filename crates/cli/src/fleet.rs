@@ -15,8 +15,8 @@ pub struct Derived {
     pub file: DeploymentsFile,
     pub placed: Placed,
     pub refused: Vec<Refused>,
-    /// Functions that run and are no longer in the catalogue.
-    pub forgotten: Vec<DeploymentName>,
+    /// Functions that run, and whose entry the catalogue lacks.
+    pub missing: Vec<DeploymentName>,
 }
 
 /// Runs `<engine> requirements <recipe>`; a recipe's internals are never read here.
@@ -62,13 +62,13 @@ pub fn derive_all(
         .iter()
         .map(|r| requirements_of(engine, r))
         .collect::<R<Vec<_>>>()?;
-    let (file, placed, refused, forgotten) = derive_placed_each(&reqs, &cat, &fleet, live)?;
+    let (file, placed, refused, missing) = derive_placed_each(&reqs, &cat, &fleet, live)?;
     Ok(Derived {
         fleet,
         file,
         placed,
         refused,
-        forgotten,
+        missing,
     })
 }
 
@@ -84,6 +84,12 @@ pub fn write_refused(plan: &Plan, out: &mut dyn std::io::Write) -> std::io::Resu
                 left.join(", ")
             )?;
         }
+    }
+    for n in &plan.without_entry {
+        writeln!(
+            out,
+            "WITHOUT ENTRY {n}: the catalogue lacks this published function; it stays as it runs, put its entry back"
+        )?;
     }
     for w in &plan.waiting {
         writeln!(out, "WAITS {}: {}", w.name, w.why)?;

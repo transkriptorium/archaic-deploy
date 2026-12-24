@@ -105,10 +105,12 @@ pub struct Plan {
     /// Recipes that the catalogue cannot serve. The plan is for the others.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refused: Vec<Refused>,
-    /// What the plan would start if the place were free that something has which stays only because of a refused recipe. It is not
-    /// tried.
+    /// What the plan would start or change, and does not, because of a refused recipe: with the reason.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub waiting: Vec<Waiting>,
+    /// Published functions whose entry is missing in the catalogue. They stay as they are; put the entry back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub without_entry: Vec<DeploymentName>,
     pub items: Vec<PlanItem>,
     pub budgets: Vec<CardBudgetDiff>,
     /// Not ours: never stopped, replaced or deleted.
@@ -119,10 +121,18 @@ pub struct Plan {
 }
 
 impl Plan {
-    /// The plan when recipes were refused. Every deletion of what such a recipe needs goes out of it: that only looks unneeded.
-    /// The other deletions stay in it and say that they wait, as what the recipe needs may be what replaces them. So whoever needs
-    /// the place of one of them has to wait too, and is taken out with the reason: started all the same, it would fail there.
-    /// `placed`, `live` and `outside` are those that the plan was made of.
+    /// Published functions that run, and whose entry the catalogue lacks: they stay as they are.
+    pub fn without_entry(&mut self, missing: Vec<DeploymentName>) {
+        self.items
+            .retain(|i| i.action != Action::Delete || !missing.contains(&i.name));
+        self.without_entry = missing;
+    }
+
+    /// The plan when recipes were refused. What such a recipe needs and what runs stays exactly as it runs, also when others need it
+    /// too: it is named in `left_alone`, and a change that others want of it waits. The other deletions stay in the plan and say
+    /// that they wait, as what the recipe needs may be what replaces them. So whoever needs the place of something that stays has
+    /// to wait too, and is taken out with the reason: started all the same, it would fail there. `placed`, `live` and `outside` are
+    /// those that the plan was made of.
     pub fn refuse(
         &mut self,
         mut refused: Vec<Refused>,
@@ -133,21 +143,44 @@ impl Plan {
         if refused.is_empty() {
             return;
         }
+        let ours = |l: &&Live| l.state == ContainerState::Running && l.is_ours(&self.fleet);
+        let run: BTreeSet<&DeploymentName> =
+            live.iter().filter(ours).map(|l| &l.deployment).collect();
         for r in &mut refused {
-            // a container that another one of its own deployment replaced is no such thing
-            let stays = |n: &DeploymentName| {
-                let mut all = self.items.iter();
-                all.any(|i| i.name == *n && i.action != Action::Delete)
-            };
-            let left = self
-                .items
-                .iter()
-                .filter(|i| r.needs(&i.name) && !stays(&i.name));
-            r.left_alone = left.map(|i| i.name.clone()).collect();
-            r.left_alone.dedup();
+            let needed = run.iter().filter(|n| r.needs(n));
+            r.left_alone = needed.map(|n| (*n).clone()).collect();
         }
+        let left = |n: &DeploymentName| refused.iter().find(|r| r.left_alone.contains(n));
+        let mut waiting = Vec::new();
+        for i in &self.items {
+            if let (Action::Update | Action::Move, Some(r)) = (i.action, left(&i.name)) {
+                waiting.push(Waiting {
+                    name: i.name.clone(),
+                    why: format!(
+                        "is to be changed ({}), and stays as it runs as long as recipe {}, which needs it, is refused",
+                        i.reason, r.recipe
+                    ),
+                });
+            }
+        }
+        // it only looks unneeded; a container that another one of its own deployment replaced is no such thing
+        let planned: BTreeSet<DeploymentName> = self
+            .items
+            .iter()
+            .filter(|i| i.action != Action::Delete)
+            .map(|i| i.name.clone())
+            .collect();
+        let unneeded = |i: &PlanItem| {
+            i.action == Action::Delete && !planned.contains(&i.name) && left(&i.name).is_some()
+        };
+        let spared: BTreeSet<DeploymentName> = self
+            .items
+            .iter()
+            .filter(|i| unneeded(i))
+            .map(|i| i.name.clone())
+            .collect();
         self.items
-            .retain(|i| !refused.iter().any(|r| r.left_alone.contains(&i.name)));
+            .retain(|i| !unneeded(i) && !waiting.iter().any(|w| w.name == i.name));
         let names: Vec<&str> = refused.iter().map(|r| r.recipe.as_str()).collect();
         let names = names.join(", ");
         for i in self.items.iter_mut().filter(|i| i.action == Action::Delete) {
@@ -162,11 +195,11 @@ impl Plan {
                     i.action == Action::Delete && i.container.as_ref() == Some(&l.id)
                 };
                 self.items.iter().any(id)
-                    || refused.iter().any(|r| r.left_alone.contains(&l.deployment))
+                    || spared.contains(&l.deployment)
+                    || waiting.iter().any(|w| w.name == l.deployment)
             })
             .collect();
         let starts = |i: &PlanItem| matches!(i.action, Action::Create | Action::Move);
-        let mut waiting = Vec::new();
         for b in &placed.budgets {
             let here: Vec<&&Live> = kept.iter().filter(|l| l.host == b.host).collect();
             if here.is_empty() {
@@ -545,6 +578,7 @@ pub fn make_plan(
         fleet: fleet.to_string(),
         refused: vec![],
         waiting: vec![],
+        without_entry: vec![],
         items,
         budgets,
         foreign,

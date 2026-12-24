@@ -644,7 +644,7 @@ async fn nothing_is_stopped_when_a_successor_was_skipped() {
     assert!(f.calls().is_empty(), "{:?}", f.calls());
     // the same way past
     let (code, out, _) = apply(&["--force-leases", "--proceed-without", &skipped], &f).await;
-    assert_eq!(code, 1, "it was skipped all the same: {out}");
+    assert_eq!(code, 4, "it was skipped all the same: {out}");
     assert_eq!(f.calls(), ["stop c-old-0"]);
 }
 
@@ -744,7 +744,7 @@ fn moved() -> Vec<ManagedContainer> {
 async fn move_is_skipped_without_allow_moves_and_done_with_it() {
     let f = Fake::with(moved());
     let (code, out, _) = apply(&["--force-leases"], &f).await;
-    assert_eq!(code, 1);
+    assert_eq!(code, 4);
     assert!(out.contains("needs --allow-moves"), "{out}");
     assert!(f.calls().is_empty(), "{:?}", f.calls());
     let (code, out, _) = apply(&["--allow-moves", "--force-leases"], &f).await;
@@ -763,7 +763,7 @@ async fn adopt_recreates_with_labels_under_allow_moves() {
     live[0] = mc(&d[0], None, false);
     let f = Fake::with(live);
     let (code, _, _) = apply(&["--force-leases"], &f).await;
-    assert_eq!(code, 1);
+    assert_eq!(code, 4);
     assert!(f.calls().is_empty());
     let (code, out, _) = apply(&["--allow-moves", "--force-leases"], &f).await;
     assert_eq!(code, 0, "{out}");
@@ -840,7 +840,7 @@ async fn a_lease_that_appears_before_the_delete_skips_it() {
     let (url, k) = serve(vec![vec![], vec![("old-0".into(), 1)]]).await;
     let f = Fake::with(live);
     let (code, out, _) = apply(&["--server", &url, "--key-file", &k], &f).await;
-    assert_eq!(code, 1, "{out}");
+    assert_eq!(code, 4, "{out}");
     assert!(
         out.contains("skipped stopping old-0: 1 lease(s) appeared"),
         "{out}"
@@ -1486,8 +1486,17 @@ async fn without_room_nothing_stops_unless_it_is_confirmed_by_name() {
     let way = format!("--stop-first {}", own.name);
     assert!(out.contains("it is pinned") && out.contains(&way), "{out}");
     let (code, out, _) = apply(&["--force-leases"], &f).await;
-    assert_eq!(code, 1, "{out}");
+    assert_eq!(code, 4, "{out}");
     assert!(f.calls().is_empty(), "{:?}", f.calls());
+    // it can go on, whatever else is refused, and the last line says with what
+    let lost = ["--recipes", "lost", "--force-leases"];
+    let (code, out, _) = run("apply", "transcribe-pages", &lost, &f, true).await;
+    let last = out.lines().last().unwrap();
+    let flag = format!("; can go on: {} ({way})", own.name);
+    assert!(
+        code == 4 && last.contains("; refused: lost") && last.ends_with(&flag),
+        "{out}"
+    );
     // a name of which nothing is replaced is a mistake
     let other = unpinned().name.to_string();
     let (code, _, err) = apply(&["--force-leases", "--stop-first", &other], &f).await;
@@ -1609,7 +1618,7 @@ async fn a_refused_recipe_stands_at_the_top_and_stops_no_other() {
     let f = Fake::with(live);
     let both = ["--recipes", "lost"];
     let (code, out, err) = run("plan", "transcribe-pages", &both, &f, true).await;
-    assert_eq!(code, 1, "{out}{err}");
+    assert_eq!(code, 4, "{out}{err}");
     let mut lines = out.lines();
     let top = lines.next().unwrap();
     assert!(
@@ -1626,7 +1635,7 @@ async fn a_refused_recipe_stands_at_the_top_and_stops_no_other() {
     assert!(!out.contains("delete  tatr"), "{out}");
     let extra = ["--recipes", "lost", "--force-leases", "--wait-secs", "5"];
     let (code, out, err) = run("apply", "transcribe-pages", &extra, &f, true).await;
-    assert_eq!(code, 1, "{out}{err}");
+    assert_eq!(code, 4, "{out}{err}");
     assert!(out.starts_with("REFUSED recipe lost"), "{out}");
     assert!(
         out.contains("skipped stray-0: stays as long as a recipe is refused (lost)"),
@@ -1634,7 +1643,9 @@ async fn a_refused_recipe_stands_at_the_top_and_stops_no_other() {
     );
     let last = out.lines().last().unwrap();
     assert!(
-        last.starts_with("done, but for what is refused or waits; refused: lost."),
+        last.starts_with(
+            "done, but for what was left alone; refused: lost; to apply again changes nothing until"
+        ),
         "{out}"
     );
     let calls = f.calls();
@@ -1648,11 +1659,11 @@ async fn a_refused_recipe_stands_at_the_top_and_stops_no_other() {
     // the same again: nothing is done, and it says so
     let before = f.calls();
     let (code, out, err) = run("apply", "transcribe-pages", &extra, &f, true).await;
-    assert_eq!(code, 1, "{out}{err}");
+    assert_eq!(code, 4, "{out}{err}");
     assert_eq!(f.calls(), before);
     let last = out.lines().last().unwrap();
     assert!(
-        last.starts_with("nothing was done, as nothing else was to be done; refused: lost."),
+        last.starts_with("nothing was done; refused: lost; to apply again changes nothing until"),
         "{out}"
     );
     // left out by its name nothing of it counts, as ever
@@ -1676,14 +1687,14 @@ async fn a_refused_recipe_stands_at_the_top_and_stops_no_other() {
     assert!(err.contains("recipe lost: model org/none"), "{err}");
 }
 
-/// Nothing is there to be deleted, and everything else is done: a recipe is still refused, so it is a 1. What waits for a place is
+/// Nothing is there to be deleted, and everything else is done: a recipe is still refused, so it is a 4. What waits for a place is
 /// not said to be kept and dead.
 #[tokio::test]
-async fn a_refused_recipe_is_a_1_also_when_all_else_is_done() {
+async fn a_refused_recipe_is_a_4_also_when_all_else_is_done() {
     let lost = ["--recipes", "lost", "--force-leases", "--wait-secs", "5"];
     let f = Fake::with(applied());
     let (code, out, err) = run("apply", "transcribe-pages", &lost, &f, true).await;
-    assert_eq!(code, 1, "{out}{err}");
+    assert_eq!(code, 4, "{out}{err}");
     assert!(f.calls().is_empty(), "{:?}", f.calls());
     assert!(
         out.lines().last().unwrap().starts_with("nothing was done"),
@@ -1701,7 +1712,7 @@ async fn a_refused_recipe_is_a_1_also_when_all_else_is_done() {
         ..Fake::default()
     });
     let (code, out, err) = run("apply", "transcribe-pages", &lost, &f, true).await;
-    assert_eq!(code, 1, "{out}{err}");
+    assert_eq!(code, 4, "{out}{err}");
     assert!(
         out.contains("WAITS vllm-") && out.contains("while stray-0 stays"),
         "{out}"

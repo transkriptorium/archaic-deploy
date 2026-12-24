@@ -130,6 +130,8 @@ pub(crate) async fn apply(c: Computed, probe: Probe, o: &Opts<'_>, out: &mut dyn
     let mut started = BTreeSet::new();
     // whether anything was done at all
     let mut done = false;
+    // what was left alone for a reason of its own, by the flag that lets it through
+    let mut flags = BTreeSet::new();
     // what stays and holds the stops up
     let mut kept = BTreeSet::new();
     let print = async {
@@ -145,6 +147,19 @@ pub(crate) async fn apply(c: Computed, probe: Probe, o: &Opts<'_>, out: &mut dyn
             }
             match &s.outcome {
                 StepOutcome::Stopped => done = true,
+                StepOutcome::Skipped(why) => {
+                    let flag = match why {
+                        Skip::NeedsAllowMoves => "--allow-moves".into(),
+                        Skip::HoldsLeases { .. } | Skip::LateLeases { .. } => {
+                            "--force-leases, or when it has no calls".into()
+                        }
+                        Skip::WouldInterrupt { .. } => format!("--stop-first {}", s.name),
+                        Skip::Refused { .. } => String::new(),
+                    };
+                    if !flag.is_empty() {
+                        flags.insert(format!("{} ({flag})", s.name));
+                    }
+                }
                 StepOutcome::Started => {
                     done = true;
                     started.insert(s.name.clone());
@@ -211,26 +226,26 @@ pub(crate) async fn apply(c: Computed, probe: Probe, o: &Opts<'_>, out: &mut dyn
         }
     }
     let sum = r?;
-    // the last line: a script that sees a 1 must know whether to do it again
-    let refused_last = (!plan.refused.is_empty()).then(|| {
-        let names: Vec<&str> = plan.refused.iter().map(|r| r.recipe.as_str()).collect();
-        let what = if done {
-            "done, but for what is refused or waits"
-        } else {
-            "nothing was done, as nothing else was to be done"
-        };
-        format!(
-            "{what}; refused: {}. To apply again changes nothing until the recipe or the catalogue is repaired, or the recipe is left out",
-            names.join(", ")
-        )
-    });
     if !sum.ready {
         writeln!(out, "starts are not ready: nothing more was stopped").map_err(w)?;
+        return Ok(1);
     }
-    if let Some(l) = refused_last.filter(|_| sum.ready) {
-        writeln!(out, "{l}").map_err(w)?;
+    if !sum.skipped && plan.refused.is_empty() && plan.waiting.is_empty() {
+        return Ok(0);
     }
-    Ok(i32::from(
-        sum.skipped || !sum.ready || !plan.refused.is_empty(),
-    ))
+    // the last line: whether anything was done, and what lets the rest through
+    let mut last = match done {
+        true => "done, but for what was left alone".to_owned(),
+        false => "nothing was done".to_owned(),
+    };
+    let names: Vec<&str> = plan.refused.iter().map(|r| r.recipe.as_str()).collect();
+    if !names.is_empty() {
+        last += &format!("; refused: {}", names.join(", "));
+    }
+    last += &match flags.is_empty() {
+        false => format!("; can go on: {}", flags.into_iter().collect::<Vec<_>>().join(", ")),
+        true => "; to apply again changes nothing until the recipe or the catalogue is repaired, or the recipe is left out".to_owned(),
+    };
+    writeln!(out, "{last}").map_err(w)?;
+    Ok(4)
 }
