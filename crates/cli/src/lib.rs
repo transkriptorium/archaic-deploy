@@ -433,7 +433,7 @@ async fn compute(
     let outside = live::read_outside_use(&hosts, &d.placed, &live, &fleet_id).await?;
     let mut plan = make_plan(&fleet_id, &d.placed, &live, leases.as_ref(), &outside)
         .map_err(|e| e.to_string())?;
-    plan.refuse(d.refused.clone());
+    plan.refuse(d.refused.clone(), &d.placed, &live, &outside);
     for n in &d.forgotten {
         plan.warnings.push(format!(
             "{n}: the catalogue no longer has this function, so the plan takes it away; put its entry back to keep it"

@@ -128,6 +128,8 @@ pub(crate) async fn apply(c: Computed, probe: Probe, o: &Opts<'_>, out: &mut dyn
     // what was seen running and not ready, last time it was heard of
     let mut loading = BTreeMap::new();
     let mut started = BTreeSet::new();
+    // whether anything was done at all
+    let mut done = false;
     // what stays and holds the stops up
     let mut kept = BTreeSet::new();
     let print = async {
@@ -142,7 +144,9 @@ pub(crate) async fn apply(c: Computed, probe: Probe, o: &Opts<'_>, out: &mut dyn
                 }
             }
             match &s.outcome {
+                StepOutcome::Stopped => done = true,
                 StepOutcome::Started => {
+                    done = true;
                     started.insert(s.name.clone());
                     loading.insert(s.name.clone(), s.host.clone());
                 }
@@ -165,7 +169,9 @@ pub(crate) async fn apply(c: Computed, probe: Probe, o: &Opts<'_>, out: &mut dyn
     // what was started has its own lines, and what was skipped is not where the plan would have it
     let ignore = |n: &DeploymentName| {
         let changes = |i: &PlanItem| !matches!(i.action, Action::Keep | Action::Delete);
-        started.contains(n) || plan.items.iter().any(|i| i.name == *n && changes(i))
+        started.contains(n)
+            || plan.waiting.iter().any(|w| w.name == *n)
+            || plan.items.iter().any(|i| i.name == *n && changes(i))
     };
     let now = standing(&c.d.file, &ignore, &c.hosts, &*asks).await;
     let mut say = |l: String| writeln!(out, "{l}").map_err(w);
@@ -205,8 +211,24 @@ pub(crate) async fn apply(c: Computed, probe: Probe, o: &Opts<'_>, out: &mut dyn
         }
     }
     let sum = r?;
+    // the last line: a script that sees a 1 must know whether to do it again
+    let refused_last = (!plan.refused.is_empty()).then(|| {
+        let names: Vec<&str> = plan.refused.iter().map(|r| r.recipe.as_str()).collect();
+        let what = if done {
+            "done, but for what is refused or waits"
+        } else {
+            "nothing was done, as nothing else was to be done"
+        };
+        format!(
+            "{what}; refused: {}. To apply again changes nothing until the recipe or the catalogue is repaired, or the recipe is left out",
+            names.join(", ")
+        )
+    });
     if !sum.ready {
         writeln!(out, "starts are not ready: nothing more was stopped").map_err(w)?;
+    }
+    if let Some(l) = refused_last.filter(|_| sum.ready) {
+        writeln!(out, "{l}").map_err(w)?;
     }
     Ok(i32::from(
         sum.skipped || !sum.ready || !plan.refused.is_empty(),

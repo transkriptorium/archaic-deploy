@@ -45,6 +45,10 @@ pub enum Skip {
     WouldInterrupt {
         why: Interrupts,
     },
+    /// It would be deleted, and stays while a recipe is refused.
+    Refused {
+        recipes: Vec<String>,
+    },
     /// Leases appeared while the replacements were starting, so the old container stays.
     LateLeases {
         n: u32,
@@ -62,6 +66,13 @@ impl std::fmt::Display for Skip {
                 write!(
                     f,
                     "would be down until the new one is ready ({why}), needs --stop-first <name>"
+                )
+            }
+            Self::Refused { recipes } => {
+                write!(
+                    f,
+                    "stays as long as a recipe is refused ({})",
+                    recipes.join(", ")
                 )
             }
             Self::LateLeases { n } => write!(f, "{n} lease(s) appeared"),
@@ -206,7 +217,7 @@ pub fn check_fresh(saved: &Plan, now: &Plan) -> R<()> {
     if bare(saved) != bare(now) {
         return Err("plan is stale: the planned items differ".into());
     }
-    if saved.refused != now.refused {
+    if (&saved.refused, &saved.waiting) != (&now.refused, &now.waiting) {
         return Err("plan is stale: other recipes are refused, or for another reason".into());
     }
     Ok(())
@@ -667,7 +678,8 @@ pub async fn apply_items(
     };
     let fleet = plan.fleet.as_str();
     let deadline = tokio::time::Instant::now() + o.wait;
-    let changing = |i: &&PlanItem| !matches!(i.action, Action::Keep | Action::Create);
+    let waits = |i: &PlanItem| i.action == Action::Delete && !plan.refused.is_empty();
+    let changing = |i: &&PlanItem| !matches!(i.action, Action::Keep | Action::Create) && !waits(i);
     let unknown: Vec<String> = plan
         .items
         .iter()
@@ -685,7 +697,10 @@ pub async fn apply_items(
     let mut left_alone = Vec::new();
     let (mut starts, mut deletes): (Vec<&PlanItem>, Vec<&PlanItem>) = (vec![], vec![]);
     for it in plan.items.iter().filter(|i| i.action != Action::Keep) {
-        let why = if matches!(it.action, Action::Move | Action::Adopt) && !o.allow_moves {
+        let why = if it.action == Action::Delete && !plan.refused.is_empty() {
+            let recipes = plan.refused.iter().map(|r| r.recipe.clone()).collect();
+            Some(Skip::Refused { recipes })
+        } else if matches!(it.action, Action::Move | Action::Adopt) && !o.allow_moves {
             Some(Skip::NeedsAllowMoves)
         } else if !matches!(it.action, Action::Create)
             && it.leases.unwrap_or(0) > 0
@@ -911,13 +926,6 @@ pub async fn apply_items(
             .filter(|n| !past(n))
             .map(|n| n.as_ref() as &str)
             .collect();
-        if !plan.refused.is_empty() {
-            let names: Vec<_> = plan.refused.iter().map(|r| r.recipe.as_str()).collect();
-            return Err(format!(
-                "nothing more was stopped: what a refused recipe needs may be what replaces it ({}); repair the recipe or the catalogue, or leave the recipe out",
-                names.join(", ")
-            ));
-        }
         if !left.is_empty() {
             return Err(format!(
                 "nothing more was stopped: skipped, and may be what replaces it: {}",

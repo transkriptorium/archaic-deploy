@@ -85,6 +85,9 @@ pub fn write_refused(plan: &Plan, out: &mut dyn std::io::Write) -> std::io::Resu
             )?;
         }
     }
+    for w in &plan.waiting {
+        writeln!(out, "WAITS {}: {}", w.name, w.why)?;
+    }
     if !plan.refused.is_empty() {
         writeln!(
             out,

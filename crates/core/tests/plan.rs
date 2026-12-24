@@ -439,7 +439,7 @@ fn what_a_refused_recipe_needs_is_not_taken_for_unneeded() {
         left_alone: vec![],
     };
     let mut pl = plan(&p, &live);
-    pl.refuse(vec![refused()]);
+    pl.refuse(vec![refused()], &p, &live, &BTreeMap::new());
     let of: Vec<_> = pl
         .items
         .iter()
@@ -452,6 +452,14 @@ fn what_a_refused_recipe_needs_is_not_taken_for_unneeded() {
         (own, Action::Delete),
     ];
     assert_eq!(of, want);
+    // whoever reads the plan sees why it still runs
+    for i in pl.items.iter().filter(|i| i.action == Action::Delete) {
+        assert!(
+            i.reason
+                .ends_with("stays as long as a recipe is refused (lost)"),
+            "{i:?}"
+        );
+    }
     let left: Vec<_> = pl.refused[0]
         .left_alone
         .iter()
@@ -467,4 +475,62 @@ fn what_a_refused_recipe_needs_is_not_taken_for_unneeded() {
             .contains("refused")
     );
     assert!(check_fresh(&pl, &plan(&p, &live)).is_err());
+}
+
+/// What would be deleted stays, so its place is not free: whoever needs it is not even tried.
+#[test]
+fn a_new_one_waits_for_the_place_of_what_stays_for_a_refused_recipe() {
+    let refused = || {
+        vec![Refused {
+            recipe: "lost".into(),
+            why: "no".into(),
+            models: vec![],
+            services: vec!["layout".into()],
+            left_alone: vec![],
+        }]
+    };
+    // a card of 1000 MiB; the new one needs 401, rounded up
+    let p = placed("v/v:1", 8300, "0.4");
+    let mut old = live_of(&p, Some(F)).remove(0);
+    old.port = Some(8301);
+    let gpu1 = (HostName::try_new("gpu1").unwrap(), 0);
+    let ask = |name: &str, port: u16, used: u64, refused: Vec<Refused>| {
+        let mut l = old.clone();
+        l.deployment = DeploymentName::try_new(name).unwrap();
+        l.port = Some(port);
+        let outside = BTreeMap::from([(gpu1.clone(), used)]);
+        let mut pl = make_plan(F, &p, std::slice::from_ref(&l), None, &outside).unwrap();
+        pl.refuse(refused, &p, &[l], &outside);
+        pl
+    };
+    let starts = |pl: &Plan| pl.items.iter().any(|i| i.action == Action::Create);
+    // the one that would go, and the one that the refused recipe needs
+    for name in ["stray-0", "layout-0"] {
+        let pl = ask(name, 8301, 700, refused());
+        assert!(!starts(&pl), "{name}");
+        let [w] = &pl.waiting[..] else {
+            panic!("{name}: {:?}", pl.waiting)
+        };
+        assert_eq!(w.name, p.deployments[0].name);
+        let why = format!(
+            "needs 401 MiB on gpu1 gpu0, where 300 MiB are free while {name} stays because of a refused recipe (lost)"
+        );
+        assert_eq!(w.why, why);
+        // just enough
+        let pl = ask(name, 8301, 599, refused());
+        assert!(
+            starts(&pl) && pl.waiting.is_empty(),
+            "{name}: {:?}",
+            pl.waiting
+        );
+        // its port
+        let port = p.deployments[0].placement.port.into_inner();
+        let pl = ask(name, port, 0, refused());
+        let why = &pl.waiting[0].why;
+        let port = format!("needs port {port} of gpu1, which {name} has");
+        assert!(!starts(&pl) && why.contains(&port), "{why}");
+    }
+    // without a refused recipe it is as ever: tried, as the other one goes afterwards
+    let pl = ask("stray-0", 8301, 700, vec![]);
+    assert!(starts(&pl) && pl.waiting.is_empty());
 }

@@ -346,6 +346,7 @@ impl Node {
             budgets: vec![],
             foreign,
             refused: vec![],
+            waiting: vec![],
             warnings: vec![],
             derived_hash: String::new(),
             live_hash: String::new(),

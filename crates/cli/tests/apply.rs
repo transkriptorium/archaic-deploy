@@ -1629,8 +1629,13 @@ async fn a_refused_recipe_stands_at_the_top_and_stops_no_other() {
     assert_eq!(code, 1, "{out}{err}");
     assert!(out.starts_with("REFUSED recipe lost"), "{out}");
     assert!(
-        err.contains("nothing more was stopped") && err.contains("(lost)"),
-        "{err}"
+        out.contains("skipped stray-0: stays as long as a recipe is refused (lost)"),
+        "{out}"
+    );
+    let last = out.lines().last().unwrap();
+    assert!(
+        last.starts_with("done, but for what is refused or waits; refused: lost."),
+        "{out}"
     );
     let calls = f.calls();
     assert!(
@@ -1639,6 +1644,16 @@ async fn a_refused_recipe_stands_at_the_top_and_stops_no_other() {
                 .iter()
                 .all(|c| c.starts_with("start archaic-deploy-pero-")),
         "{calls:?}"
+    );
+    // the same again: nothing is done, and it says so
+    let before = f.calls();
+    let (code, out, err) = run("apply", "transcribe-pages", &extra, &f, true).await;
+    assert_eq!(code, 1, "{out}{err}");
+    assert_eq!(f.calls(), before);
+    let last = out.lines().last().unwrap();
+    assert!(
+        last.starts_with("nothing was done, as nothing else was to be done; refused: lost."),
+        "{out}"
     );
     // left out by its name nothing of it counts, as ever
     let (code, out, err) = run(
