@@ -535,3 +535,31 @@ async fn a_path_cannot_climb_out_of_the_node_api() {
         assert_ne!(body, "leaked", "{path}");
     }
 }
+
+/// A control that does not know the key, as after an unpairing, is told from one that is not there: the node's log says so.
+#[tokio::test]
+async fn a_node_can_tell_that_it_was_turned_away() {
+    let e = ends().await;
+    let other = Identity::generate("other");
+    let server = async {
+        let (tcp, _) = e.listener.accept().await.unwrap();
+        accept(
+            tcp,
+            pinned_server_config(&e.control, pins(&other)),
+            pairing_server_config(&e.control),
+            HANDSHAKE_TIMEOUT,
+        )
+        .await
+        .is_ok()
+    };
+    let tls = client_config(&e.node, pins(&e.control), ALPN_NODE);
+    let limits = Limits::default();
+    let dialed = dial(&e.addr, tls.clone(), Router::new(), &limits);
+    let (_, r) = tokio::join!(server, dialed);
+    let why = r.err().expect("no tunnel");
+    assert!(why.turned_away(), "{why:?}");
+    drop(e.listener);
+    let why = dial(&e.addr, tls, Router::new(), &limits).await;
+    let why = why.err().expect("nobody is there");
+    assert!(!why.turned_away(), "{why:?}");
+}

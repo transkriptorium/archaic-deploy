@@ -94,6 +94,22 @@ pub enum TunnelError {
     BadEvent(String),
 }
 
+impl TunnelError {
+    /// Somebody answered and ended the connection without a tunnel, as a control does with a key that it does not know. It gives no
+    /// reason, so it can also be another program at that address.
+    pub fn turned_away(&self) -> bool {
+        use std::io::ErrorKind::*;
+        match self {
+            Self::Io(e) => matches!(
+                e.kind(),
+                InvalidData | UnexpectedEof | ConnectionReset | BrokenPipe
+            ),
+            Self::Http(_) | Self::Refused(_) | Self::NoUpgrade => true,
+            _ => false,
+        }
+    }
+}
+
 /// The node's end of the tunnel: serves the node API until the connection
 /// ends. Dropping it closes the connection.
 pub struct Served(

@@ -716,7 +716,10 @@ async fn a_change_in_use_loses_no_call() {
             let (conn, name) = (conn.clone(), name.clone());
             async move |path: &str| {
                 let q = Request::get(format!("/svc/{name}/{path}")).body(Body::empty());
-                let res = conn.send(q.unwrap()).await.unwrap();
+                let res = match conn.send(q.unwrap()).await {
+                    Ok(res) => res,
+                    Err(e) => return (0, format!("{e:?}")),
+                };
                 let st = res.status().as_u16();
                 let b = res.into_body().collect().await.map(|b| b.to_bytes());
                 let b = b.map_or("cut".into(), |b| {

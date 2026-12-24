@@ -453,7 +453,14 @@ pub async fn run<H: Host + 'static>(
                     }
                 }
                 Err(e) => {
-                    eprintln!("cannot reach {}: {e}", control.control);
+                    let why = match e.turned_away() {
+                        true => {
+                            ": it does not take this node's key. Was the node unpaired? Then its services run on without calls, and \
+                             `archaic-deploy-node unpair --stop` ends them"
+                        }
+                        false => "",
+                    };
+                    eprintln!("cannot reach {}: {e}{why}", control.control);
                     if next.is_some() {
                         // Maybe the control did not keep the new key: dial on the
                         // old one and announce again.

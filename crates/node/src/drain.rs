@@ -39,6 +39,8 @@ pub(crate) struct Drain {
     dir: PathBuf,
     secs: u64,
     inner: Mutex<Inner>,
+    /// Held by whoever writes the file, so that the last state is the last one written.
+    file: Mutex<()>,
 }
 
 /// A call that is going on, until this is dropped.
@@ -75,15 +77,23 @@ impl Drain {
             left,
             ..Inner::default()
         });
-        Arc::new(Drain { dir, secs, inner })
+        let file = Mutex::default();
+        Arc::new(Drain {
+            dir,
+            secs,
+            inner,
+            file,
+        })
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn write(&self, g: &Inner) {
-        let bytes = serde_json::to_vec_pretty(&g.left).expect("serialises");
+    /// Never while `inner` is held: every call takes that lock, and a disk can stand still for seconds.
+    fn write(&self) {
+        let _one = self.file.lock().unwrap_or_else(PoisonError::into_inner);
+        let bytes = serde_json::to_vec_pretty(&self.lock().left).expect("serialises");
         if let Err(e) = write_private(&self.dir, FILE, &bytes) {
             eprintln!("{e}");
         }
@@ -118,7 +128,8 @@ impl Drain {
             hash,
             until: now + self.secs,
         });
-        self.write(&g);
+        drop(g);
+        self.write();
     }
 
     /// True when it has no calls, and then it gets none any more.
@@ -135,7 +146,8 @@ impl Drain {
     pub(crate) fn forget(&self, id: &ContainerId) {
         let mut g = self.lock();
         g.left.retain(|l| l.container != *id);
-        self.write(&g);
+        drop(g);
+        self.write();
     }
 
     /// The old ones of `name` that still take calls when the new one can't.
@@ -186,8 +198,10 @@ impl Drain {
         }
         let before = g.left.len();
         g.left.retain(|l| !back(l));
-        if g.left.len() != before {
-            self.write(&g);
+        let changed = g.left.len() != before;
+        drop(g);
+        if changed {
+            self.write();
         }
         true
     }
@@ -202,5 +216,49 @@ impl Drain {
             until: l.until,
         };
         g.left.iter().map(one).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// The disk stands still while the node writes down what is on its way out: calls come and go all the same.
+    #[test]
+    fn a_disk_that_stands_still_holds_up_no_call() {
+        let dir = std::env::temp_dir().join(format!("node-drain-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let d = Drain::load(dir.clone(), 600, &BTreeSet::new());
+        let id = |s: &str| ContainerId(s.into());
+        let stall = d.file.lock().unwrap();
+        let adds = std::thread::spawn({
+            let d = d.clone();
+            move || {
+                let name = DeploymentName::try_new("pero-0").unwrap();
+                d.add(&name, &ContainerId("old".into()), None, 1);
+            }
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        let calls = std::thread::spawn({
+            let d = d.clone();
+            move || {
+                while d.standing().is_empty() {
+                    std::thread::yield_now();
+                }
+                let call = d.enter(&id("old"));
+                tx.send(call.is_some()).unwrap();
+            }
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(true));
+        drop(stall);
+        adds.join().unwrap();
+        calls.join().unwrap();
+        assert!(
+            std::fs::read_to_string(dir.join(FILE))
+                .unwrap()
+                .contains("old")
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

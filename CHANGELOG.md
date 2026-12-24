@@ -10,6 +10,7 @@ A changed service no longer has a gap. **Update the control first, then the node
 - **No `force_leases` for that any more.** What counts are the calls that the old container still has, and not whether somebody holds a lease.
 - A change there and back does not start the first one again while it still ends its calls: it takes over again.
 - New in the heartbeat: `draining`, the old containers with the calls they still have. Only a control that says its version gets it, as an older one refuses a field that it does not know. The control says it from this version on, in every request.
+- A node whose key the control does not take says in its log that it may have been unpaired, and what to do. It said only "connection error".
 - For that short time two containers of a service hold memory. A plan that is made meanwhile sees it as memory in use.
 
 ### Command line
