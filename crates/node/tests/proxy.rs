@@ -383,3 +383,18 @@ async fn a_container_without_a_way_out_is_reached_at_its_own_address() {
     done(r);
     assert!(hits.load(Ordering::SeqCst) > 1);
 }
+
+/// Another fleet of this machine has a container of the same name and on the same port. A call never sees it.
+#[tokio::test]
+async fn what_runs_for_another_fleet_is_not_among_ours() {
+    let d = dep("kraken", 8300);
+    let fake = FakeHost::default();
+    fake.add(running(&d, "fleet-b"));
+    let ours = async |fleet: &str| {
+        archaic_deploy_node::owned::owned_running(&fake, fleet)
+            .await
+            .unwrap()
+            .len()
+    };
+    assert_eq!((ours("fleet-a").await, ours("fleet-b").await), (0, 1));
+}
