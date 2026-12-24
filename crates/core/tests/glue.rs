@@ -488,10 +488,38 @@ fn a_record_that_is_not_whole_is_none() {
     let but = |h: &HostName| (h.to_string() != "n2").then(Vec::new);
     let e = Told::read(&c.fleet, but).unwrap_err().to_string();
     assert!(e.contains("n2"), "{e}");
+    // a fleet that lists nothing gives no empty record
+    let mut nobody = c.fleet.clone();
+    nobody.hosts.clear();
+    assert!(Told::read(&nobody, |_| Some(vec![])).is_err());
+    // one name twice: which of the two is it?
+    let twice = |h: &HostName| match h.to_string().as_str() {
+        "n1" => Some(vec![glue(NEW, 8301), glue(NEW, 8302)]),
+        _ => Some(vec![]),
+    };
+    let e = Told::read(&c.fleet, twice).unwrap_err().to_string();
+    assert!(e.contains("twice"), "{e}");
     // everything told to everybody is no record of each
     let all = |_: &HostName| Some(c.told.clone());
     let e = Told::read(&c.fleet, all).unwrap_err().to_string();
     assert!(e.contains("which is on n1"), "{e}");
+}
+
+/// Read for a fleet that did not have the machine yet: what it runs is not in the record, and would be taken from it.
+#[test]
+fn a_record_from_before_the_machine_came_is_not_joined() {
+    let mut c = Case::new();
+    let early = c.place().unwrap();
+    let n1 = HostName::try_new("n1").unwrap();
+    let mut before = c.fleet.clone();
+    before.hosts.remove(&n1);
+    let old = Told::read(&before, |_| Some(vec![])).unwrap();
+    let e = early.clone().join(&old, &c.fleet).unwrap_err().to_string();
+    assert!(e.contains("n1") && e.contains("no record"), "{e}");
+    // and its ports are others by now
+    c.fleet.hosts.get_mut(&n1).unwrap().ports.from = Port::try_new(8310).unwrap();
+    let e = early.join(&c.record(), &c.fleet).unwrap_err().to_string();
+    assert!(e.contains("8301"), "{e}");
 }
 
 #[test]

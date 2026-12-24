@@ -189,7 +189,11 @@ pub(crate) fn check_function(service: &ServiceKind, e: &ServiceEntry) -> Result<
 /// What the control told each machine last, all of them: also a machine that has nothing to run is in it. So a record that could not be read, or only in part,
 /// can't be taken for one that is empty.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Told(Vec<Deployment>);
+pub struct Told {
+    /// The machines it was read for.
+    hosts: BTreeSet<HostName>,
+    all: Vec<Deployment>,
+}
 
 impl Told {
     /// `last` gives a machine's whole set as it was told last, and `None` when the control has no record of it.
@@ -197,7 +201,10 @@ impl Told {
         fleet: &FleetFile,
         mut last: impl FnMut(&HostName) -> Option<Vec<Deployment>>,
     ) -> Result<Self, GlueError> {
-        let mut all = vec![];
+        if fleet.hosts.is_empty() {
+            return no("the fleet has no machine");
+        }
+        let (mut all, mut names) = (vec![], BTreeSet::new());
         for host in fleet.hosts.keys() {
             let Some(set) = last(host) else {
                 return no(format!("there is no record of what {host} was told"));
@@ -209,9 +216,13 @@ impl Told {
                     d.name
                 ));
             }
+            if let Some(d) = set.iter().find(|d| !names.insert(d.name.clone())) {
+                return no(format!("the record has {} twice", d.name));
+            }
             all.extend(set);
         }
-        Ok(Self(all))
+        let hosts = fleet.hosts.keys().cloned().collect();
+        Ok(Self { hosts, all })
     }
 }
 
@@ -256,10 +267,14 @@ impl Addition {
     ) -> Result<(HostName, Vec<Deployment>), GlueError> {
         let host = self.deployment.placement.host.clone();
         let changed = |e: String| GlueError(format!("the machines have changed meanwhile: {e}"));
-        takes(&host, self.closed, &self.limits, fleet, told).map_err(changed)?;
-        validate_deployment(&fleet.hosts_map(), &told.0, &self.deployment)
+        let h = takes(&host, self.closed, &self.limits, fleet, told).map_err(changed)?;
+        let port = self.deployment.placement.port;
+        if !(h.ports.from..=h.ports.to).contains(&port) {
+            return Err(changed(format!("{port} is none of the ports of {host}")));
+        }
+        validate_deployment(&fleet.hosts_map(), &told.all, &self.deployment)
             .map_err(|e| changed(e.to_string()))?;
-        let own = told.0.iter().filter(|d| d.placement.host == host);
+        let own = told.all.iter().filter(|d| d.placement.host == host);
         let set = own.cloned().chain([self.deployment]).collect();
         Ok((host, set))
     }
@@ -274,12 +289,15 @@ fn takes<'a>(
     told: &Told,
 ) -> Result<&'a FleetHost, String> {
     let h = fleet.hosts.get(host).ok_or("it is not in the fleet")?;
-    if h.draining {
+    if !told.hosts.contains(host) {
+        // it may run what the record does not say, and would lose it
+        return Err(format!("there is no record of what {host} was told"));
+    } else if h.draining {
         return Err("it takes nothing new".into());
     } else if h.spec != HostSpec::Node || !h.bind.ip().is_loopback() {
         return Err("only a node that publishes on loopback runs functions".into());
     }
-    let here = told.0.iter().filter(|d| d.placement.host == *host);
+    let here = told.all.iter().filter(|d| d.placement.host == *host);
     let functions = here.filter_map(|d| match &d.settings {
         Settings::Service(s) => s.closed.filter(|c| c.is_function()),
         Settings::Vllm(_) => None,
@@ -319,7 +337,7 @@ impl Publication<'_> {
             _ => {}
         }
         let name = deployment_name(&service, None, 0).map_err(|e| GlueError(e.to_string()))?;
-        if told.0.iter().any(|d| d.name == name) {
+        if told.all.iter().any(|d| d.name == name) {
             return no(format!("{name} is there already"));
         }
         if let Some(l) = live.iter().find(|l| l.deployment == name) {
@@ -352,7 +370,7 @@ impl Publication<'_> {
                         policy: resting(),
                     };
                     let hosts = self.fleet.hosts_map();
-                    let checked = validate_deployment(&hosts, &told.0, &deployment);
+                    let checked = validate_deployment(&hosts, &told.all, &deployment);
                     checked.map_err(|e| GlueError(e.to_string()))?;
                     let item = PlanItem {
                         name: deployment.name.clone(),
@@ -390,7 +408,7 @@ impl Publication<'_> {
         if !self.answering.contains(host) {
             return Err("it does not answer, or is older than 0.6.0".into());
         }
-        let here = || told.0.iter().filter(|d| d.placement.host == *host);
+        let here = || told.all.iter().filter(|d| d.placement.host == *host);
         // whoever holds a port, runs or not, keeps it; so does one that is pinned and has not come yet
         let pinned = self
             .fleet
