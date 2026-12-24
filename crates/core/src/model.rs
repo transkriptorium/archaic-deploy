@@ -48,8 +48,14 @@ pub struct ModelFacts {
     pub format: Option<Fact>,
     pub architecture: Option<Fact>,
     pub licence: Option<Fact>,
-    /// `yes` or `no`: whether paid hosting is allowed.
+    /// `yes` or `no`: whether paid hosting is allowed. What comes out of it and of the licence says `may_be_hosted`.
     pub commercial: Option<Fact>,
+    /// Why our own file may say yes over a licence that forbids it, as in a contract. Only our file gives one.
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// A licence that forbids paid hosting, in whose place `licence` has one of our own file.
+    #[serde(default)]
+    pub overruled: Option<Fact>,
     /// What it was trained on.
     pub data: Option<Fact>,
     /// Of what is handed over.
@@ -81,32 +87,54 @@ pub enum Commercial {
     Yes,
     No,
     Unknown,
+    /// Somebody says yes and the licence says no: one of them is wrong. It counts as not known.
+    Contradiction,
+}
+
+/// What people write for yes and no.
+fn yes_or_no(word: &str) -> Option<bool> {
+    match word.to_lowercase().as_str() {
+        "yes" | "true" => Some(true),
+        "no" | "false" => Some(false),
+        _ => None,
+    }
+}
+
+/// `NC`, `noncommercial`, `non-commercial` and the like, as words of their own.
+fn forbids(licence: &Fact) -> bool {
+    let l = licence.value.to_lowercase();
+    let words = l.split(|c: char| !c.is_ascii_alphanumeric());
+    let words: Vec<&str> = words.filter(|w| !w.is_empty()).collect();
+    words.iter().any(|w| matches!(*w, "nc" | "noncommercial"))
+        || words.windows(2).any(|w| w == ["non", "commercial"])
 }
 
 impl ModelFacts {
-    /// Whether it may be hosted for money: what is said of just that, else what plain licences say.
+    /// Whether it may be hosted for money: what is said of just that, and what plain licences say. A no wins, except over a yes of
+    /// our own file. Over a licence that forbids it that yes needs a `reason`, and any other yes is a contradiction.
     pub fn may_be_hosted(&self) -> Commercial {
-        if let Some(c) = &self.commercial {
-            return match c.value.as_str() {
-                "yes" => Commercial::Yes,
-                "no" => Commercial::No,
-                _ => Commercial::Unknown,
-            };
-        }
-        let Some(l) = &self.licence else {
-            return Commercial::Unknown;
-        };
-        let l = l.value.to_lowercase();
         const FREE: [&str; 5] = ["apache-2.0", "mit", "bsd-2-clause", "bsd-3-clause", "isc"];
-        if FREE.contains(&l.as_str()) {
-            Commercial::Yes
-        } else if l
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|w| matches!(w, "nc" | "noncommercial"))
-        {
-            Commercial::No
-        } else {
-            Commercial::Unknown
+        let licence = self.licence.as_ref();
+        let never = licence.filter(|l| forbids(l));
+        let free = licence.is_some_and(|l| FREE.contains(&l.value.to_lowercase().as_str()));
+        let word = self.commercial.as_ref();
+        let ours = |f: Option<&Fact>| f.is_some_and(|f| f.from == Said::File);
+        let yes = match word.map(|w| yes_or_no(&w.value)) {
+            Some(Some(false)) => return Commercial::No,
+            Some(Some(true)) => true,
+            Some(None) if never.is_none() => return Commercial::Unknown,
+            _ => free,
+        };
+        let our_yes = ours(word) || free && ours(licence);
+        let forbidden = never.is_some() || self.overruled.is_some();
+        match (yes, forbidden) {
+            (true, false) => Commercial::Yes,
+            (true, true) if our_yes && self.reason.is_some() => Commercial::Yes,
+            // our own licence against the yes of somebody else
+            (true, true) if ours(never) && !our_yes => Commercial::No,
+            (true, true) => Commercial::Contradiction,
+            (false, true) => Commercial::No,
+            (false, false) => Commercial::Unknown,
         }
     }
 }
@@ -292,11 +320,21 @@ struct OurFact {
     format: Option<String>,
     architecture: Option<String>,
     licence: Option<String>,
-    commercial: Option<String>,
+    /// Also `true`, which is no text in YAML.
+    commercial: Option<serde_yaml::Value>,
+    /// Why it may be hosted for money although its licence says no.
+    reason: Option<String>,
     data: Option<String>,
 }
 
 impl OurFact {
+    fn commercial(&self) -> Option<bool> {
+        match self.commercial.as_ref()? {
+            serde_yaml::Value::Bool(b) => Some(*b),
+            v => yes_or_no(v.as_str()?),
+        }
+    }
+
     /// `version: 3` is what people write.
     fn version(&self) -> Option<String> {
         self.version.as_ref().map(|v| match v {
@@ -316,8 +354,11 @@ impl OurFacts {
         let mut seen = BTreeSet::new();
         for f in &all {
             let who = format!("{} {}", f.source, f.name);
-            if !matches!(f.commercial.as_deref(), None | Some("yes" | "no")) {
+            if f.commercial.is_some() && f.commercial().is_none() {
                 return Err(ModelError(format!("{who}: `commercial` is yes or no")));
+            }
+            if f.reason.as_ref().is_some_and(|r| r.trim().is_empty()) {
+                return Err(ModelError(format!("{who}: `reason` is empty")));
             }
             if !seen.insert((&f.source, &f.name, f.version())) {
                 return Err(ModelError(format!("{who}: there twice")));
@@ -327,7 +368,7 @@ impl OurFacts {
     }
 
     /// Adds what is missing, and wins over a card. A tag in the registry stays, and so does what the files themselves show: they are
-    /// what is handed over.
+    /// what is handed over. Licence and `commercial` are ours to say: there our file wins over a tag too.
     pub fn fill(&self, source: &str, name: &str, version: &str, facts: &mut ModelFacts) {
         // the entry for this very version first
         let mine = |v: Option<&str>| {
@@ -340,14 +381,29 @@ impl OurFacts {
                 (&mut facts.task, &o.task),
                 (&mut facts.format, &o.format),
                 (&mut facts.architecture, &o.architecture),
-                (&mut facts.licence, &o.licence),
-                (&mut facts.commercial, &o.commercial),
                 (&mut facts.data, &o.data),
             ] {
                 let stays = |f: &Fact| f.from != Said::Card;
                 if !to.as_ref().is_some_and(stays) && from.is_some() {
                     *to = from.as_deref().and_then(|v| Fact::new(v, Said::File));
                 }
+            }
+            let ours = |f: &Option<Fact>| f.as_ref().is_some_and(|f| f.from == Said::File);
+            let mut said = false;
+            if let Some(l) = o.licence.as_deref().and_then(|l| Fact::new(l, Said::File))
+                && !ours(&facts.licence)
+            {
+                facts.overruled = facts.licence.replace(l).filter(forbids);
+                said = true;
+            }
+            if let Some(yes) = o.commercial()
+                && !ours(&facts.commercial)
+            {
+                facts.commercial = Fact::new(if yes { "yes" } else { "no" }, Said::File);
+                said = true;
+            }
+            if said && facts.reason.is_none() {
+                facts.reason = o.reason.as_deref().map(|r| clean(r, MAX_TEXT));
             }
         }
     }

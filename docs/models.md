@@ -24,18 +24,35 @@ In MLflow as tags, on the version or else on the model:
 | `archaic.format` | `torch` |
 | `archaic.architecture` | `crnn` |
 | `archaic.licence` | `Apache-2.0` |
-| `archaic.commercial` | `yes` or `no`: whether paid hosting is allowed. Without it Apache-2.0, MIT, BSD and ISC count as yes, a licence with NC as no, all others as not known |
+| `archaic.commercial` | `yes` or `no` (also `true` and `false`, in any case): whether paid hosting is allowed, see below |
 | `archaic.data` | what it was trained on, in words |
 
 A model of Hugging Face says it in its card: task, licence (of its own: by its name) and architecture; the format is told by its files. A big file comes from another host, so those are on a list (`.hf.co`), and the token goes to the Hub alone.
 
 Only the files that one format needs are handed over: its weights, and settings, words and texts beside them. Such a settings file is no program, but a loader may do what it names: some `.yaml` name the classes to be made, and an `auto_map` in `config.json` can point to code in another repository, which a loader that trusts remote code fetches by itself. So a service that loads models of others should not trust remote code and should have no way out to the internet. With several formats it is the first of safetensors, gguf, onnx, paddle and torch, or the one the settings name for that model. All weights of that format come, also when a repository has the same model in several sizes. Two things can run code where a model is loaded, and the facts say so: weights that are pickle files (`pickle`, all of torch's), and code of its own (`own_code`). That code comes along only when the settings allow it for that model by name. A model whose authors ask for something first is `gated`.
 
-A list of ours adds facts and corrects what a card says. A tag wins over the list, fact by fact, and so does the format that the files themselves show, as they are what is handed over (`HfModel.format` picks another one):
+A list of ours adds facts and corrects what a card says. A tag wins over the list, fact by fact, but for the licence and `commercial`, and so does the format that the files themselves show, as they are what is handed over (`HfModel.format` picks another one):
 
 ```yaml
 - {source: mlflow, name: lines-htr, task: line-reading, licence: Apache-2.0}
 - {source: mlflow, name: lines-htr, version: 3, format: torch}
+```
+
+Each fact says who says it (`from`): `tag`, `file` (this list), `card`, or `files`.
+
+### Whether it may be hosted for money
+
+`may_be_hosted` answers `yes`, `no`, `unknown` or `contradiction`. **Only a `yes` is a yes:** a contradiction counts as not known.
+
+- Without a word of its own, Apache-2.0, MIT, BSD and ISC count as yes. A licence with NC, `noncommercial`, `non-commercial` or `non commercial` counts as no. All others are not known.
+- For the licence and for `commercial` our list wins over tags and cards, in both directions.
+- Except for a yes of ours, a no wins over a yes, whoever says it.
+- A yes of ours over a licence that forbids it needs a `reason` beside it, such as a contract. Without one it is a contradiction. The same when the list replaces a licence that forbids it by one that allows it.
+- A tag that says yes beside a tag or card whose licence says no is a contradiction.
+
+```yaml
+- {source: folder, name: old-letters, commercial: no}
+- {source: huggingface, name: example/pages, commercial: yes, reason: "contract 12 with the author"}
 ```
 
 A service lists in its description which tasks, formats, architectures and size it can serve. What nobody says of a model does not fit.
