@@ -1214,9 +1214,11 @@ async fn the_one_that_replaces_a_closed_one_has_the_same_walls() {
         let start = apply(Phase::Start, vec![it], vec![new.clone()]);
         assert_eq!(put_desired(&conn, &start).await, StatusCode::ACCEPTED);
         eventually("the new one has taken over", || kept(&r) == [new.clone()]).await;
-        // beside each other: it is written down first, and the old one stops after that
-        eventually("the old one stops", || {
-            r.fake.calls().contains(&"stop c-old".into())
+        // the record can be written before the one stops and before the other starts, so both are waited for
+        let (start, stop) = ("start archaic-deploy-glue-vote-0", "stop c-old");
+        eventually("the one has stopped and the other started", || {
+            let calls = r.fake.calls();
+            [start, stop].iter().all(|w| calls.iter().any(|c| c == w))
         })
         .await;
         let order: Vec<_> = r
@@ -1225,7 +1227,6 @@ async fn the_one_that_replaces_a_closed_one_has_the_same_walls() {
             .into_iter()
             .filter(|c| !c.starts_with("pull"))
             .collect();
-        let (start, stop) = ("start archaic-deploy-glue-vote-0", "stop c-old");
         let want = if why.is_none() {
             [start, stop]
         } else {
