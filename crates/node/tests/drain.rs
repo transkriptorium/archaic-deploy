@@ -452,6 +452,29 @@ async fn a_node_that_is_started_again_stops_the_old_one() {
     r.end();
 }
 
+/// It dies between the change and writing down what it runs. Then the old one is what it knows of: it goes on, and is not stopped for
+/// a change that nobody remembers.
+#[tokio::test]
+async fn a_node_that_forgot_the_change_keeps_the_old_one() {
+    let mut r = rig("drain-forgot").await;
+    let slow = r.slow_call().await;
+    let (v1, v2) = (r.v1.clone(), r.v2.clone());
+    r.change(&v1, &v2).await;
+    r.node.abort();
+    slow.abort();
+    let d = Desired {
+        plan_id: Some("p0".into()),
+        deployments: vec![v1],
+    };
+    std::fs::write(r.dir.join(DESIRED_FILE), serde_json::to_vec(&d).unwrap()).unwrap();
+    r.node = start(&r.dir, &r.fake, &r.probe, &r.clock);
+    (r.conn, r.evs) = connect(&r.control, &r.me).await;
+    until("version 1 answers", async || who(&r.conn).await.1 == "1").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!r.fake.calls().contains(&"stop c-1".to_owned()));
+    r.end();
+}
+
 /// Two containers of a deployment run, as an earlier apply leaves them, and the plan keeps the one that has no calls. They change over
 /// before the other one is deleted.
 #[tokio::test]

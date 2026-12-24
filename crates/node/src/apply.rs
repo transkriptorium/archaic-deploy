@@ -796,7 +796,7 @@ impl Node {
         for d in a
             .deployments
             .iter()
-            .filter(|d| switched.contains(&d.name) || !untouched.contains(&d.name) && !goes_on(d))
+            .filter(|d| !untouched.contains(&d.name) && !goes_on(d))
         {
             next.insert(d.name.clone(), d.clone());
         }

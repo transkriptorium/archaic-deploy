@@ -184,7 +184,12 @@ async fn goes_to(ctx: &Ctx, name: &DeploymentName) -> Result<(SocketAddr, Call),
             false => None,
         };
         let Some((to, id)) = found.and_then(|c| Some((reached_at(c)?, &c.id))) else {
-            break;
+            // a change between the two looks, or it is so
+            let now = ctx.node.manager().status(name);
+            match now.is_some_and(|n| (n.state, n.url) != (st.state, st.url)) {
+                true => continue,
+                false => break,
+            }
         };
         if let Some(call) = ctx.node.drain.enter(id) {
             return Ok((to, call));
