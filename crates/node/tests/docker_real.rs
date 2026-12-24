@@ -707,6 +707,9 @@ async fn a_change_in_use_loses_no_call() {
         }))
         .unwrap()
     };
+    // how far it has come: a slow round and a stuck one look the same from outside
+    let since = std::time::Instant::now();
+    let stage = |what: &str| eprintln!("{:>4} s: {what}", since.elapsed().as_secs());
     let run = async {
         let conn = Arc::new(control.node_conn(&me, &Default::default()).await);
         let q = Request::get("/node/v1/events").body(Body::empty()).unwrap();
@@ -758,12 +761,14 @@ async fn a_change_in_use_loses_no_call() {
                 .body(Body::from(serde_json::to_vec(&a).unwrap()))
                 .unwrap();
             assert_eq!(conn.send(q).await.unwrap().status(), 202);
+            stage(&format!("{id} is taken"));
             while let Some(ev) = evs.next().await {
                 if let NodeEvent::Heartbeat(h) = ev.unwrap()
                     && h.desired_plan.as_deref() == Some(id)
                     && h.containers.iter().any(|c| c.deployment.as_ref() == name)
                 {
                     seen = h.containers;
+                    stage(&format!("{id} is written down"));
                     break;
                 }
             }
@@ -794,6 +799,7 @@ async fn a_change_in_use_loses_no_call() {
                 }
             }
         }
+        stage("one container is left");
         over.store(true, Ordering::SeqCst);
         let mut all = vec![];
         for c in callers {
