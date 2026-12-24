@@ -22,7 +22,7 @@ use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
 
 use crate::drain::Call;
-use crate::owned::{owned_containers, reached_at};
+use crate::owned::{owned_running, reached_at};
 use crate::routes::Fail;
 use crate::run::Ctx;
 
@@ -171,7 +171,7 @@ async fn goes_to(ctx: &Ctx, name: &DeploymentName) -> Result<(SocketAddr, Call),
         // The owned, running container published on exactly 127.0.0.1 and this port
         // is the one address this node may reach. The policy publishes only there,
         // and the IP check also holds for an adopted container no policy started.
-        let all = owned_containers(ctx.node.host().as_ref(), ctx.node.fleet())
+        let all = owned_running(ctx.node.host().as_ref(), ctx.node.fleet())
             .await
             .map_err(|e| fail(StatusCode::BAD_GATEWAY, "host_unreachable", e.to_string()))?;
         let mut mine = all

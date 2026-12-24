@@ -721,7 +721,10 @@ async fn a_change_in_use_loses_no_call() {
                 let q = Request::get(format!("/svc/{name}/{path}")).body(Body::empty());
                 let res = match conn.send(q.unwrap()).await {
                     Ok(res) => res,
-                    Err(e) => return (0, format!("{e:?}")),
+                    Err(e) => {
+                        eprintln!("{:>4} s: a call is lost", since.elapsed().as_secs());
+                        return (0, format!("{e:?}"));
+                    }
                 };
                 let st = res.status().as_u16();
                 let b = res.into_body().collect().await.map(|b| b.to_bytes());
@@ -776,12 +779,14 @@ async fn a_change_in_use_loses_no_call() {
                 for _ in 0..3 {
                     let (call, over) = (call.clone(), over.clone());
                     callers.push(tokio::spawn(async move {
-                        let mut all = vec![];
+                        let (mut all, mut longest) = (vec![], Duration::ZERO);
                         while !over.load(Ordering::SeqCst) {
+                            let at = std::time::Instant::now();
                             all.push(call("v").await);
+                            longest = at.elapsed().max(longest);
                             tokio::time::sleep(Duration::from_millis(20)).await;
                         }
-                        all
+                        (all, longest)
                     }));
                 }
                 let call = call.clone();
@@ -801,10 +806,13 @@ async fn a_change_in_use_loses_no_call() {
         }
         stage("one container is left");
         over.store(true, Ordering::SeqCst);
-        let mut all = vec![];
+        let (mut all, mut longest) = (vec![], Duration::ZERO);
         for c in callers {
-            all.extend(c.await.unwrap());
+            let (some, long) = c.await.unwrap();
+            all.extend(some);
+            longest = long.max(longest);
         }
+        eprintln!("the slowest of these calls took {longest:?}");
         (all, slow.unwrap().await.unwrap(), both, call("v").await)
     };
     // long enough for a disk that is made slow

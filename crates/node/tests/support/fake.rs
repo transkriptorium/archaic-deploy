@@ -21,6 +21,7 @@ struct Inner {
     stall_pull: bool,
     stall_stop: bool,
     stall_start: bool,
+    stall_list: bool,
     started: Vec<ContainerSpec>,
 }
 
@@ -41,6 +42,10 @@ impl FakeHost {
     /// Pulls never answer, as from a registry stalled mid-layer.
     pub fn stall_pull(&self, on: bool) {
         self.0.lock().unwrap().stall_pull = on;
+    }
+    /// Docker holds one of the containers: whoever asks for all of them waits.
+    pub fn stall_list(&self, on: bool) {
+        self.0.lock().unwrap().stall_list = on;
     }
     /// The next stop, or the next start, never ends: here the node dies in the middle of it.
     pub fn stall(&self, stop: bool, start: bool) {
@@ -109,7 +114,15 @@ impl ContainerRuntime for FakeHost {
         Ok(vec![])
     }
     async fn list_managed(&self) -> Result<Vec<ManagedContainer>, HostError> {
+        while self.0.lock().unwrap().stall_list {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
         Ok(self.0.lock().unwrap().containers.clone())
+    }
+    async fn running(&self) -> Result<Vec<ManagedContainer>, HostError> {
+        let mut all = self.0.lock().unwrap().containers.clone();
+        all.retain(|c| c.state == ContainerState::Running);
+        Ok(all)
     }
     async fn pull(&self, image: &str) -> Result<(), HostError> {
         let stall = {

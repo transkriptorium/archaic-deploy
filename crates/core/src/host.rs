@@ -57,6 +57,12 @@ pub trait ContainerRuntime: Send + Sync {
     async fn state(&self, id: &ContainerId) -> Result<ContainerState, HostError>;
     async fn logs(&self, id: &ContainerId, tail: usize) -> Result<Vec<String>, HostError>;
     async fn list_managed(&self) -> Result<Vec<ManagedContainer>, HostError>;
+    /// Those of them that run. For whoever has a call waiting: never held up by a container that is just being made or removed.
+    async fn running(&self) -> Result<Vec<ManagedContainer>, HostError> {
+        let mut all = self.list_managed().await?;
+        all.retain(|c| c.state == ContainerState::Running);
+        Ok(all)
+    }
     /// Fetches `image` so a later `start` finds it locally.
     async fn pull(&self, image: &str) -> Result<(), HostError>;
     /// Whether it could start `spec`: the image is there, and nothing in it is refused. Asked before anything is stopped for it.
@@ -95,6 +101,9 @@ impl<R: ContainerRuntime, G: Send + Sync> ContainerRuntime for CombinedHost<R, G
     }
     async fn list_managed(&self) -> Result<Vec<ManagedContainer>, HostError> {
         self.runtime.list_managed().await
+    }
+    async fn running(&self) -> Result<Vec<ManagedContainer>, HostError> {
+        self.runtime.running().await
     }
     async fn pull(&self, image: &str) -> Result<(), HostError> {
         self.runtime.pull(image).await

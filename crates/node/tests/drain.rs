@@ -501,6 +501,17 @@ async fn a_node_that_forgot_the_change_keeps_the_old_one() {
     r.end();
 }
 
+/// Docker is just making or removing some container, and holds it for long. No call to another one waits for that.
+#[tokio::test]
+async fn a_container_that_docker_holds_holds_up_no_call() {
+    let r = rig("drain-held-by-docker").await;
+    r.fake.stall_list(true);
+    let answer = tokio::time::timeout(Duration::from_secs(5), who(&r.conn)).await;
+    r.fake.stall_list(false);
+    assert_eq!(answer.expect("in time"), (StatusCode::OK, "1".into()));
+    r.end();
+}
+
 /// Two containers of a deployment run, as an earlier apply leaves them, and the plan keeps the one that has no calls. They change over
 /// before the other one is deleted.
 #[tokio::test]
