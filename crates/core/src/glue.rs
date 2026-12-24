@@ -1,15 +1,15 @@
 //! Glue functions as services: `glue-reading-vote-0-2-0` for `reading_vote@0.2.0`. A function that somebody publishes on the website gets its service without an
-//! administrator. So its entry is made here, from what the builder says of the function and from the image's digest, and a plan that would do anything else than add
-//! that one service is refused.
+//! administrator. So its entry is made here, from what the builder says of the function and from the image's digest, and its place too, and a
+//! publication gets nothing else.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
-use url::Url;
 
 use crate::{
-    Action, Catalogue, Closed, Deployment, ImageRef, Placement, Plan, Policy, PolicyKind,
-    ServiceEntry, ServiceKind, ServiceSettings, Settings, deployment_name,
+    Action, Catalogue, Closed, Deployment, FleetFile, FleetHost, HostName, HostSpec, ImageRef,
+    Live, Placement, PlanItem, Policy, PolicyKind, Port, ServiceEntry, ServiceKind,
+    ServiceSettings, Settings, deployment_name, validate_deployment,
 };
 
 /// What a recipe has to know of a function. The host of recipes reads it from the catalogue.
@@ -37,10 +37,10 @@ pub struct GlueFunction {
 pub struct GlueSettings {
     /// `registry.example/archaic`: the images are `<prefix>/glue-<name>`.
     pub registry_prefix: String,
-    /// Where functions may fetch images.
+    /// The machines functions are placed on without an administrator, in this order. None unless they are named.
     #[serde(default)]
-    pub images_from: Vec<Url>,
-    /// The most functions on one machine that are placed without an administrator, and the memory of them all.
+    pub machines: Vec<HostName>,
+    /// The most of them on one machine, and the memory they may use together.
     #[serde(default = "sixteen")]
     pub max_services: u32,
     #[serde(default = "memory")]
@@ -51,8 +51,9 @@ fn sixteen() -> u32 {
     16
 }
 
+/// Sixteen functions without images.
 fn memory() -> u32 {
-    24576
+    36864
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -151,20 +152,12 @@ pub fn glue_entry(
     if !digest.is_some_and(is_digest) {
         return no("the image is not the function's own, by its digest");
     }
-    let mut env = BTreeMap::new();
-    if f.takes_an_image() {
-        if s.images_from.is_empty() {
-            return no("it takes images, and `images_from` names no place for them");
-        }
-        let from: Vec<&str> = s.images_from.iter().map(Url::as_str).collect();
-        env.insert("GLUE_IMAGES_FROM".into(), from.join(","));
-    }
     let entry = ServiceEntry {
         image: image.clone(),
         gpu_memory_mib: 0,
         replicas: 1,
         mounts: vec![],
-        env,
+        env: BTreeMap::new(),
         args: vec![],
         closed: Some(f.closed()),
         function: Some(f.clone()),
@@ -193,36 +186,148 @@ pub(crate) fn check_function(service: &ServiceKind, e: &ServiceEntry) -> Result<
     crate::check_closed(e.image.as_ref(), e.closed, &e.args, &e.env, &e.mounts).map_err(GlueError)
 }
 
+/// What the control told each machine last, all of them: also a machine that has nothing to run is in it. So a record that could not be read, or only in part,
+/// can't be taken for one that is empty.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Told {
+    /// The machines it was read for.
+    hosts: BTreeSet<HostName>,
+    all: Vec<Deployment>,
+}
+
+impl Told {
+    /// `last` gives a machine's whole set as it was told last, and `None` when the control has no record of it.
+    pub fn read(
+        fleet: &FleetFile,
+        mut last: impl FnMut(&HostName) -> Option<Vec<Deployment>>,
+    ) -> Result<Self, GlueError> {
+        if fleet.hosts.is_empty() {
+            return no("the fleet has no machine");
+        }
+        let (mut all, mut names) = (vec![], BTreeSet::new());
+        for host in fleet.hosts.keys() {
+            let Some(set) = last(host) else {
+                return no(format!("there is no record of what {host} was told"));
+            };
+            if let Some(d) = set.iter().find(|d| d.placement.host != *host) {
+                let at = &d.placement.host;
+                return no(format!(
+                    "the record of {host} has {}, which is on {at}",
+                    d.name
+                ));
+            }
+            if let Some(d) = set.iter().find(|d| !names.insert(d.name.clone())) {
+                return no(format!("the record has {} twice", d.name));
+            }
+            all.extend(set);
+        }
+        let hosts = fleet.hosts.keys().cloned().collect();
+        Ok(Self { hosts, all })
+    }
+}
+
 /// What somebody publishes, and what is known where it is published.
 pub struct Publication<'a> {
     pub function: &'a GlueFunction,
     pub image: &'a ImageRef,
     pub settings: &'a GlueSettings,
-    /// With the functions that were published before.
+    /// With every function that was ever published, also those that run nowhere any more. By this and by the registry a version stays what it is: an entry
+    /// that is taken out of the catalogue lets somebody publish something else under its name.
     pub catalogue: &'a Catalogue,
+    pub fleet: &'a FleetFile,
+    /// The machines that answered just now with `VERSION_HEADER`. One that is silent gets no function, and neither does one of 0.5.0 or before, which has no
+    /// closed services.
+    pub answering: &'a BTreeSet<HostName>,
+}
+
+/// The one deployment a publication adds, and the step that starts it. Only `Publication::place` makes one, and nobody can change it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Addition {
+    deployment: Deployment,
+    item: PlanItem,
+    closed: Closed,
+    limits: GlueSettings,
+}
+
+impl Addition {
+    pub fn deployment(&self) -> &Deployment {
+        &self.deployment
+    }
+
+    pub fn item(&self) -> &PlanItem {
+        &self.item
+    }
+
+    /// The one machine that is told something now, and its whole set: what it was told last and this one. The record is read here again and the machine's
+    /// functions are counted again. So when it has changed since `place`, and the name, the port or the room is gone, it is an error and nothing is sent.
+    pub fn join(
+        self,
+        told: &Told,
+        fleet: &FleetFile,
+    ) -> Result<(HostName, Vec<Deployment>), GlueError> {
+        let host = self.deployment.placement.host.clone();
+        let changed = |e: String| GlueError(format!("the machines have changed meanwhile: {e}"));
+        let h = takes(&host, self.closed, &self.limits, fleet, told).map_err(changed)?;
+        let port = self.deployment.placement.port;
+        if !(h.ports.from..=h.ports.to).contains(&port) {
+            return Err(changed(format!("{port} is none of the ports of {host}")));
+        }
+        validate_deployment(&fleet.hosts_map(), &told.all, &self.deployment)
+            .map_err(|e| changed(e.to_string()))?;
+        let own = told.all.iter().filter(|d| d.placement.host == host);
+        let set = own.cloned().chain([self.deployment]).collect();
+        Ok((host, set))
+    }
+}
+
+/// Whether one more function may run on this machine.
+fn takes<'a>(
+    host: &HostName,
+    closed: Closed,
+    s: &GlueSettings,
+    fleet: &'a FleetFile,
+    told: &Told,
+) -> Result<&'a FleetHost, String> {
+    let h = fleet.hosts.get(host).ok_or("it is not in the fleet")?;
+    if !told.hosts.contains(host) {
+        // it may run what the record does not say, and would lose it
+        return Err(format!("there is no record of what {host} was told"));
+    } else if h.draining {
+        return Err("it takes nothing new".into());
+    } else if h.spec != HostSpec::Node || !h.bind.ip().is_loopback() {
+        return Err("only a node that publishes on loopback runs functions".into());
+    }
+    let here = told.all.iter().filter(|d| d.placement.host == *host);
+    let functions = here.filter_map(|d| match &d.settings {
+        Settings::Service(s) => s.closed.filter(|c| c.is_function()),
+        Settings::Vllm(_) => None,
+    });
+    let memory = |c: Closed| u64::from(c.walls().memory_mib);
+    let there: Vec<u64> = functions.map(memory).collect();
+    if there.len() as u64 >= s.max_services.into() {
+        return Err(format!("it has {} functions, the most it may", there.len()));
+    }
+    if there.iter().sum::<u64>() + memory(closed) > s.max_memory_mib.into() {
+        return Err(format!(
+            "its functions would need more than {} MiB",
+            s.max_memory_mib
+        ));
+    }
+    Ok(h)
 }
 
 impl Publication<'_> {
-    /// Whether a plan adds the service of this function and does nothing else, so that it may be applied without an administrator.
+    /// The new service and its place, for whoever may add it without an administrator.
     ///
-    /// `before`: every deployment as the control told its nodes last. `after`: the very list that is sent with this plan. It is asked inside the apply, in its one
-    /// slot, on the plan that was made anew there: between a look and the apply another plan could have changed something, and two people could each be the last to
-    /// fit. What may come out is built here from `before`, the function and the digest, and `after` must be equal to that; so a field that nobody thought of
-    /// here is refused as well.
+    /// It makes no plan for the machines and judges none. A plan says something of every service, and a publication may change only its own; so this gives back
+    /// that one deployment and nothing of the others. The apply adds it to what the control told its nodes last, and sends that. It is asked inside the apply, in its
+    /// one slot, so that two people can't each be the last to fit.
     ///
-    /// It says nothing about taking a function away. That needs a gate of its own.
-    pub fn only_this(
-        &self,
-        plan: &Plan,
-        before: &[Deployment],
-        after: &[Deployment],
-    ) -> Result<(), GlueError> {
+    /// `live`: every container the machines have, of anybody. Both only say which ports and names are free, and how many functions a machine has.
+    ///
+    /// Taking a function away is not in here. That needs an administrator, until it has rules of its own.
+    pub fn place(&self, told: &Told, live: &[Live]) -> Result<Addition, GlueError> {
         let (service, entry) = glue_entry(self.function, self.image, self.settings)?;
-        if self.function.takes_an_image() {
-            return no(
-                "a function that takes images can reach another network, so an administrator publishes it",
-            );
-        }
         match self.catalogue.services.get(&service) {
             Some(e) if *e != entry => {
                 return no(format!(
@@ -232,111 +337,107 @@ impl Publication<'_> {
             _ => {}
         }
         let name = deployment_name(&service, None, 0).map_err(|e| GlueError(e.to_string()))?;
-        if before.iter().any(|d| d.name == name) {
+        if told.all.iter().any(|d| d.name == name) {
             return no(format!("{name} is there already"));
         }
-        // the planner says where, and nothing else of it
-        let Some(placement) = after.iter().find(|d| d.name == name).map(|d| &d.placement) else {
-            return no(format!("{name} is not in what the plan leads to"));
-        };
-        if !placement.bind.ip().is_loopback() {
-            return no(format!("{name} would be open to a network"));
+        if let Some(l) = live.iter().find(|l| l.deployment == name) {
+            return no(format!(
+                "a container on {} has the name {name} already",
+                l.host
+            ));
         }
-        let new = Deployment {
-            name: name.clone(),
-            service,
-            image: entry.image,
-            settings: Settings::Service(ServiceSettings {
-                gpu_memory_mib: entry.gpu_memory_mib,
-                args: entry.args,
-                env: entry.env,
-                mounts: entry.mounts,
-                model: None,
-                closed: entry.closed,
-            }),
-            placement: placement.clone(),
-            policy: resting(),
-        };
-        let mut allowed: Vec<&Deployment> = before.iter().chain([&new]).collect();
-        let mut all: Vec<&Deployment> = after.iter().collect();
-        allowed.sort_by_key(|d| &d.name);
-        all.sort_by_key(|d| &d.name);
-        if let Some(d) = all
-            .iter()
-            .zip(&allowed)
-            .find(|(a, b)| a != b)
-            .map(|(a, _)| a)
-        {
-            return no(format!("the plan leads to another {}", d.name));
+        if self.settings.machines.is_empty() {
+            return no("no machine is set for functions (`machines` in the settings)");
         }
-        if all.len() != allowed.len() {
-            return no("the plan adds or leaves out another service");
-        }
-        self.does_only(plan, &new, before)?;
-        self.fits(after, placement)
-    }
-
-    /// What the plan does is what the lists say.
-    fn does_only(
-        &self,
-        plan: &Plan,
-        new: &Deployment,
-        before: &[Deployment],
-    ) -> Result<(), GlueError> {
-        let sleeps = |d: &Deployment| d.policy.kind == PolicyKind::OnDemand;
-        let mut made = 0;
-        for i in &plan.items {
-            let at =
-                |d: &Deployment| i.host == d.placement.host && i.to.as_ref() == Some(&d.placement);
-            let fine = match before.iter().find(|d| d.name == i.name) {
-                // one that sleeps has no container, and is made in every plan
-                Some(d) => {
-                    i.action == Action::Keep || i.action == Action::Create && sleeps(d) && at(d)
+        // the first machine that has room, in the order of the settings
+        let mut why = vec![];
+        for host in &self.settings.machines {
+            match self.at(host, told, live) {
+                Ok(placement) => {
+                    let deployment = Deployment {
+                        name,
+                        service,
+                        image: entry.image,
+                        settings: Settings::Service(ServiceSettings {
+                            gpu_memory_mib: entry.gpu_memory_mib,
+                            args: entry.args,
+                            env: entry.env,
+                            mounts: entry.mounts,
+                            model: None,
+                            closed: entry.closed,
+                        }),
+                        placement,
+                        policy: resting(),
+                    };
+                    let hosts = self.fleet.hosts_map();
+                    let checked = validate_deployment(&hosts, &told.all, &deployment);
+                    checked.map_err(|e| GlueError(e.to_string()))?;
+                    let item = PlanItem {
+                        name: deployment.name.clone(),
+                        action: Action::Create,
+                        host: host.clone(),
+                        from: None,
+                        to: Some(deployment.placement.clone()),
+                        container: None,
+                        leases: None,
+                        reason: "published".into(),
+                        interrupts: None,
+                    };
+                    return Ok(Addition {
+                        deployment,
+                        item,
+                        closed: self.function.closed(),
+                        limits: self.settings.clone(),
+                    });
                 }
-                None => {
-                    made += 1;
-                    let nothing_there = i.from.is_none() && i.container.is_none();
-                    i.name == new.name && i.action == Action::Create && at(new) && nothing_there
-                }
-            };
-            if !fine {
-                return no(format!("the plan does something else with {}", i.name));
+                Err(e) => why.push(format!("{host}: {e}")),
             }
         }
-        if made != 1 {
-            return no(format!("the plan does not make {} once", new.name));
-        }
-        if plan.budgets.iter().any(|b| b.before_mib != b.after_mib) {
-            return no("the plan takes memory of a card");
-        }
-        match plan.warnings.first() {
-            Some(w) => no(format!("the plan has a warning: {w}")),
-            None => Ok(()),
-        }
+        no(why.join("; "))
     }
 
-    fn fits(&self, after: &[Deployment], placement: &Placement) -> Result<(), GlueError> {
-        let host = &placement.host;
-        let walls = after.iter().filter(|d| d.placement.host == *host);
-        let walls = walls.filter_map(|d| match &d.settings {
-            Settings::Service(s) => s.closed.filter(|c| c.is_function()).map(Closed::walls),
-            Settings::Vllm(_) => None,
-        });
-        let memory: Vec<u64> = walls.map(|w| w.memory_mib.into()).collect();
-        let s = self.settings;
-        if memory.len() as u64 > s.max_services.into() {
-            return no(format!(
-                "more than {} glue services on {host}",
-                s.max_services
-            ));
+    /// A place on this machine, or why there is none.
+    fn at(&self, host: &HostName, told: &Told, live: &[Live]) -> Result<Placement, String> {
+        let h = takes(
+            host,
+            self.function.closed(),
+            self.settings,
+            self.fleet,
+            told,
+        )?;
+        if !self.answering.contains(host) {
+            return Err("it does not answer, or is older than 0.6.0".into());
         }
-        if memory.iter().sum::<u64>() > s.max_memory_mib.into() {
-            return no(format!(
-                "glue services with more than {} MiB on {host}",
-                s.max_memory_mib
-            ));
-        }
-        Ok(())
+        let here = || told.all.iter().filter(|d| d.placement.host == *host);
+        // whoever holds a port, runs or not, keeps it; so does one that is pinned and has not come yet
+        let pinned = self
+            .fleet
+            .pins
+            .iter()
+            .filter(|p| p.host == *host)
+            .filter_map(|p| p.port);
+        let held = live
+            .iter()
+            .filter(|l| l.host == *host)
+            .filter_map(|l| l.port);
+        let mut taken: BTreeSet<u16> = held.collect();
+        taken.extend(
+            here()
+                .map(|d| d.placement.port)
+                .chain(pinned)
+                .map(Port::into_inner),
+        );
+        let mut range = h.ports.from.into_inner()..=h.ports.to.into_inner();
+        let port = range
+            .find(|p| !taken.contains(p))
+            .ok_or("it has no free port")?;
+        Ok(Placement {
+            host: host.clone(),
+            gpu: h.gpus.iter().map(|g| g.index).min().unwrap_or(0),
+            port: Port::try_new(port).map_err(|e| e.to_string())?,
+            bind: h.bind,
+            cpu_only: h.gpus.is_empty(),
+        })
     }
 }
 

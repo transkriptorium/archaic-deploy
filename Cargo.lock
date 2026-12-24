@@ -54,7 +54,7 @@ dependencies = [
 
 [[package]]
 name = "archaic-deploy-agent"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "archaic-deploy-core",
  "archaic-deploy-docker",
@@ -75,7 +75,7 @@ dependencies = [
 
 [[package]]
 name = "archaic-deploy-catalogue"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "archaic-deploy-core",
  "async-trait",
@@ -95,7 +95,7 @@ dependencies = [
 
 [[package]]
 name = "archaic-deploy-cli"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "archaic-deploy-agent",
  "archaic-deploy-core",
@@ -113,7 +113,7 @@ dependencies = [
 
 [[package]]
 name = "archaic-deploy-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "nutype",
@@ -129,20 +129,21 @@ dependencies = [
 
 [[package]]
 name = "archaic-deploy-docker"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "archaic-deploy-core",
  "async-trait",
  "axum",
  "bollard",
  "futures-util",
+ "reqwest",
  "serde_json",
  "tokio",
 ]
 
 [[package]]
 name = "archaic-deploy-fleet"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "archaic-deploy-core",
  "axum",
@@ -170,7 +171,7 @@ dependencies = [
 
 [[package]]
 name = "archaic-deploy-node"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "archaic-deploy-agent",
  "archaic-deploy-catalogue",
@@ -197,7 +198,7 @@ dependencies = [
 
 [[package]]
 name = "archaic-deploy-server"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "archaic-deploy-agent",
  "archaic-deploy-core",

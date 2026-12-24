@@ -559,7 +559,7 @@ async fn a_closed_container_is_created_with_all_its_walls() {
     assert_eq!(hc["ReadonlyRootfs"], true);
     assert_eq!(hc["CapDrop"], json!(["ALL"]));
     assert_eq!(hc["SecurityOpt"], json!(["no-new-privileges"]));
-    assert_eq!(hc["Memory"], 18432_i64 << 20);
+    assert_eq!(hc["Memory"], 18944_i64 << 20);
     assert_eq!(hc["MemorySwap"], hc["Memory"]);
     assert_eq!(hc["PidsLimit"], 2048);
     assert_eq!(hc["NanoCpus"], 4_000_000_000_i64);
