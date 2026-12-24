@@ -160,7 +160,9 @@ impl Ctx {
                 vec![]
             })
         };
-        let (containers, statuses) = of_one_moment(list, || self.node.manager().statuses()).await;
+        // the plan first: whoever reads its name in a heartbeat finds its services there too
+        let stands = || (self.node.desired_plan(), self.node.manager().statuses());
+        let (containers, (desired_plan, statuses)) = of_one_moment(list, stands).await;
         let roots = self.roots.clone();
         let hardware = tokio::task::spawn_blocking(move || hardware(&roots, &gpus))
             .await
@@ -172,7 +174,7 @@ impl Ctx {
             hardware,
             containers,
             statuses,
-            desired_plan: self.node.desired_plan(),
+            desired_plan,
             key_age_days: (now.saturating_sub(self.key_created.load(Ordering::Relaxed)) / 86_400)
                 as u32,
         }

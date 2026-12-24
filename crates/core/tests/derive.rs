@@ -487,3 +487,28 @@ fn a_refused_recipe_still_says_how_much_it_needs() {
         assert_eq!(w.policy.kind, PolicyKind::AlwaysOn);
     }
 }
+
+/// Two model ids that give one name: alone the refused recipe's part is fine, beside the others it is not. They keep their plan.
+#[test]
+fn a_part_of_a_refused_recipe_that_does_not_go_with_the_others_is_left_out() {
+    let entry = format!(
+        "{{image: \"reg.test/v@{D}\", default_max_model_len: 4096, fractions: [{{min_card_mib: 0, fraction: 0.4}}]}}"
+    );
+    let cat =
+        Catalogue::from_yaml(&format!("vllm:\n  org/a.1: {entry}\n  org/a-1: {entry}\n")).unwrap();
+    let ask = |recipe: &str, model: &str, more: &str| {
+        let r = format!(
+            r#"{{"recipe":"{recipe}","models":{{"vllm":{{"model":"{model}"}}}},"services":{{{more}}}}}"#
+        );
+        RecipeReqs::from_json(&r).unwrap()
+    };
+    let good = ask("good", "org/a.1", "");
+    let lost = ask("lost", "org/a-1", r#""nowhere":{"concurrency":1}"#);
+    let (wanted, refused) = derive_each(&[good, lost], &cat, &fleet(""), &|_| true).unwrap();
+    assert_eq!(refused.len(), 1);
+    let models: Vec<_> = wanted
+        .iter()
+        .map(|w| w.model.as_ref().unwrap().to_string())
+        .collect();
+    assert_eq!(models, ["org/a.1"]);
+}

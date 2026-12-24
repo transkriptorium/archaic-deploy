@@ -1720,3 +1720,34 @@ async fn a_refused_recipe_is_a_4_also_when_all_else_is_done() {
     assert!(!out.contains("is kept and is not ready"), "{out}");
     assert!(f.calls().is_empty(), "{:?}", f.calls());
 }
+
+/// What only the refused recipe needs and what is dead is not started for it.
+#[tokio::test]
+async fn a_dead_one_of_a_refused_recipe_is_not_started() {
+    let mut live = applied();
+    let mut dead = stray("tatr-0", "example");
+    dead.state = ContainerState::Exited { code: 1 };
+    dead.port = None;
+    live.push(dead);
+    let f = Fake::with(live);
+    let lost = ["--recipes", "lost", "--force-leases", "--wait-secs", "5"];
+    let (code, out, err) = run("apply", "transcribe-pages", &lost, &f, true).await;
+    assert_eq!(code, 4, "{out}{err}");
+    assert!(f.calls().is_empty(), "{:?}", f.calls());
+}
+
+/// Nobody took the function away on purpose: only its entry is missing. It runs on, and the plan says so before anything else.
+#[tokio::test]
+async fn a_function_without_an_entry_runs_on_and_is_named() {
+    let mut live = applied();
+    let mut c = stray("glue-gone-1-0-0-0", "example");
+    c.port = None;
+    live.push(c);
+    let f = Fake::with(live);
+    let (code, out, err) = run("plan", "transcribe-pages", &[], &f, true).await;
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.starts_with("WITHOUT ENTRY glue-gone-1-0-0-0"), "{out}");
+    let (code, out, err) = run("apply", "transcribe-pages", &["--force-leases"], &f, true).await;
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(f.calls().is_empty(), "{:?}", f.calls());
+}
