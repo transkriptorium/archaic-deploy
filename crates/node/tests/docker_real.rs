@@ -502,3 +502,155 @@ async fn a_change_on_a_real_node_is_what_the_plan_says() {
     let ports: Vec<_> = seen.iter().map(|c| c.port).collect();
     assert_eq!(ports, [Some(last.placement.port.into_inner())]);
 }
+
+/// The way back and forth: this node, then the one that `ARCHAIC_NODE_BINARY` names (0.5.0), a crash there, and this one again. The
+/// crash leaves a dead container beside the one that runs; the next plan deletes it, and nobody has to do it by hand.
+/// `ARCHAIC_NODE_THIS` names another program than the one of this repository, to see what it does.
+#[tokio::test]
+#[ignore = "needs a Docker daemon with registry:2 and busybox, and ARCHAIC_NODE_BINARY of 0.5.0"]
+async fn a_crash_on_the_way_back_is_cleared_by_the_next_plan() {
+    use archaic_deploy_core::{Live, Placed, make_plan};
+    use axum::body::Body;
+    use axum::http::Request;
+    use futures_util::StreamExt;
+    let old = std::env::var("ARCHAIC_NODE_BINARY").expect("ARCHAIC_NODE_BINARY of 0.5.0");
+    let this = std::env::var("ARCHAIC_NODE_THIS")
+        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_archaic-deploy-node").to_owned());
+    let serve = r#"ENTRYPOINT ["sh", "-c", "exec httpd -f -p $0 -h /www"]"#;
+    let page = ["sh", "-c", r#"mkdir /www; echo '{"ok":true}' >/www/health"#];
+    let (reg, registry, image) = pushed("crashes", &[serve], &page).await;
+    let had_network = Command::new("docker")
+        .args(["network", "inspect", archaic_deploy_node::NETWORK])
+        .output()
+        .unwrap()
+        .status
+        .success();
+    let control = support::control().await;
+    let dir = temp_dir("docker-real-crash");
+    let me = support::paired_state(&dir, &control);
+    let fleet = format!("fleet-test-{}", std::process::id());
+    let state = dir.join("control.json");
+    let text = std::fs::read_to_string(&state).unwrap();
+    std::fs::write(&state, text.replace("fleet-a", &fleet)).unwrap();
+    let label = format!("label={LABEL_FLEET}={fleet}");
+    let there = || {
+        let f = "{{.Names}} {{.State}}";
+        let all = docker(&["ps", "-a", "--filter", &label, "--format", f]);
+        let mut all: Vec<String> = all.lines().map(str::to_owned).collect();
+        all.sort();
+        all
+    };
+    struct Running(std::process::Child);
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let node = |b: &str| {
+        let mut c = Command::new(b);
+        c.args(["run", "--allow-registry", &registry]);
+        c.args(["--heartbeat-secs", "1", "--state-dir"]).arg(&dir);
+        Running(c.spawn().unwrap())
+    };
+    let name = format!("crashes-{}", std::process::id());
+    let d: Deployment = serde_json::from_value(serde_json::json!({
+        "name": name, "service": "kraken", "image": image,
+        "settings": {"gpu_memory_mib": 0},
+        "placement": {"host": "node1", "gpu": 0, "port": free_port(), "bind": "127.0.0.1", "cpu_only": true},
+        "policy": "always_on",
+    }))
+    .unwrap();
+    let host = HostName::try_new("node1").unwrap();
+    // connects, takes a heartbeat that `ok` likes, plans from it, sends the plan's part for `phase`, and waits until it is done
+    let plan = async |id: &str, phase: Phase, ok: &dyn Fn(usize) -> bool| {
+        let conn = control.node_conn(&me, &Default::default()).await;
+        let q = Request::get("/node/v1/events").body(Body::empty()).unwrap();
+        let res = conn.send(q).await.unwrap();
+        let mut evs = Box::pin(archaic_deploy_fleet::sse_events(res.into_body(), 1 << 20));
+        let live: Vec<_> = loop {
+            if let Some(Ok(NodeEvent::Heartbeat(h))) = evs.next().await
+                && ok(h.containers.len())
+            {
+                let of = |c| Live::from_managed(host.clone(), c);
+                break h.containers.iter().map(of).collect();
+            }
+        };
+        let placed = Placed {
+            deployments: vec![d.clone()],
+            budgets: vec![],
+        };
+        let none = Default::default();
+        let p = make_plan(&fleet, &placed, &live, Some(&none), &Default::default()).unwrap();
+        let a = NodeApply {
+            plan_id: id.into(),
+            plan_hash: "h".into(),
+            actor: "test".into(),
+            phase,
+            items: p.items,
+            deployments: vec![d.clone()],
+            allow_moves: false,
+            force_leases: false,
+            proceed_without: Default::default(),
+        };
+        let q = Request::put("/node/v1/desired")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&a).unwrap()))
+            .unwrap();
+        let st = conn.send(q).await.unwrap().status();
+        while st.is_success() {
+            if let Some(Ok(NodeEvent::Heartbeat(h))) = evs.next().await
+                && h.desired_plan.as_deref() == Some(id)
+            {
+                break;
+            }
+        }
+        st.as_u16()
+    };
+    let run = async {
+        let mut seen = vec![];
+        {
+            let _n = node(&this);
+            assert_eq!(plan("p1", Phase::Start, &|n| n == 0).await, 202);
+            seen.push(there());
+        }
+        {
+            let _n = node(&old);
+            let _conn = control.node_conn(&me, &Default::default()).await;
+            // it takes over what runs before it could bring it back
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            let id = docker(&["ps", "-q", "--filter", &label]);
+            docker(&["kill", &id]);
+            while docker(&["ps", "-q", "--filter", &label]).is_empty() {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            seen.push(there());
+        }
+        let _n = node(&this);
+        let st = plan("p2", Phase::Stop, &|n| n == 2).await;
+        seen.push(there());
+        (st, seen)
+    };
+    let r = tokio::time::timeout(Duration::from_secs(240), run).await;
+    for c in docker(&["ps", "-aq", "--filter", &label]).lines() {
+        docker(&["rm", "-f", c]);
+    }
+    let _ = Command::new("docker").args(["rmi", &image]).output();
+    docker(&["stop", &reg]);
+    if !had_network {
+        let _ = Command::new("docker")
+            .args(["network", "rm", archaic_deploy_node::NETWORK])
+            .output();
+    }
+    let _ = std::fs::remove_dir_all(dir);
+    let (st, seen) = r.expect("both nodes did what they were told in time");
+    println!("{this}: {st} {seen:#?}");
+    let digits = container_spec(&d, None).unwrap().name;
+    let plain = format!("archaic-deploy-{name}");
+    assert_eq!(seen[0], [format!("{digits} running")]);
+    assert_eq!(
+        seen[1],
+        [format!("{plain} running"), format!("{digits} exited")]
+    );
+    assert_eq!((st, &seen[2]), (202, &vec![format!("{plain} running")]));
+}
