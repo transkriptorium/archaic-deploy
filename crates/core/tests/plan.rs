@@ -560,7 +560,7 @@ fn a_change_of_what_a_refused_recipe_needs_waits() {
     assert_eq!(plan(&p, &live).items[0].action, Action::Update);
     let pl = ask(&p, &live);
     assert!(pl.items.is_empty(), "{:?}", pl.items);
-    assert_eq!(pl.refused[0].left_alone, [name.clone()]);
+    assert_eq!(pl.refused[0].left_alone, std::slice::from_ref(&name));
     let [w] = &pl.waiting[..] else {
         panic!("{:?}", pl.waiting)
     };
@@ -572,7 +572,7 @@ fn a_change_of_what_a_refused_recipe_needs_waits() {
     // unchanged it is kept, and named all the same
     let pl = ask(&old, &live);
     assert_eq!(pl.items[0].action, Action::Keep);
-    assert_eq!(pl.refused[0].left_alone, [name.clone()]);
+    assert_eq!(pl.refused[0].left_alone, std::slice::from_ref(&name));
     assert!(pl.waiting.is_empty());
     // one that is dead does no work for anybody: it is replaced
     let mut dead = live.clone();

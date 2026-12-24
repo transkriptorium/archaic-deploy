@@ -692,7 +692,7 @@ fn a_plan_keeps_a_function_that_runs() {
     assert_eq!(plan.items[0].action, Action::Delete);
     plan.without_entry(missing);
     assert!(plan.items.is_empty(), "{:?}", plan.items);
-    assert_eq!(plan.without_entry, [live.deployment.clone()]);
+    assert_eq!(plan.without_entry, std::slice::from_ref(&live.deployment));
     // of another fleet it is nobody's here
     let theirs = Live {
         fleet: Some("g".into()),
