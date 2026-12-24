@@ -160,7 +160,7 @@ async fn forward(ctx: &Ctx, req: Request<Body>) -> Result<Response, Fail> {
 async fn goes_to(ctx: &Ctx, name: &DeploymentName) -> Result<(SocketAddr, Call), Fail> {
     // the container that was found can be on its way out by now: then another one has its calls already
     for _ in 0..5 {
-        let st = ctx.node.manager().status(name).ok_or_else(|| {
+        let (st, own) = ctx.node.manager().status_of(name).ok_or_else(|| {
             fail(
                 StatusCode::NOT_FOUND,
                 "unknown_deployment",
@@ -168,8 +168,8 @@ async fn goes_to(ctx: &Ctx, name: &DeploymentName) -> Result<(SocketAddr, Call),
             )
         })?;
         let port = st.url.as_ref().and_then(|u| u.port());
-        // The owned, running container published on exactly 127.0.0.1 and this port
-        // is the one address this node may reach. The policy publishes only there,
+        // The owned, running container that was found ready, published on exactly 127.0.0.1 and this
+        // port, is the one address this node may reach. The policy publishes only there,
         // and the IP check also holds for an adopted container no policy started.
         let all = owned_running(ctx.node.host().as_ref(), ctx.node.fleet())
             .await
@@ -179,7 +179,7 @@ async fn goes_to(ctx: &Ctx, name: &DeploymentName) -> Result<(SocketAddr, Call),
             .filter(|c| c.deployment == *name && c.state == ContainerState::Running);
         let old = ctx.node.drain.old_of(name);
         let found = match st.state == State::Ready {
-            true => mine.find(|c| c.port == port),
+            true => mine.find(|c| Some(&c.id) == own.as_ref() && c.port == port),
             // an old one that still ends its calls does the work while the new one can't
             false if !st.held => mine.find(|c| old.contains(&c.id)),
             false => None,

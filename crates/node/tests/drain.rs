@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use archaic_deploy_agent::AgentPolicy;
 use archaic_deploy_core::{
-    Action, ContainerId, ContainerState, Deployment, DeploymentName, HostName, LABEL_SPEC_HASH,
-    ManagedContainer, PlanItem, Settings, Timing, container_spec, hash_of,
+    Action, Clock, ContainerId, ContainerState, Deployment, DeploymentName, HostName,
+    LABEL_SPEC_HASH, ManagedContainer, PlanItem, Settings, Timing, container_spec, hash_of,
 };
 use archaic_deploy_fleet::wire::{Draining, NodeApply, NodeEvent, Phase};
 use archaic_deploy_fleet::{Identity, Limits, NodeConn, sse_events};
@@ -589,5 +589,152 @@ async fn there_and_back_under_load_loses_no_call() {
         all += n;
     }
     assert!(all > 50, "{all}");
+    r.end();
+}
+
+impl Rig {
+    /// The other way round as a control plans it while both run: the old one is kept, and the new one goes.
+    async fn back(&self) {
+        let new = self.id_of(&self.v2);
+        let items = vec![
+            item(Action::Keep, self.id_of(&self.v1), Some(&self.v1)),
+            item(Action::Delete, new, None),
+        ];
+        self.send(Phase::Stop, items, &self.v1).await;
+        until("version 1 is back", async || {
+            who(&self.conn).await == (StatusCode::OK, "1".into())
+        })
+        .await;
+        until("that is written down", async || {
+            self.kept() == [self.v1.clone()]
+        })
+        .await;
+    }
+
+    fn refused(&self) -> usize {
+        let calls = self.fake.calls();
+        calls.iter().filter(|c| c.starts_with("refused")).count()
+    }
+}
+
+/// Docker does not get the old one stopped, so it runs on. Its content is wanted again, and it takes the calls as before.
+#[tokio::test]
+async fn an_old_one_that_docker_does_not_stop_can_come_back() {
+    let r = rig("drain-stop-refused").await;
+    r.fake.refuse_stop(true);
+    r.change(&r.v1, &r.v2).await;
+    assert_eq!(who(&r.conn).await.1, "2");
+    r.fake.refuse_stop(false);
+    r.back().await;
+    assert!(
+        r.fake.containers().iter().any(|c| c.id.0 == "c-1"),
+        "it was never stopped"
+    );
+    r.end();
+}
+
+/// The same after a last call, with the stop refused again and again: there is a pause between two tries, and no plan waits for it.
+#[tokio::test]
+async fn a_stop_that_is_refused_again_and_again_holds_up_no_plan() {
+    let r = rig("drain-stop-refused-again").await;
+    let call = r.slow_call().await;
+    r.change(&r.v1, &r.v2).await;
+    r.fake.refuse_stop(true);
+    r.go.add_permits(1);
+    assert_eq!(call.await.unwrap(), (StatusCode::OK, "1".into()));
+    until("a stop is refused", async || r.refused() > 0).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        r.refused(),
+        1,
+        "the clock stands, so it is not time for another try"
+    );
+    r.clock.advance(6);
+    until("it is tried again", async || r.refused() > 1).await;
+    // the new one can still not be stopped, but the old one has the calls again
+    r.back().await;
+    r.end();
+}
+
+/// The stop neither succeeds nor fails, and the content is wanted back. The plan ends and says what a person can do.
+#[tokio::test]
+async fn a_stop_without_an_end_ends_the_plan_that_waits_for_it() {
+    let mut r = rig("drain-stop-hangs").await;
+    let call = r.slow_call().await;
+    r.change(&r.v1, &r.v2).await;
+    r.fake.stall(true, false);
+    r.go.add_permits(1);
+    call.await.unwrap();
+    until("the stop hangs", async || {
+        r.fake.calls().contains(&"stalled".into())
+    })
+    .await;
+    let items = vec![item(Action::Delete, r.id_of(&r.v2), None)];
+    r.send(Phase::Stop, items, &r.v1).await;
+    let said = async {
+        loop {
+            if let Some(NodeEvent::Apply(a)) = r.evs.next().await {
+                let said = format!("{:?}", a.step.outcome);
+                if said.contains("is being stopped") {
+                    return said;
+                }
+            }
+        }
+    };
+    let said = tokio::time::timeout(WAIT, said).await.expect("it ends");
+    assert!(
+        said.contains("NotStarted") && said.contains("docker rm -f"),
+        "{said}"
+    );
+    assert_eq!(who(&r.conn).await, (StatusCode::OK, "2".into()));
+    r.end();
+}
+
+/// Somebody applies again while the old one ends its calls: its time does not begin anew.
+#[tokio::test]
+async fn another_apply_gives_an_old_one_no_more_time() {
+    let mut r = rig("drain-again").await;
+    let call = r.slow_call().await;
+    r.change(&r.v1, &r.v2).await;
+    let first = r.draining(|d| d.len() == 1).await[0].until;
+    r.clock.advance(100);
+    let items = vec![
+        item(Action::Keep, r.id_of(&r.v2), Some(&r.v2)),
+        item(Action::Delete, r.id_of(&r.v1), None),
+    ];
+    r.send(Phase::Stop, items, &r.v2.clone()).await;
+    // the phase is over when the node takes another one
+    r.send(
+        Phase::Stop,
+        vec![item(Action::Keep, r.id_of(&r.v2), Some(&r.v2))],
+        &r.v2,
+    )
+    .await;
+    let now = r.clock.now();
+    let _ = r.draining(|_| true).await;
+    let again = r.draining(|_| true).await;
+    assert_eq!(now, 1_100);
+    assert_eq!(again.iter().map(|d| d.until).collect::<Vec<_>>(), [first]);
+    r.go.add_permits(1);
+    assert_eq!(call.await.unwrap(), (StatusCode::OK, "1".into()));
+    r.end();
+}
+
+/// Containers with our labels that are not the one that was found ready: bound to another address, or of nobody knows what content on
+/// the port of one that has died. They get no calls, wherever they stand in Docker's list.
+#[tokio::test]
+async fn calls_go_only_to_the_container_that_was_found_ready() {
+    let r = rig("drain-strays").await;
+    let mut wide = container(&r.v1, "c-wide");
+    wide.port_ip = Some(std::net::Ipv4Addr::UNSPECIFIED.into());
+    r.fake.add_first(wide);
+    assert_eq!(who(&r.conn).await, (StatusCode::OK, "1".into()));
+    let mut unknown = container(&r.v1, "c-unknown");
+    unknown.labels.remove(LABEL_SPEC_HASH);
+    r.fake.add_first(unknown);
+    // nor does a new one come
+    r.fake.stall(false, true);
+    r.fake.set_state("c-1", ContainerState::Exited { code: 1 });
+    assert_eq!(who(&r.conn).await.0, StatusCode::SERVICE_UNAVAILABLE);
     r.end();
 }

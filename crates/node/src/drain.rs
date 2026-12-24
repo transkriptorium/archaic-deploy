@@ -25,12 +25,17 @@ struct Left {
     hash: Option<String>,
     /// Unix seconds: then it is stopped, with calls or without.
     until: u64,
+    /// Stops that Docker refused, and when the next one is tried.
+    #[serde(skip)]
+    tries: u32,
+    #[serde(skip)]
+    again: u64,
 }
 
 #[derive(Default)]
 struct Inner {
     calls: HashMap<ContainerId, u32>,
-    /// About to be stopped: no call gets in any more.
+    /// Being stopped: no call gets in any more. One whose stop fails comes out again, see `runs_on`.
     closed: HashSet<ContainerId>,
     left: Vec<Left>,
 }
@@ -119,23 +124,50 @@ impl Drain {
         now: u64,
     ) {
         let mut g = self.lock();
-        g.left.retain(|l| l.container != *old);
+        // another apply gives it no more time
+        if g.left.iter().any(|l| l.container == *old) {
+            return;
+        }
         g.left.push(Left {
             deployment: name.clone(),
             container: old.clone(),
             hash,
             until: now + self.secs,
+            tries: 0,
+            again: 0,
         });
     }
 
-    /// True when it has no calls, and then it gets none any more.
+    /// Its stop failed, so it goes on. It takes calls again when it has to, its content can be wanted again, and its stop is tried
+    /// again later: in how many seconds is the answer.
+    pub(crate) fn runs_on(
+        &self,
+        name: &DeploymentName,
+        id: &ContainerId,
+        hash: Option<String>,
+        now: u64,
+    ) -> u64 {
+        self.add(name, id, hash, now);
+        self.not_stopped(id, now)
+    }
+
+    /// The same for one that is on the list.
+    pub(crate) fn not_stopped(&self, id: &ContainerId, now: u64) -> u64 {
+        let mut g = self.lock();
+        g.closed.remove(id);
+        let mut wait = 0;
+        for l in g.left.iter_mut().filter(|l| l.container == *id) {
+            wait = (5 << l.tries.min(4)).min(60);
+            l.tries += 1;
+            l.again = now + wait;
+        }
+        wait
+    }
+
+    /// True when it has no calls, and then it gets none any more. False too when somebody is stopping it already.
     pub(crate) fn close_if_idle(&self, id: &ContainerId) -> bool {
         let mut g = self.lock();
-        let idle = !g.calls.contains_key(id);
-        if idle {
-            g.closed.insert(id.clone());
-        }
-        idle
+        !g.calls.contains_key(id) && g.closed.insert(id.clone())
     }
 
     /// It is stopped, or somebody else stops it.
@@ -168,8 +200,10 @@ impl Drain {
             left,
         } = &mut *g;
         let over = |l: &&Left| {
-            closed.contains(&l.container)
-                || !needed(&l.deployment) && (!calls.contains_key(&l.container) || now >= l.until)
+            !closed.contains(&l.container)
+                && now >= l.again
+                && !needed(&l.deployment)
+                && (!calls.contains_key(&l.container) || now >= l.until)
         };
         let ids: Vec<ContainerId> = left
             .iter()

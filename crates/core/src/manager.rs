@@ -1247,6 +1247,13 @@ impl Manager {
         self.lock().entries.get(name).map(Entry::status)
     }
 
+    /// With its status, the container that it is about: only this one was asked whether it is ready.
+    pub fn status_of(&self, name: &DeploymentName) -> Option<(Status, Option<ContainerId>)> {
+        let g = self.lock();
+        let e = g.entries.get(name)?;
+        Some((e.status(), e.container.clone()))
+    }
+
     pub async fn logs(
         &self,
         name: &DeploymentName,

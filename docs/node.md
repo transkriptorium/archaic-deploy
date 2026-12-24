@@ -53,6 +53,7 @@ When a new container of a service is ready, the calls that go through the node (
 - No `force_leases` is needed for such a change, also when somebody is using the service.
 - As long as the new one cannot take calls, because it crashed say, the old one does the work and is not stopped. A service that somebody stopped by hand gets no calls, from the old one either.
 - When the old content is wanted again meanwhile, its container goes on; none is started.
+- When Docker does not get it stopped ("did not receive an exit event"), it runs on and is tried again, after 5 seconds and then after longer pauses. The node's log names it; `docker rm -f` with that name removes it when nothing else does.
 - The heartbeat says in `draining` which containers these are, how many calls each still has, and until when. A plan leaves them out: they go by themselves, but hold their memory until then.
 - The node remembers them in `draining.json`. When it is started again, their calls are gone, as they went through the node, and they are stopped.
 - That holds for a new container beside the old one on the same node. A move to another node, a deletion, and a change with `--stop-first` are as before. So is `apply` from the command line, as callers reach those services without a node.

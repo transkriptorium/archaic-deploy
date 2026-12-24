@@ -90,6 +90,20 @@ struct Switch {
     given: Vec<Deployment>,
     /// Those that have.
     done: Mutex<BTreeSet<DeploymentName>>,
+    /// The old ones without calls, with their content. The phase stops them.
+    closed: Mutex<Vec<(DeploymentName, ContainerId, Option<String>)>>,
+}
+
+/// How often a plan looks whether an old container that is just being stopped is gone: with two seconds in between, three minutes. A
+/// stop ends, well or not, within the two that Docker's answer may take.
+const BEING_STOPPED: u32 = 90;
+
+fn not_stopped(id: &ContainerId, wait: u64, e: &str) -> String {
+    format!(
+        "{0}: this old container was not stopped and runs on; tried again in {wait} s ({e}). If that does not end, `docker rm -f {0}` on \
+         this machine removes it",
+        id.0
+    )
 }
 
 impl Handover for Switch {
@@ -118,11 +132,12 @@ impl Handover for Switch {
             let was = all.iter().find(|c| c.id == *old).and_then(of);
             // in this order: on the list while the calls still go to it, it could be closed under them
             n.m.take_over(d.clone(), new);
-            n.drain.add(name, old, was, n.clock.now());
+            n.drain.add(name, old, was.clone(), n.clock.now());
             lock(&self.done).insert(name.clone());
             let idle = n.drain.close_if_idle(old);
             if idle {
                 n.drain.forget(old);
+                lock(&self.closed).push((name.clone(), old.clone(), was));
             }
             n.drain.write().await;
             Ok(idle)
@@ -309,7 +324,10 @@ impl Node {
                     self.drain.forget(&id);
                     self.drain.write().await;
                 }
-                Err(e) => eprintln!("{}: not stopped, tried again: {e}", id.0),
+                Err(e) => {
+                    let wait = self.drain.not_stopped(&id, self.clock.now());
+                    eprintln!("{}", not_stopped(&id, wait, &e.to_string()));
+                }
             }
         }
     }
@@ -624,7 +642,18 @@ impl Node {
             .filter_map(|d| hash_of(d).ok())
             .collect();
         let ending = !self.drain.standing().is_empty();
+        let mut looks = 0;
         while !self.drain.keep(&wanted) {
+            looks += 1;
+            if looks > BEING_STOPPED {
+                let why = format!(
+                    "a container that this plan would keep is being stopped, and Docker on {} does not get that done. `docker ps` there \
+                     shows it, `docker rm -f` removes it; then plan again",
+                    self.me
+                );
+                not_started(&why, &BTreeSet::new());
+                return;
+            }
             tokio::time::sleep(self.poll).await;
         }
         if ending {
@@ -634,6 +663,7 @@ impl Node {
             node: self.clone(),
             given: a.deployments.clone(),
             done: Mutex::default(),
+            closed: Mutex::default(),
         });
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ApplyStep>();
         let forward = {
@@ -755,7 +785,22 @@ impl Node {
             .collect();
         // An old one that still runs does the work until the new one has taken over. So its declaration stays, and calls go to it.
         // One that is only left for its last calls does not count.
-        let now = self.host.list_managed().await.unwrap_or_default();
+        let now = self.host.list_managed().await;
+        // Docker can refuse to stop a container, and then it runs on. When nobody knows, a stop too many does no harm.
+        let closed = std::mem::take(&mut *lock(&switch.closed));
+        let mut left = false;
+        for (name, id, hash) in closed {
+            let there = |all: &Vec<ManagedContainer>| all.iter().any(|c| c.id == id);
+            if now.as_ref().map_or(true, there) {
+                let wait = self.drain.runs_on(&name, &id, hash, self.clock.now());
+                eprintln!("{}", not_stopped(&id, wait, "see the plan"));
+                left = true;
+            }
+        }
+        if left {
+            self.drain.write().await;
+        }
+        let now = now.unwrap_or_default();
         let runs = |d: &Deployment| {
             let hash = hash_of(d).ok();
             now.iter().any(|c| {
