@@ -1,5 +1,7 @@
 //! The node daemon: pairs with a control, dials out, heartbeats, reports hardware.
 
+#[cfg(test)]
+mod a_slow_disk;
 pub mod apply;
 mod drain;
 pub mod hardware;
@@ -10,6 +12,10 @@ pub mod routes;
 pub mod run;
 pub mod state;
 mod svc;
+
+// the helpers of the tests name this crate from outside
+#[cfg(test)]
+extern crate self as archaic_deploy_node;
 
 pub use apply::{DESIRED_FILE, Desired, Node, Refusal};
 pub use hardware::{OptionalGpus, hardware};

@@ -104,6 +104,8 @@ pub(crate) async fn write_apart(dir: &Path, name: &'static str, bytes: Vec<u8>) 
 
 /// Writes `dir/name` through a 0600 temp file and a rename, so it is never half written.
 pub fn write_private(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
+    #[cfg(test)]
+    crate::a_slow_disk::stand_still();
     let (tmp, dest) = (dir.join(format!("{name}.tmp")), dir.join(name));
     let err = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
     let _ = std::fs::remove_file(&tmp);
