@@ -8,7 +8,7 @@ use crate::{BindAddr, HostName, HostSpec, ModelId, Policy, Port, ServiceKind};
 
 #[derive(Debug, thiserror::Error)]
 pub enum FleetError {
-    #[error("hosts yaml: {0}")]
+    #[error("hosts yaml: {}", crate::without_value(.0))]
     Yaml(#[from] serde_yaml::Error),
     #[error("fleet name {0:?} is not a valid name")]
     BadFleetName(String),

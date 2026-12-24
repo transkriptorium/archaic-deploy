@@ -593,7 +593,10 @@ async fn start_dead(
         }
         .await;
         let state = match r {
-            Ok(()) => State::Starting,
+            Ok(()) => {
+                let _ = sink.send(step(it, &it.host, StepOutcome::Started));
+                State::Starting
+            }
             Err(e) => {
                 // another container of its name: another apply made it, and may be starting it this moment
                 let mut theirs = false;

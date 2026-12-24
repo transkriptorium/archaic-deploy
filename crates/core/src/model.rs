@@ -350,7 +350,7 @@ impl OurFact {
 impl OurFacts {
     pub fn from_yaml(yaml: &str) -> Result<Self, ModelError> {
         let all: Vec<OurFact> =
-            serde_yaml::from_str(yaml).map_err(|e| ModelError(e.to_string()))?;
+            serde_yaml::from_str(yaml).map_err(|e| ModelError(crate::without_value(&e)))?;
         let mut seen = BTreeSet::new();
         for f in &all {
             let who = format!("{} {}", f.source, f.name);

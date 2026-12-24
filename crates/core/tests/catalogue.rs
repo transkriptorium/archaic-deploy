@@ -116,3 +116,42 @@ fn a_later_layer_fills_what_an_earlier_one_left_empty() {
             .is_some()
     );
 }
+
+/// A key in the wrong place is not on the screen of whoever reads the error, nor in a log. Where it is and what belongs there is.
+#[test]
+fn an_error_does_not_say_what_stands_there() {
+    let image = format!("reg.test/x@sha256:{}", "a".repeat(64));
+    let service = |more: &str| format!("services:\n  pero: {{image: \"{image}\", {more}}}\n");
+    for (yaml, says) in [
+        (
+            service("env: \"hush, expected nothing\""),
+            "services pero: ",
+        ),
+        (service("env: hush"), "expected a map"),
+        (service("replicas: hush"), "expected u32"),
+        (service("replicas: -7"), "invalid value"),
+        ("services: hush".to_owned(), "invalid type"),
+        ("hush".to_owned(), "invalid type"),
+    ] {
+        let e = Catalogue::from_yaml(&yaml).unwrap_err().to_string();
+        assert!(
+            e.contains(says) && !e.contains("hush") && !e.contains("-7"),
+            "{e}"
+        );
+    }
+    // the names of fields stay: they are what one looks for
+    let e = Catalogue::from_yaml(&service("replica: 2")).unwrap_err();
+    assert!(e.to_string().contains("unknown field `replica`"), "{e}");
+    let e = archaic_deploy_core::FleetFile::from_yaml("fleet: f\nhosts: hush\n")
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("hosts yaml") && !e.contains("hush"), "{e}");
+    let e = archaic_deploy_core::DeploymentsFile::from_yaml("hosts: {}\ndeployments: hush\n")
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("invalid type") && !e.contains("hush"), "{e}");
+    let e = archaic_deploy_core::OurFacts::from_yaml("- hush\n")
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("invalid type") && !e.contains("hush"), "{e}");
+}

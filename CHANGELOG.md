@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.7.0
+
+A changed service no longer has a gap. **Update the control first, then the nodes**, as always; from 0.6.0 on each order works, but only both together do what is new.
+
+### Node
+
+- **Calls change over before the old container stops.** Until now a service that was in use was changed only with `force_leases`, and then there was a gap of 0.6 to 2.6 seconds. Now the new container gets the calls when it is ready, and the old one ends those it has, for `--drain-secs` (600) at most. docs/node.md, "A change without a gap", has the rest.
+- **No `force_leases` for that any more.** What counts are the calls that the old container still has, and not whether somebody holds a lease.
+- A change there and back does not start the first one again while it still ends its calls: it takes over again.
+- New in the heartbeat: `draining`, the old containers with the calls they still have. Only a control that says its version gets it, as an older one refuses a field that it does not know. The control says it from this version on, in every request.
+- For that short time two containers of a service hold memory. A plan that is made meanwhile sees it as memory in use.
+
+### Command line
+
+- **An `apply` exits 4, too, when something that it keeps is not ready**, and the last line names it. That was a 0, and a script did not see it. Whoever names the service with `--proceed-without` gets the 0.
+- To bring a dead container back counts as something done in the last line.
+- An error in a catalogue, a hosts file, a deployments file or our facts of models no longer says the value that it found: a key in the wrong place is not to be on a screen or in a log.
+
+### API
+
+- `ApplyOpts` has `handover` (`None`: as before), with the trait `Handover`; `Manager::take_over`; `without_value`; `Heartbeat` has `draining`, and `RunCfg` has `drain`. A dead container that is brought back has a step `Started`.
+
 ## 0.6.2
 
 Whether a model may be hosted for money. Nothing else has changed, and nothing on a node.

@@ -14,7 +14,7 @@ pub const PLACEHOLDER_REGISTRY: &str = "registry.example";
 
 #[derive(Debug, thiserror::Error)]
 pub enum CatalogueError {
-    #[error("catalogue yaml: {0}")]
+    #[error("catalogue yaml: {}", crate::without_value(.0))]
     Yaml(#[from] serde_yaml::Error),
     #[error("image {0} is not pinned by an @sha256:<64 hex> digest")]
     ImageNotPinned(String),
@@ -144,7 +144,7 @@ impl Catalogue {
                 );
                 let bad = |e: serde_yaml::Error| CatalogueError::Entry {
                     entry: entry.clone(),
-                    msg: e.to_string(),
+                    msg: crate::without_value(&e),
                 };
                 match section.as_str() {
                     Some("vllm") => {
