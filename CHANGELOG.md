@@ -11,6 +11,8 @@ A changed service no longer has a gap. **Update the control first, then the node
 - A change there and back does not start the first one again while it still ends its calls: it takes over again.
 - New in the heartbeat: `draining`, the old containers with the calls they still have. Only a control that says its version gets it, as an older one refuses a field that it does not know. The control says it from this version on, in every request.
 - **Repaired: a disk that stood still broke the node's tunnel.** The node flushed its files to disk on the threads that also serve the tunnel. When a flush took longer than some ten seconds, as on a disk that is being cleared or is full, calls were not answered, and after about 20 seconds without an answer to its pings the tunnel was closed: every call on that node failed until it had connected again. 0.6.0 to 0.6.2 have this fault. Now those flushes have threads of their own.
+- **Repaired: no call waits for a container that Docker holds.** At every call the node inspected each container on the machine, also those of others. Docker holds a container while it starts or removes it, and the inspect waits so long: as a rule a moment, on a slow disk half a minute, and then every call on that node was lost. It took no change of the service that was called. 0.6.0 to 0.6.2 have this fault. Now a call asks only for Docker's list of what runs for this fleet, which waits for no container. When Docker gives no list within ten seconds, the caller hears that Docker on this machine doesn't answer.
+- A paused container gets no calls: the answer is "not ready" at once. Until now they went to it and got none.
 - The end of a tunnel says which side ended it and why, in the node's log and in the error of a call. It said "connection error".
 - A node whose key the control does not take says in its log that it may have been unpaired, and what to do. It said only "connection error".
 - For that short time two containers of a service hold memory. A plan that is made meanwhile sees it as memory in use.
@@ -27,7 +29,7 @@ A changed service no longer has a gap. **Update the control first, then the node
 
 ### API
 
-- `ApplyOpts` has `handover` (`None`: as before), with the trait `Handover`; `Manager::take_over`; `without_value`; `Heartbeat` has `draining`, and `RunCfg` has `drain`. A dead container that is brought back has a step `Started`.
+- `ApplyOpts` has `handover` (`None`: as before), with the trait `Handover`; `Manager::take_over`; `without_value`; `Heartbeat` has `draining`, and `RunCfg` has `drain`. `ContainerRuntime` has `running(fleet)`, with a default that asks `list_managed`. A dead container that is brought back has a step `Started`.
 
 ## 0.6.2
 
