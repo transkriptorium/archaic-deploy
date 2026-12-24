@@ -125,7 +125,7 @@ async fn whoever_asks_for_what_runs_does_not_wait_for_what_docker_holds() {
 /// Docker itself is stuck and does not even give its list. Whoever has a call waiting hears that, before it stops waiting.
 #[tokio::test]
 async fn a_docker_that_does_not_answer_is_named() {
-    let app = Router::new().fallback(|| std::future::pending::<StatusCode>());
+    let app = Router::new().fallback(std::future::pending::<StatusCode>);
     let d = at(app).await;
     let (some, all) = tokio::join!(
         tokio::time::timeout(Duration::from_secs(20), d.running("ours")),
