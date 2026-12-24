@@ -53,6 +53,7 @@ pub(crate) async fn apply(c: Computed, probe: Probe, o: &Opts<'_>, out: &mut dyn
         check_fresh(&saved, plan)?;
     }
     let w = |e: std::io::Error| e.to_string();
+    crate::fleet::write_refused(plan, out).map_err(w)?;
     for m in &plan.warnings {
         writeln!(out, "warning: {m}").map_err(w)?;
     }
@@ -127,6 +128,10 @@ pub(crate) async fn apply(c: Computed, probe: Probe, o: &Opts<'_>, out: &mut dyn
     // what was seen running and not ready, last time it was heard of
     let mut loading = BTreeMap::new();
     let mut started = BTreeSet::new();
+    // whether anything was done at all
+    let mut done = false;
+    // what was left alone for a reason of its own, by the flag that lets it through
+    let mut flags = BTreeSet::new();
     // what stays and holds the stops up
     let mut kept = BTreeSet::new();
     let print = async {
@@ -141,7 +146,22 @@ pub(crate) async fn apply(c: Computed, probe: Probe, o: &Opts<'_>, out: &mut dyn
                 }
             }
             match &s.outcome {
+                StepOutcome::Stopped => done = true,
+                StepOutcome::Skipped(why) => {
+                    let flag = match why {
+                        Skip::NeedsAllowMoves => "--allow-moves".into(),
+                        Skip::HoldsLeases { .. } | Skip::LateLeases { .. } => {
+                            "--force-leases, or when it has no calls".into()
+                        }
+                        Skip::WouldInterrupt { .. } => format!("--stop-first {}", s.name),
+                        Skip::Refused { .. } => String::new(),
+                    };
+                    if !flag.is_empty() {
+                        flags.insert(format!("{} ({flag})", s.name));
+                    }
+                }
                 StepOutcome::Started => {
+                    done = true;
                     started.insert(s.name.clone());
                     loading.insert(s.name.clone(), s.host.clone());
                 }
@@ -164,7 +184,9 @@ pub(crate) async fn apply(c: Computed, probe: Probe, o: &Opts<'_>, out: &mut dyn
     // what was started has its own lines, and what was skipped is not where the plan would have it
     let ignore = |n: &DeploymentName| {
         let changes = |i: &PlanItem| !matches!(i.action, Action::Keep | Action::Delete);
-        started.contains(n) || plan.items.iter().any(|i| i.name == *n && changes(i))
+        started.contains(n)
+            || plan.waiting.iter().any(|w| w.name == *n)
+            || plan.items.iter().any(|i| i.name == *n && changes(i))
     };
     let now = standing(&c.d.file, &ignore, &c.hosts, &*asks).await;
     let mut say = |l: String| writeln!(out, "{l}").map_err(w);
@@ -206,6 +228,24 @@ pub(crate) async fn apply(c: Computed, probe: Probe, o: &Opts<'_>, out: &mut dyn
     let sum = r?;
     if !sum.ready {
         writeln!(out, "starts are not ready: nothing more was stopped").map_err(w)?;
+        return Ok(1);
     }
-    Ok(i32::from(sum.skipped || !sum.ready))
+    if !sum.skipped && plan.refused.is_empty() && plan.waiting.is_empty() {
+        return Ok(0);
+    }
+    // the last line: whether anything was done, and what lets the rest through
+    let mut last = match done {
+        true => "done, but for what was left alone".to_owned(),
+        false => "nothing was done".to_owned(),
+    };
+    let names: Vec<&str> = plan.refused.iter().map(|r| r.recipe.as_str()).collect();
+    if !names.is_empty() {
+        last += &format!("; refused: {}", names.join(", "));
+    }
+    last += &match flags.is_empty() {
+        false => format!("; can go on: {}", flags.into_iter().collect::<Vec<_>>().join(", ")),
+        true => "; to apply again changes nothing until the recipe or the catalogue is repaired, or the recipe is left out".to_owned(),
+    };
+    writeln!(out, "{last}").map_err(w)?;
+    Ok(4)
 }

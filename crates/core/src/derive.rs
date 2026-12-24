@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     Catalogue, DeploymentName, FleetFile, ImageRef, ModelId, Policy, PolicyKind, ServiceEntry,
@@ -109,6 +109,141 @@ pub fn deployment_name(
         _ => format!("{svc}{tail}"),
     };
     DeploymentName::try_new(name.as_str()).map_err(|_| DeriveError::NameTooLong(name))
+}
+
+/// A recipe that this catalogue cannot serve, and what it needs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Refused {
+    pub recipe: String,
+    pub why: String,
+    pub models: Vec<ModelId>,
+    pub services: Vec<String>,
+    /// What runs of that now. It is left as it is: nobody can say what this recipe would have of it.
+    #[serde(default)]
+    pub left_alone: Vec<DeploymentName>,
+}
+
+impl Refused {
+    /// `e` is why there is no plan at all, as no place was found. What stays because of `refused` may be what has the place.
+    pub fn beside(refused: &[Refused], e: String) -> String {
+        let all = refused
+            .iter()
+            .map(|r| format!("recipe {} is refused ({})", r.recipe, r.why));
+        match refused.is_empty() {
+            true => e,
+            false => format!(
+                "{e}. {}; what it needs, and whatever would be deleted, keeps its place until that is repaired or the recipe is left out",
+                all.collect::<Vec<_>>().join(", ")
+            ),
+        }
+    }
+
+    /// Whether `name` is a deployment of something that the recipe needs.
+    pub fn needs(&self, name: &DeploymentName) -> bool {
+        let n: &str = name.as_ref();
+        let Some(n) = n.rsplit_once('-').and_then(|(_, n)| n.parse().ok()) else {
+            return false;
+        };
+        let is = |s: &ServiceKind, m: Option<&ModelId>| {
+            deployment_name(s, m, n).is_ok_and(|of| of == *name)
+        };
+        self.models.iter().any(|m| is(&ServiceKind::Vllm, Some(m)))
+            || self
+                .services
+                .iter()
+                .any(|s| s.parse().is_ok_and(|s| is(&s, None)))
+    }
+}
+
+/// `derive`, where one recipe that the catalogue cannot serve does not stop the others: it is given back with the reason.
+///
+/// What else it needs still counts, as far as the catalogue has it: how much context, and whether it has to be up all the time. So
+/// what runs for it and for others too does not become less because of a mistake elsewhere. What it alone needs is wanted only when
+/// it runs already (`runs`): a refused recipe starts nothing. `Plan::refuse` then sees to it that nothing of it is changed.
+///
+/// An error is of the hosts file, or of recipes that do not go together.
+pub fn derive_each(
+    reqs: &[RecipeReqs],
+    cat: &Catalogue,
+    fleet: &FleetFile,
+    runs: &dyn Fn(&DeploymentName) -> bool,
+) -> Result<(Vec<Wanted>, Vec<Refused>), DeriveError> {
+    let (mut good, mut parts, mut refused) = (Vec::new(), Vec::new(), Vec::new());
+    for r in reqs {
+        let Err(e) = derive(std::slice::from_ref(r), cat, fleet) else {
+            good.push(r.clone());
+            continue;
+        };
+        let one = |models: BTreeMap<_, _>, services: BTreeMap<_, _>| RecipeReqs {
+            recipe: r.recipe.clone(),
+            models,
+            services,
+        };
+        let models = r
+            .models
+            .iter()
+            .map(|(k, m)| one([(k.clone(), m.clone())].into(), BTreeMap::new()));
+        let services = r
+            .services
+            .iter()
+            .map(|(k, s)| one(BTreeMap::new(), [(k.clone(), s.clone())].into()));
+        let served = |p: &RecipeReqs| derive(std::slice::from_ref(p), cat, fleet).is_ok();
+        parts.extend(models.chain(services).filter(served));
+        refused.push(Refused {
+            recipe: r.recipe.clone(),
+            why: e.to_string(),
+            models: r.models.values().map(|m| m.model.clone()).collect(),
+            services: r.services.keys().cloned().collect(),
+            left_alone: vec![],
+        });
+    }
+    let of_others: BTreeSet<_> = derive(&good, cat, fleet)?
+        .into_iter()
+        .map(|w| w.name)
+        .collect();
+    // a part that does not go together with the others must not take their plan away
+    for p in parts {
+        good.push(p);
+        if derive(&good, cat, fleet).is_err() {
+            good.pop();
+        }
+    }
+    let mut wanted = derive(&good, cat, fleet)?;
+    wanted.retain(|w| of_others.contains(&w.name) || runs(&w.name));
+    Ok((wanted, refused))
+}
+
+fn replica_of(s: &ServiceKind, name: &DeploymentName) -> bool {
+    let rest = name.as_ref().strip_prefix(s.as_str());
+    let number = rest.and_then(|r| r.strip_prefix('-'));
+    number.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Published functions stay until an administrator takes them away on purpose: no recipe has to need one, and a missing entry in
+/// the catalogue is no such purpose but a mistake. `told` is what the machines run or were told to run; one that sleeps has no
+/// container, so a control has to give what it told. Gives back those that the catalogue has, as the needs of a recipe, and those
+/// whose entry is missing: nobody can say what they are, so they stay as they are (`Plan::without_entry`).
+pub fn functions_told<'a>(
+    told: impl IntoIterator<Item = &'a DeploymentName>,
+    cat: &Catalogue,
+) -> (RecipeReqs, Vec<DeploymentName>) {
+    let mut stay = RecipeReqs {
+        recipe: "published functions".into(),
+        models: BTreeMap::new(),
+        services: BTreeMap::new(),
+    };
+    let mut missing = BTreeSet::new();
+    for name in told {
+        if let Some(s) = cat.function(name) {
+            let req = ServiceReq { concurrency: 1 };
+            stay.services.insert(s.to_string(), req);
+        } else if name.as_ref().starts_with("glue-")
+            && !cat.services.keys().any(|s| replica_of(s, name))
+        {
+            missing.insert(name.clone());
+        }
+    }
+    (stay, missing.into_iter().collect())
 }
 
 pub fn derive(

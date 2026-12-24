@@ -404,3 +404,111 @@ fn a_name_that_gets_too_long_is_an_error() {
     let e = deployment_name(&s, None, 10_000).unwrap_err();
     assert!(matches!(e, DeriveError::NameTooLong(_)), "{e}");
 }
+
+/// A recipe whose model nobody has put into the catalogue: the others are served, and what this one needs does not look unneeded.
+#[test]
+fn a_recipe_that_cannot_be_served_stops_no_other() {
+    let cat = real_catalogue();
+    let lost = RecipeReqs::from_json(
+        r#"{"recipe":"lost","models":{"vllm":{"model":"org/None.1"}},"services":{"layout":{"concurrency":1},"lines":{"concurrency":1}}}"#,
+    )
+    .unwrap();
+    let f = fleet("");
+    let (wanted, refused) = derive_each(&[lost.clone(), pero_req()], &cat, &f, &|_| false).unwrap();
+    assert!(wanted.iter().all(|w| w.service == ServiceKind::Pero) && !wanted.is_empty());
+    let [r] = &refused[..] else {
+        panic!("{refused:?}")
+    };
+    assert_eq!(r.recipe, "lost");
+    assert!(
+        r.why.contains("org/None.1 is not in the catalogue"),
+        "{}",
+        r.why
+    );
+    let needs = |n: &str| r.needs(&DeploymentName::try_new(n).unwrap());
+    for n in [
+        "vllm-org-none-1-0",
+        "vllm-org-none-1-7",
+        "layout-0",
+        "lines-3",
+    ] {
+        assert!(needs(n), "{n}");
+    }
+    for n in [
+        "vllm-org-none-0",
+        "vllm-org-none-1",
+        "layout",
+        "layout-x-0",
+        "pero-0",
+        "lines-00",
+    ] {
+        assert!(!needs(n), "{n}");
+    }
+    // what runs and only the refused one needs is wanted still; what does not run is not started for it
+    let runs = |n: &DeploymentName| n.as_ref() == "layout-0";
+    let (wanted, _) = derive_each(&[lost.clone(), pero_req()], &cat, &f, &runs).unwrap();
+    let names: Vec<&str> = wanted.iter().map(|w| w.name.as_ref()).collect();
+    assert!(names.contains(&"layout-0"), "{names:?}");
+    assert!(!names.iter().any(|n| n.starts_with("lines")), "{names:?}");
+    // the hosts file is not one recipe's fault
+    let bad = fleet("pins:\n  - {service: perro, host: gpu1}\n");
+    assert!(derive_each(&[pero_req()], &cat, &bad, &|_| false).is_err());
+    // with all of them good it says what `derive` says
+    let (w, none) = derive_each(&[pero_req()], &cat, &f, &|_| false).unwrap();
+    assert_eq!(
+        (w, none),
+        (derive(&[pero_req()], &cat, &f).unwrap(), vec![])
+    );
+}
+
+/// `main` serves live and is refused for a service that is missing; `small` wants less of the same model. What `main` needs of it still
+/// counts, or the model would get a small context and could fall asleep because of a mistake that has nothing to do with it.
+#[test]
+fn a_refused_recipe_still_says_how_much_it_needs() {
+    let cat = real_catalogue();
+    let model = cat.vllm.keys().next().unwrap().clone();
+    let recipe = |name: &str, context: u64, services: serde_json::Value| {
+        let r = serde_json::json!({"recipe": name, "services": services,
+            "models": {"vllm": {"model": model, "min_context": context}}});
+        RecipeReqs::from_json(&r.to_string()).unwrap()
+    };
+    let main = recipe(
+        "main",
+        32768,
+        serde_json::json!({"nowhere": {"concurrency": 1}}),
+    );
+    let small = recipe("small", 2048, serde_json::json!({}));
+    let f = fleet("live_recipes: [main]\n");
+    let (wanted, refused) = derive_each(&[main, small], &cat, &f, &|_| false).unwrap();
+    assert_eq!(refused.len(), 1);
+    assert!(!wanted.is_empty());
+    for w in &wanted {
+        assert_eq!(w.min_context, Some(32768));
+        assert_eq!(w.policy.kind, PolicyKind::AlwaysOn);
+    }
+}
+
+/// Two model ids that give one name: alone the refused recipe's part is fine, beside the others it is not. They keep their plan.
+#[test]
+fn a_part_of_a_refused_recipe_that_does_not_go_with_the_others_is_left_out() {
+    let entry = format!(
+        "{{image: \"reg.test/v@{D}\", default_max_model_len: 4096, fractions: [{{min_card_mib: 0, fraction: 0.4}}]}}"
+    );
+    let cat =
+        Catalogue::from_yaml(&format!("vllm:\n  org/a.1: {entry}\n  org/a-1: {entry}\n")).unwrap();
+    let ask = |recipe: &str, model: &str, more: &str| {
+        let r = format!(
+            r#"{{"recipe":"{recipe}","models":{{"vllm":{{"model":"{model}"}}}},"services":{{{more}}}}}"#
+        );
+        RecipeReqs::from_json(&r).unwrap()
+    };
+    let good = ask("good", "org/a.1", "");
+    let lost = ask("lost", "org/a-1", r#""nowhere":{"concurrency":1}"#);
+    let (wanted, refused) = derive_each(&[good, lost], &cat, &fleet(""), &|_| true).unwrap();
+    assert_eq!(refused.len(), 1);
+    let models: Vec<_> = wanted
+        .iter()
+        .map(|w| w.model.as_ref().unwrap().to_string())
+        .collect();
+    assert_eq!(models, ["org/a.1"]);
+}

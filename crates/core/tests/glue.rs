@@ -607,3 +607,135 @@ fn the_defaults_agree() {
         s.max_memory_mib
     );
 }
+
+/// No recipe needs it, and it stays: `functions_told` makes its need out of what the machines were told.
+#[test]
+fn a_function_that_was_told_stays() {
+    let c = Catalogue::from_yaml(include_str!("fixtures/glue-entry.yaml")).unwrap();
+    let service = c.services.keys().next().unwrap().to_string();
+    let name = |n: String| DeploymentName::try_new(n).unwrap();
+    let told = [
+        name(format!("{service}-0")),
+        name("pero-0".into()),
+        name("glue-gone-1-0-0-0".into()),
+        name(format!("{service}-1")),
+    ];
+    let (stay, missing) = functions_told(&told, &c);
+    assert_eq!(stay.services.keys().collect::<Vec<_>>(), [&service]);
+    // without its entry nobody can say what it is; a second one of a service that is there is no such case
+    assert_eq!(missing, [told[2].clone()]);
+    assert_eq!(c.function(&told[0]).unwrap().to_string(), service);
+    assert!(c.function(&told[1]).is_none());
+}
+
+/// In a plan of a machine on which it runs, and that no recipe asks for it.
+#[test]
+fn a_plan_keeps_a_function_that_runs() {
+    let c = Catalogue::from_yaml(
+        &include_str!("fixtures/glue-entry.yaml").replace("registry.example", "reg.test"),
+    )
+    .unwrap();
+    let service = c.services.keys().next().unwrap().to_string();
+    let f = FleetFile::from_yaml(
+        "fleet: f\nhosts:\n  n1:\n    kind: node\n    gpus: []\n    bind: 127.0.0.1\n    ports: {from: 8300, to: 8310}\n    mount_roots: []\n",
+    )
+    .unwrap();
+    let need = RecipeReqs {
+        recipe: "r".into(),
+        models: Default::default(),
+        services: [(service.clone(), ServiceReq { concurrency: 1 })].into(),
+    };
+    let (_, placed, ..) = derive_placed_each(&[need], &c, &f, &[]).unwrap();
+    let d = &placed.deployments[0];
+    let s = container_spec(d, Some("f")).unwrap();
+    let live = Live {
+        host: d.placement.host.clone(),
+        id: ContainerId("c".into()),
+        deployment: d.name.clone(),
+        name: s.name.clone(),
+        state: ContainerState::Running,
+        spec_hash: s.labels.get(LABEL_SPEC_HASH).cloned(),
+        fleet: Some("f".into()),
+        image: s.image.clone(),
+        port: Some(d.placement.port.into_inner()),
+    };
+    let (_, placed, refused, missing) =
+        derive_placed_each(&[], &c, &f, std::slice::from_ref(&live)).unwrap();
+    assert!(refused.is_empty() && missing.is_empty());
+    let plan = make_plan(
+        "f",
+        &placed,
+        std::slice::from_ref(&live),
+        None,
+        &Default::default(),
+    )
+    .unwrap();
+    let of: Vec<_> = plan
+        .items
+        .iter()
+        .map(|i| (i.name.to_string(), i.action))
+        .collect();
+    assert_eq!(of, [(format!("{service}-0"), Action::Keep)]);
+    // somebody empties the catalogue: that is no order to take it away
+    let empty = Catalogue::from_yaml("{}").unwrap();
+    let (_, placed, refused, missing) =
+        derive_placed_each(&[], &empty, &f, std::slice::from_ref(&live)).unwrap();
+    assert!(placed.deployments.is_empty() && refused.is_empty());
+    let mut plan = make_plan(
+        "f",
+        &placed,
+        std::slice::from_ref(&live),
+        None,
+        &Default::default(),
+    )
+    .unwrap();
+    assert_eq!(plan.items[0].action, Action::Delete);
+    plan.without_entry(missing);
+    assert!(plan.items.is_empty(), "{:?}", plan.items);
+    assert_eq!(plan.without_entry, std::slice::from_ref(&live.deployment));
+    // of another fleet it is nobody's here
+    let theirs = Live {
+        fleet: Some("g".into()),
+        ..live
+    };
+    let (_, placed, ..) = derive_placed_each(&[], &c, &f, &[theirs]).unwrap();
+    assert!(placed.deployments.is_empty());
+}
+
+/// There is no plan at all as no port is free, and what a refused recipe needs has one: whoever reads the error must know of it.
+#[test]
+fn no_place_beside_a_refused_recipe_names_it() {
+    let c = Catalogue::from_yaml(
+        &include_str!("fixtures/glue-entry.yaml").replace("registry.example", "reg.test"),
+    )
+    .unwrap();
+    let service = c.services.keys().next().unwrap().to_string();
+    let f = FleetFile::from_yaml(
+        "fleet: f\nhosts:\n  n1:\n    kind: node\n    gpus: []\n    bind: 127.0.0.1\n    ports: {from: 8300, to: 8300}\n    mount_roots: []\n",
+    )
+    .unwrap();
+    let need = |recipe: &str, service: &str| RecipeReqs {
+        recipe: recipe.into(),
+        models: Default::default(),
+        services: [(service.to_owned(), ServiceReq { concurrency: 1 })].into(),
+    };
+    let live = Live {
+        host: HostName::try_new("n1").unwrap(),
+        id: ContainerId("c".into()),
+        deployment: DeploymentName::try_new("nowhere-0").unwrap(),
+        name: "archaic-deploy-nowhere-0".into(),
+        state: ContainerState::Running,
+        spec_hash: Some("x".into()),
+        fleet: Some("f".into()),
+        image: "reg.test/x:1".into(),
+        port: Some(8300),
+    };
+    let reqs = [need("lost", "nowhere"), need("r", &service)];
+    let e = derive_placed_each(&reqs, &c, &f, std::slice::from_ref(&live)).unwrap_err();
+    assert!(
+        e.contains("no free port") && e.contains("recipe lost is refused"),
+        "{e}"
+    );
+    let e = derive_placed_each(&reqs[1..], &c, &f, &[live]).unwrap_err();
+    assert!(e.contains("no free port") && !e.contains("refused"), "{e}");
+}

@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use serde::Deserialize;
 
 use crate::{
-    Closed, DEPLOYMENT_PLACEHOLDER, GlueFunction, GpuFraction, ImageRef, MaxModelLen, ModelId,
-    Mount, ServiceKind, check_function,
+    Closed, DEPLOYMENT_PLACEHOLDER, DeploymentName, GlueFunction, GpuFraction, ImageRef,
+    MaxModelLen, ModelId, Mount, ServiceKind, check_function,
 };
 
 /// The registry host the public catalogue carries; a private overlay sets the real one.
@@ -188,6 +188,14 @@ impl Catalogue {
             })?;
         }
         Ok(cat)
+    }
+
+    /// The published function that a deployment of this name is.
+    pub fn function(&self, name: &DeploymentName) -> Option<&ServiceKind> {
+        let service = name.as_ref().strip_suffix("-0")?;
+        let mut all = self.services.iter();
+        let f = all.find(|(s, e)| s.as_str() == service && e.function.is_some());
+        f.map(|(s, _)| s)
     }
 
     /// True when the image is not real yet: its digest is all zeros (not published) or it sits under the public placeholder registry

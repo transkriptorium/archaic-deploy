@@ -415,3 +415,178 @@ fn a_plan_says_what_an_old_node_and_the_operator_do() {
     let mut pl = plan(&p, &live_of(&p, Some(F)));
     assert!(!pl.stop_first(&name));
 }
+
+#[test]
+fn what_a_refused_recipe_needs_is_not_taken_for_unneeded() {
+    let p = placed("v/v:1", 8300, "0.4");
+    let mut live = live_of(&p, Some(F));
+    let mut more = |name: &str, id: &str| {
+        let mut l = live[0].clone();
+        l.id = ContainerId(id.into());
+        l.deployment = DeploymentName::try_new(name).unwrap();
+        l.port = Some(8350);
+        live.push(l);
+    };
+    more("layout-0", "c-layout");
+    more("other-0", "c-other");
+    let own = p.deployments[0].name.to_string();
+    more(&own, "c-before");
+    let refused = || Refused {
+        recipe: "lost".into(),
+        why: "no".into(),
+        models: vec![ModelId::try_new("org/a").unwrap()],
+        services: vec!["layout".into()],
+        left_alone: vec![],
+    };
+    let mut pl = plan(&p, &live);
+    pl.refuse(vec![refused()], &p, &live, &BTreeMap::new());
+    let of: Vec<_> = pl
+        .items
+        .iter()
+        .map(|i| (i.name.to_string(), i.action))
+        .collect();
+    // what another recipe needs too is planned as ever, and so is an old container of it
+    let want = [
+        ("other-0".to_owned(), Action::Delete),
+        (own.clone(), Action::Keep),
+        (own, Action::Delete),
+    ];
+    assert_eq!(of, want);
+    // whoever reads the plan sees why it still runs
+    for i in pl.items.iter().filter(|i| i.action == Action::Delete) {
+        assert!(
+            i.reason
+                .ends_with("stays as long as a recipe is refused (lost)"),
+            "{i:?}"
+        );
+    }
+    let left: Vec<_> = pl.refused[0]
+        .left_alone
+        .iter()
+        .map(|n| n.to_string())
+        .collect();
+    assert_eq!(left, ["layout-0", "vllm-org-a-0"]);
+    // it stands before everything else, and a plan without it is written as before
+    let v = serde_json::to_string(&pl).unwrap();
+    assert!(v.find("refused").unwrap() < v.find("items").unwrap());
+    assert!(
+        !serde_json::to_string(&plan(&p, &live))
+            .unwrap()
+            .contains("refused")
+    );
+    assert!(check_fresh(&pl, &plan(&p, &live)).is_err());
+}
+
+/// What would be deleted stays, so its place is not free: whoever needs it is not even tried.
+#[test]
+fn a_new_one_waits_for_the_place_of_what_stays_for_a_refused_recipe() {
+    let refused = || {
+        vec![Refused {
+            recipe: "lost".into(),
+            why: "no".into(),
+            models: vec![],
+            services: vec!["layout".into()],
+            left_alone: vec![],
+        }]
+    };
+    // a card of 1000 MiB; the new one needs 401, rounded up
+    let p = placed("v/v:1", 8300, "0.4");
+    let mut old = live_of(&p, Some(F)).remove(0);
+    old.port = Some(8301);
+    let gpu1 = (HostName::try_new("gpu1").unwrap(), 0);
+    let ask = |name: &str, port: u16, used: u64, refused: Vec<Refused>| {
+        let mut l = old.clone();
+        l.deployment = DeploymentName::try_new(name).unwrap();
+        l.port = Some(port);
+        let outside = BTreeMap::from([(gpu1.clone(), used)]);
+        let mut pl = make_plan(F, &p, std::slice::from_ref(&l), None, &outside).unwrap();
+        pl.refuse(refused, &p, &[l], &outside);
+        pl
+    };
+    let starts = |pl: &Plan| pl.items.iter().any(|i| i.action == Action::Create);
+    // the one that would go, and the one that the refused recipe needs
+    for name in ["stray-0", "layout-0"] {
+        let pl = ask(name, 8301, 700, refused());
+        assert!(!starts(&pl), "{name}");
+        let [w] = &pl.waiting[..] else {
+            panic!("{name}: {:?}", pl.waiting)
+        };
+        assert_eq!(w.name, p.deployments[0].name);
+        let why = format!(
+            "needs 401 MiB on gpu1 gpu0, where 300 MiB are free while {name} stays because of a refused recipe (lost)"
+        );
+        assert_eq!(w.why, why);
+        // just enough
+        let pl = ask(name, 8301, 599, refused());
+        assert!(
+            starts(&pl) && pl.waiting.is_empty(),
+            "{name}: {:?}",
+            pl.waiting
+        );
+        // its port
+        let port = p.deployments[0].placement.port.into_inner();
+        let pl = ask(name, port, 0, refused());
+        let why = &pl.waiting[0].why;
+        let port = format!("needs port {port} of gpu1, which {name} has");
+        assert!(!starts(&pl) && why.contains(&port), "{why}");
+    }
+    // without a refused recipe it is as ever: tried, as the other one goes afterwards
+    let pl = ask("stray-0", 8301, 700, vec![]);
+    assert!(starts(&pl) && pl.waiting.is_empty());
+}
+
+/// Another recipe wants the same service otherwise. It runs for the refused one too, so it is not touched: the change waits, and so
+/// does whoever needs the place that it would leave.
+#[test]
+fn a_change_of_what_a_refused_recipe_needs_waits() {
+    let p = placed("v/v:2", 8300, "0.4");
+    let old = placed("v/v:1", 8300, "0.4");
+    let name = p.deployments[0].name.clone();
+    let refused = || {
+        vec![Refused {
+            recipe: "lost".into(),
+            why: "no".into(),
+            models: vec![ModelId::try_new("org/a").unwrap()],
+            services: vec![],
+            left_alone: vec![],
+        }]
+    };
+    let live = live_of(&old, Some(F));
+    let ask = |p: &Placed, live: &[Live]| {
+        let mut pl = plan(p, live);
+        pl.refuse(refused(), p, live, &BTreeMap::new());
+        pl
+    };
+    assert_eq!(plan(&p, &live).items[0].action, Action::Update);
+    let pl = ask(&p, &live);
+    assert!(pl.items.is_empty(), "{:?}", pl.items);
+    assert_eq!(pl.refused[0].left_alone, std::slice::from_ref(&name));
+    let [w] = &pl.waiting[..] else {
+        panic!("{:?}", pl.waiting)
+    };
+    assert_eq!(w.name, name);
+    assert_eq!(
+        w.why,
+        "is to be changed (spec differs), and stays as it runs as long as recipe lost, which needs it, is refused"
+    );
+    // unchanged it is kept, and named all the same
+    let pl = ask(&old, &live);
+    assert_eq!(pl.items[0].action, Action::Keep);
+    assert_eq!(pl.refused[0].left_alone, std::slice::from_ref(&name));
+    assert!(pl.waiting.is_empty());
+    // one that is dead does no work for anybody: it is replaced
+    let mut dead = live.clone();
+    dead[0].state = ContainerState::Exited { code: 1 };
+    let pl = ask(&p, &dead);
+    assert!(pl.waiting.is_empty() && pl.items.iter().any(|i| i.action != Action::Keep));
+    // it would move away, and a new one is to have its port
+    let mut moved = placed("v/v:1", 8301, "0.4");
+    let mut new = moved.deployments[0].clone();
+    new.name = DeploymentName::try_new("vllm-org-b-0").unwrap();
+    new.placement.port = old.deployments[0].placement.port;
+    moved.deployments.push(new.clone());
+    let pl = ask(&moved, &live);
+    assert!(pl.items.is_empty(), "{:?}", pl.items);
+    let why = &pl.waiting.iter().find(|w| w.name == new.name).unwrap().why;
+    assert!(why.contains(&format!("which {name} has")), "{why}");
+}

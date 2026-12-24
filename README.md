@@ -42,7 +42,7 @@ Version 0.3.1. Licence: PolyForm Noncommercial 1.0.0, see [Licence](#licence).
    http://10.0.0.5:8300/
    ```
 
-Other commands: `ls` (one row per deployment), `status <name>` (JSON), `stop <name>`, `logs <name> [--tail N]`, `url <name> [--wait-secs N]`. Errors go to stderr as `error: ...`, results to stdout, so `$(archaic-deploy need ...)` is safe. Exit codes: 0 ok, 1 error or not ready, 2 usage.
+Other commands: `ls` (one row per deployment), `status <name>` (JSON), `stop <name>`, `logs <name> [--tail N]`, `url <name> [--wait-secs N]`. Errors go to stderr as `error: ...`, results to stdout, so `$(archaic-deploy need ...)` is safe. Exit codes: 0 ok, 1 error or not ready, 2 usage; `plan` and `apply` have [3 and 4 too](docs/deploy-from-recipes.md#commands).
 
 A one-shot `archaic-deploy up` starts containers and exits; it does not keep watching them. To have deployments restarted, idle ones stopped and `need` served over HTTP, run `archaic-deploy-server` and point the CLI at it with `--server`.
 

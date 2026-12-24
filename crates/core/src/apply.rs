@@ -13,9 +13,9 @@ use serde::{Deserialize, Serialize};
 use crate::{
     Action, Catalogue, ContainerState, Deployment, DeploymentName, DeploymentsFile, Expect,
     FleetFile, GpuInfo, Host, HostName, Interrupts, Live, Manager, Placed, Plan, PlanItem,
-    PolicyKind, Probe, Readiness, RecipeReqs, State, Status, SystemClock, Timing, Wanted,
-    check_fit, container_spec, current_from_live, derive, evaluate, own_container, place_beside,
-    requested_mib,
+    PolicyKind, Probe, Readiness, RecipeReqs, Refused, State, Status, SystemClock, Timing, Wanted,
+    check_fit, container_spec, current_from_live, derive, derive_each, evaluate, functions_told,
+    own_container, place_beside, requested_mib,
 };
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -45,6 +45,10 @@ pub enum Skip {
     WouldInterrupt {
         why: Interrupts,
     },
+    /// It would be deleted, and stays while a recipe is refused.
+    Refused {
+        recipes: Vec<String>,
+    },
     /// Leases appeared while the replacements were starting, so the old container stays.
     LateLeases {
         n: u32,
@@ -62,6 +66,13 @@ impl std::fmt::Display for Skip {
                 write!(
                     f,
                     "would be down until the new one is ready ({why}), needs --stop-first <name>"
+                )
+            }
+            Self::Refused { recipes } => {
+                write!(
+                    f,
+                    "stays as long as a recipe is refused ({})",
+                    recipes.join(", ")
                 )
             }
             Self::LateLeases { n } => write!(f, "{n} lease(s) appeared"),
@@ -206,6 +217,11 @@ pub fn check_fresh(saved: &Plan, now: &Plan) -> R<()> {
     if bare(saved) != bare(now) {
         return Err("plan is stale: the planned items differ".into());
     }
+    if (&saved.refused, &saved.waiting, &saved.without_entry)
+        != (&now.refused, &now.waiting, &now.without_entry)
+    {
+        return Err("plan is stale: other recipes are refused, or for another reason".into());
+    }
     Ok(())
 }
 
@@ -224,6 +240,31 @@ pub fn derive_placed(
         &current_from_live(&wanted, fleet, live),
         live,
     )
+}
+
+/// `derive_placed`, where a recipe that the catalogue cannot serve does not stop the others (see `derive_each`), and with the
+/// functions that run (see `functions_told`). Gives the refused ones, and the functions whose entry is missing.
+///
+/// Only for whoever knows no more than what runs, as the command line. A function that sleeps has no container and is not seen here:
+/// a control, which knows what it told its nodes, calls `functions_told` with that and `derive_each` itself.
+#[allow(clippy::type_complexity)]
+pub fn derive_placed_each(
+    reqs: &[RecipeReqs],
+    cat: &Catalogue,
+    fleet: &FleetFile,
+    live: &[Live],
+) -> R<(DeploymentsFile, Placed, Vec<Refused>, Vec<DeploymentName>)> {
+    let ours = || live.iter().filter(|l| l.is_ours(&fleet.fleet));
+    let (stay, missing) = functions_told(ours().map(|l| &l.deployment), cat);
+    let reqs: Vec<_> = reqs.iter().cloned().chain([stay]).collect();
+    let runs = |n: &DeploymentName| {
+        ours().any(|l| l.deployment == *n && l.state == ContainerState::Running)
+    };
+    let (wanted, refused) = derive_each(&reqs, cat, fleet, &runs).map_err(|e| e.to_string())?;
+    let current = current_from_live(&wanted, fleet, live);
+    let (file, placed) =
+        place_checked(&wanted, fleet, &current, live).map_err(|e| Refused::beside(&refused, e))?;
+    Ok((file, placed, refused, missing))
 }
 
 /// `place` (keeping `current` where it still fits), then the per-card fit and file checks
@@ -646,7 +687,8 @@ pub async fn apply_items(
     };
     let fleet = plan.fleet.as_str();
     let deadline = tokio::time::Instant::now() + o.wait;
-    let changing = |i: &&PlanItem| !matches!(i.action, Action::Keep | Action::Create);
+    let waits = |i: &PlanItem| i.action == Action::Delete && !plan.refused.is_empty();
+    let changing = |i: &&PlanItem| !matches!(i.action, Action::Keep | Action::Create) && !waits(i);
     let unknown: Vec<String> = plan
         .items
         .iter()
@@ -664,7 +706,10 @@ pub async fn apply_items(
     let mut left_alone = Vec::new();
     let (mut starts, mut deletes): (Vec<&PlanItem>, Vec<&PlanItem>) = (vec![], vec![]);
     for it in plan.items.iter().filter(|i| i.action != Action::Keep) {
-        let why = if matches!(it.action, Action::Move | Action::Adopt) && !o.allow_moves {
+        let why = if it.action == Action::Delete && !plan.refused.is_empty() {
+            let recipes = plan.refused.iter().map(|r| r.recipe.clone()).collect();
+            Some(Skip::Refused { recipes })
+        } else if matches!(it.action, Action::Move | Action::Adopt) && !o.allow_moves {
             Some(Skip::NeedsAllowMoves)
         } else if !matches!(it.action, Action::Create)
             && it.leases.unwrap_or(0) > 0

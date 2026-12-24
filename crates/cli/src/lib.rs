@@ -431,8 +431,10 @@ async fn compute(
     };
     let fleet_id = d.fleet.fleet.to_string();
     let outside = live::read_outside_use(&hosts, &d.placed, &live, &fleet_id).await?;
-    let plan = make_plan(&fleet_id, &d.placed, &live, leases.as_ref(), &outside)
+    let mut plan = make_plan(&fleet_id, &d.placed, &live, leases.as_ref(), &outside)
         .map_err(|e| e.to_string())?;
+    plan.without_entry(d.missing.clone());
+    plan.refuse(d.refused.clone(), &d.placed, &live, &outside);
     let managed = leases.iter().flat_map(|m| m.keys().cloned()).collect();
     Ok(Computed {
         d,
@@ -473,6 +475,10 @@ async fn exec(cli: &Cli, hosts: Hosts, probe: Probe, out: &mut dyn Write) -> R<i
                 false => vec![],
             };
             let d = fleet::derive_all(recipes, hosts_file, catalogue, engine, &there)?;
+            // a file has no place to say that something is missing in it
+            if let Some(r) = d.refused.first() {
+                return Err(format!("recipe {}: {}", r.recipe, r.why));
+            }
             let yaml = serde_yaml::to_string(&d.file).map_err(|e| e.to_string())?;
             if !live {
                 write!(out, "{NOT_LOOKED}").map_err(w)?;
@@ -499,7 +505,11 @@ async fn exec(cli: &Cli, hosts: Hosts, probe: Probe, out: &mut dyn Write) -> R<i
             } else {
                 fleet::write_plan(&plan, out).map_err(w)?;
             }
-            return Ok(if plan.has_changes() { 3 } else { 0 });
+            return Ok(match (plan.refused.is_empty(), plan.has_changes()) {
+                (false, _) => 4,
+                (true, true) => 3,
+                (true, false) => 0,
+            });
         }
         Cmd::Apply {
             recipes,
@@ -655,7 +665,7 @@ async fn exec(cli: &Cli, hosts: Hosts, probe: Probe, out: &mut dyn Write) -> R<i
     Ok(0)
 }
 
-/// Exit codes: 0 ok, 1 error, 2 usage, 3 changes pending (`plan`).
+/// Exit codes: 0 ok, 1 error or failed, 2 usage, 3 changes pending (`plan`), 4 done, but something was refused, skipped or waits.
 pub async fn run(args: Vec<String>, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     run_with(args, None, out, err).await
 }
