@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     Catalogue, DeploymentName, FleetFile, ImageRef, ModelId, Policy, PolicyKind, ServiceEntry,
@@ -109,6 +109,85 @@ pub fn deployment_name(
         _ => format!("{svc}{tail}"),
     };
     DeploymentName::try_new(name.as_str()).map_err(|_| DeriveError::NameTooLong(name))
+}
+
+/// A recipe that this catalogue cannot serve, and what it needs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Refused {
+    pub recipe: String,
+    pub why: String,
+    pub models: Vec<ModelId>,
+    pub services: Vec<String>,
+    /// What runs of that now. It is left as it is: nobody can say what this recipe would have of it.
+    #[serde(default)]
+    pub left_alone: Vec<DeploymentName>,
+}
+
+impl Refused {
+    /// Whether `name` is a deployment of something that the recipe needs.
+    pub fn needs(&self, name: &DeploymentName) -> bool {
+        let n: &str = name.as_ref();
+        let Some(n) = n.rsplit_once('-').and_then(|(_, n)| n.parse().ok()) else {
+            return false;
+        };
+        let is = |s: &ServiceKind, m: Option<&ModelId>| {
+            deployment_name(s, m, n).is_ok_and(|of| of == *name)
+        };
+        self.models.iter().any(|m| is(&ServiceKind::Vllm, Some(m)))
+            || self
+                .services
+                .iter()
+                .any(|s| s.parse().is_ok_and(|s| is(&s, None)))
+    }
+}
+
+/// `derive`, where one recipe that the catalogue cannot serve does not stop the others: it is given back with the reason. What it
+/// needs may be running, so whoever makes a plan of this must not take it for unneeded: `Plan::refuse`. An error is of the hosts
+/// file, or of recipes that do not go together.
+pub fn derive_each(
+    reqs: &[RecipeReqs],
+    cat: &Catalogue,
+    fleet: &FleetFile,
+) -> Result<(Vec<Wanted>, Vec<Refused>), DeriveError> {
+    derive(&[], cat, fleet)?;
+    let (mut good, mut refused) = (Vec::new(), Vec::new());
+    for r in reqs {
+        match derive(std::slice::from_ref(r), cat, fleet) {
+            Ok(_) => good.push(r.clone()),
+            Err(e) => refused.push(Refused {
+                recipe: r.recipe.clone(),
+                why: e.to_string(),
+                models: r.models.values().map(|m| m.model.clone()).collect(),
+                services: r.services.keys().cloned().collect(),
+                left_alone: vec![],
+            }),
+        }
+    }
+    Ok((derive(&good, cat, fleet)?, refused))
+}
+
+/// Published functions stay until an administrator takes them away: no recipe has to need one. `told` is what the machines run or
+/// were told to run. Gives them back as the needs of a recipe, and those that the catalogue no longer has.
+pub fn functions_told<'a>(
+    told: impl IntoIterator<Item = &'a DeploymentName>,
+    cat: &Catalogue,
+) -> (RecipeReqs, Vec<DeploymentName>) {
+    let mut stay = RecipeReqs {
+        recipe: "published functions".into(),
+        models: BTreeMap::new(),
+        services: BTreeMap::new(),
+    };
+    let mut forgotten = BTreeSet::new();
+    for name in told {
+        let n: &str = name.as_ref();
+        if let Some(s) = cat.function(name) {
+            let req = ServiceReq { concurrency: 1 };
+            stay.services.insert(s.to_string(), req);
+        } else if n.starts_with("glue-") && !cat.services.keys().any(|s| n == format!("{s}-0")) {
+            forgotten.insert(name.clone());
+        }
+    }
+    (stay, forgotten.into_iter().collect())
 }
 
 pub fn derive(

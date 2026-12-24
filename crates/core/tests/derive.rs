@@ -404,3 +404,53 @@ fn a_name_that_gets_too_long_is_an_error() {
     let e = deployment_name(&s, None, 10_000).unwrap_err();
     assert!(matches!(e, DeriveError::NameTooLong(_)), "{e}");
 }
+
+/// A recipe whose model nobody has put into the catalogue: the others are served, and what this one needs does not look unneeded.
+#[test]
+fn a_recipe_that_cannot_be_served_stops_no_other() {
+    let cat = real_catalogue();
+    let lost = RecipeReqs::from_json(
+        r#"{"recipe":"lost","models":{"vllm":{"model":"org/None.1"}},"services":{"layout":{"concurrency":1},"lines":{"concurrency":1}}}"#,
+    )
+    .unwrap();
+    let f = fleet("");
+    let (wanted, refused) = derive_each(&[lost.clone(), pero_req()], &cat, &f).unwrap();
+    assert!(wanted.iter().all(|w| w.service == ServiceKind::Pero) && !wanted.is_empty());
+    let [r] = &refused[..] else {
+        panic!("{refused:?}")
+    };
+    assert_eq!(r.recipe, "lost");
+    assert!(
+        r.why.contains("org/None.1 is not in the catalogue"),
+        "{}",
+        r.why
+    );
+    let needs = |n: &str| r.needs(&DeploymentName::try_new(n).unwrap());
+    for n in [
+        "vllm-org-none-1-0",
+        "vllm-org-none-1-7",
+        "layout-0",
+        "lines-3",
+    ] {
+        assert!(needs(n), "{n}");
+    }
+    for n in [
+        "vllm-org-none-0",
+        "vllm-org-none-1",
+        "layout",
+        "layout-x-0",
+        "pero-0",
+        "lines-00",
+    ] {
+        assert!(!needs(n), "{n}");
+    }
+    // the hosts file is not one recipe's fault
+    let bad = fleet("pins:\n  - {service: perro, host: gpu1}\n");
+    assert!(derive_each(&[pero_req()], &cat, &bad).is_err());
+    // with all of them good it says what `derive` says
+    let (w, none) = derive_each(&[pero_req()], &cat, &f).unwrap();
+    assert_eq!(
+        (w, none),
+        (derive(&[pero_req()], &cat, &f).unwrap(), vec![])
+    );
+}

@@ -22,6 +22,8 @@ struct Inner {
     stall_stop: bool,
     stall_start: bool,
     started: Vec<ContainerSpec>,
+    /// `list_managed` answers what it would have said the last time.
+    late: Option<Vec<ManagedContainer>>,
 }
 
 #[derive(Default, Clone)]
@@ -46,6 +48,11 @@ impl FakeHost {
     pub fn stall(&self, stop: bool, start: bool) {
         let mut g = self.0.lock().unwrap();
         (g.stall_stop, g.stall_start) = (stop, start);
+    }
+    /// From now on each list is one question old, as when much happens between a question and its answer.
+    pub fn answer_late(&self) {
+        let mut g = self.0.lock().unwrap();
+        g.late = Some(g.containers.clone());
     }
     pub fn calls(&self) -> Vec<String> {
         self.0.lock().unwrap().calls.clone()
@@ -109,7 +116,12 @@ impl ContainerRuntime for FakeHost {
         Ok(vec![])
     }
     async fn list_managed(&self) -> Result<Vec<ManagedContainer>, HostError> {
-        Ok(self.0.lock().unwrap().containers.clone())
+        let mut g = self.0.lock().unwrap();
+        let now = g.containers.clone();
+        Ok(match &mut g.late {
+            Some(old) => std::mem::replace(old, now),
+            None => now,
+        })
     }
     async fn pull(&self, image: &str) -> Result<(), HostError> {
         let stall = {

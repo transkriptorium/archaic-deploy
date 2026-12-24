@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     ContainerId, ContainerState, Deployment, DeploymentName, GpuInfo, HostName, Live, Placed,
-    Placement, PolicyKind, Settings, hash_of, requested_mib,
+    Placement, PolicyKind, Refused, Settings, hash_of, requested_mib,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,6 +96,9 @@ pub struct CardBudgetDiff {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Plan {
     pub fleet: String,
+    /// Recipes that the catalogue cannot serve. The plan is for the others.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refused: Vec<Refused>,
     pub items: Vec<PlanItem>,
     pub budgets: Vec<CardBudgetDiff>,
     /// Not ours: never stopped, replaced or deleted.
@@ -106,6 +109,26 @@ pub struct Plan {
 }
 
 impl Plan {
+    /// Takes out every deletion of what a refused recipe needs: it only looks unneeded. A container that another one of its own
+    /// deployment replaced is no such thing.
+    pub fn refuse(&mut self, mut refused: Vec<Refused>) {
+        for r in &mut refused {
+            let stays = |n: &DeploymentName| {
+                let mut all = self.items.iter();
+                all.any(|i| i.name == *n && i.action != Action::Delete)
+            };
+            let left = self
+                .items
+                .iter()
+                .filter(|i| r.needs(&i.name) && !stays(&i.name));
+            r.left_alone = left.map(|i| i.name.clone()).collect();
+            r.left_alone.dedup();
+        }
+        self.items
+            .retain(|i| !refused.iter().any(|r| r.left_alone.contains(&i.name)));
+        self.refused = refused;
+    }
+
     pub fn has_changes(&self) -> bool {
         self.items.iter().any(|i| i.action != Action::Keep)
     }
@@ -429,6 +452,7 @@ pub fn make_plan(
     lh.sort();
     Ok(Plan {
         fleet: fleet.to_string(),
+        refused: vec![],
         items,
         budgets,
         foreign,

@@ -53,6 +53,7 @@ pub(crate) async fn apply(c: Computed, probe: Probe, o: &Opts<'_>, out: &mut dyn
         check_fresh(&saved, plan)?;
     }
     let w = |e: std::io::Error| e.to_string();
+    crate::fleet::write_refused(plan, out).map_err(w)?;
     for m in &plan.warnings {
         writeln!(out, "warning: {m}").map_err(w)?;
     }
@@ -207,5 +208,7 @@ pub(crate) async fn apply(c: Computed, probe: Probe, o: &Opts<'_>, out: &mut dyn
     if !sum.ready {
         writeln!(out, "starts are not ready: nothing more was stopped").map_err(w)?;
     }
-    Ok(i32::from(sum.skipped || !sum.ready))
+    Ok(i32::from(
+        sum.skipped || !sum.ready || !plan.refused.is_empty(),
+    ))
 }

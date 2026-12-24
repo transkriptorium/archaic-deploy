@@ -345,6 +345,7 @@ impl Node {
             items,
             budgets: vec![],
             foreign,
+            refused: vec![],
             warnings: vec![],
             derived_hash: String::new(),
             live_hash: String::new(),
@@ -377,12 +378,11 @@ impl Node {
                     && it.to.as_ref().is_some_and(|t| t.host == self.me)
                     && names.contains(&it.name)
             }
-            // one that stays may have a container of before beside its own
             (Phase::Stop, Action::Delete) => {
-                let own = stay.iter().find(|d| d.name == it.name).map(hash_of);
-                let hash = |l: &&Live| Some(&l.id) == it.container.as_ref();
-                let hash = live.iter().find(hash).and_then(|l| l.spec_hash.clone());
-                it.host == self.me && own.is_none_or(|h| h.is_ok_and(|h| Some(h) != hash))
+                it.host == self.me
+                    && stay
+                        .iter()
+                        .all(|d| d.name != it.name || beside_its_own(d, &it, live))
             }
             // A move's source: stopped here once its target elsewhere is ready.
             (Phase::Stop, Action::Move) if from_here && it.host != self.me => {
@@ -742,6 +742,35 @@ impl Node {
         self.write(&d);
         *lock(&self.desired) = d;
     }
+}
+
+/// Whether the container that `it` deletes is another one than that of `d`, which stays: one with another content, or its dead twin.
+/// The twin is what a crash leaves on a node that went back to 0.5.0 and forth again: that version gives the same content the name
+/// without digits. It has to be dead, under one of the two names that only we give, while the other one runs.
+fn beside_its_own(d: &Deployment, it: &PlanItem, live: &[Live]) -> bool {
+    let Ok(spec) = container_spec(d, None) else {
+        return false;
+    };
+    let Ok(hash) = hash_of(d).map(Some) else {
+        return false;
+    };
+    let Some(l) = live.iter().find(|l| Some(&l.id) == it.container.as_ref()) else {
+        return false;
+    };
+    if l.spec_hash != hash {
+        return true;
+    }
+    let plain = format!("archaic-deploy-{}", d.name);
+    let twin = |o: &Live| {
+        o.id != l.id
+            && o.deployment == d.name
+            && o.spec_hash == hash
+            && o.state == ContainerState::Running
+    };
+    matches!(l.state, ContainerState::Exited { .. })
+        && l.deployment == d.name
+        && (l.name == plain || l.name == spec.name)
+        && live.iter().any(twin)
 }
 
 /// The action the control sent for `it` (a stop phase runs a move's source as a delete).

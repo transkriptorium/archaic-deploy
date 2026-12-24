@@ -224,6 +224,7 @@ async fn a_start_does_not_wait_for_what_is_kept_when_it_stops_nothing() {
     from.host = HostName::try_new("elsewhere").unwrap();
     let plan = Plan {
         fleet: F.into(),
+        refused: vec![],
         items: vec![PlanItem {
             name: d.name.clone(),
             action: Action::Move,
@@ -323,6 +324,7 @@ async fn of_two_moves_only_the_one_whose_target_still_lives_stops_its_source() {
         });
         let plan = Plan {
             fleet: F.into(),
+            refused: vec![],
             items,
             budgets: vec![],
             foreign: vec![],
@@ -401,6 +403,7 @@ async fn a_dead_on_demand_service_holds_up_only_what_has_its_name() {
         live.id = ContainerId("c-gone".into());
         let plan = Plan {
             fleet: F.into(),
+            refused: vec![],
             items: vec![PlanItem {
                 name: live.deployment.clone(),
                 action: Action::Delete,
@@ -464,6 +467,7 @@ async fn a_moves_target_is_asked_more_than_once() {
     from.host = elsewhere;
     let plan = Plan {
         fleet: F.into(),
+        refused: vec![],
         items: vec![PlanItem {
             name: d.name.clone(),
             action: Action::Move,

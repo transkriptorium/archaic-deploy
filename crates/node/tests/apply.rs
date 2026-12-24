@@ -12,7 +12,8 @@ use std::time::Duration;
 use archaic_deploy_agent::AgentPolicy;
 use archaic_deploy_core::{
     Action, ApplyStep, ContainerId, ContainerState, Deployment, DeploymentName, Fail, HostName,
-    ManagedContainer, PlanItem, State, StepOutcome, Timing, container_spec,
+    LABEL_FLEET, LABEL_SPEC_HASH, ManagedContainer, PlanItem, State, StepOutcome, Timing,
+    container_spec,
 };
 use archaic_deploy_fleet::wire::{Heartbeat, NodeApply, NodeEvent, Phase};
 use archaic_deploy_fleet::{Limits, NodeConn, sse_events};
@@ -1373,5 +1374,138 @@ async fn the_list_before_the_stop_has_only_what_stops() {
     })
     .await;
     assert!(kept(&r) == [busy, idle_new]);
+    done(r);
+}
+
+/// A crash on a node that went back to 0.5.0 leaves two of one content: the dead one under the name with digits, and the running one
+/// under the name without, or the other way round. The dead one can be deleted, and nothing else that has this content.
+#[tokio::test]
+async fn only_the_dead_twin_of_a_running_container_is_deleted() {
+    let d = dep("pero", 8300, false);
+    let exited = ContainerState::Exited { code: 137 };
+    let of = |id: &str, name: Option<&str>, state| {
+        let mut c = running(&d, id, "fleet-a");
+        c.name = name.map_or(c.name.clone(), str::to_owned);
+        c.state = state;
+        c
+    };
+    let plain = Some("archaic-deploy-pero");
+    let run = ContainerState::Running;
+    let other = {
+        let mut c = of("c-dead", None, exited);
+        c.labels
+            .insert(LABEL_SPEC_HASH.into(), "of another content".into());
+        c
+    };
+    let theirs = {
+        let mut c = of("c-dead", plain, exited);
+        c.labels.insert(LABEL_FLEET.into(), "fleet-b".into());
+        c
+    };
+    // what is there, which is to go, and whether it may
+    let cases = [
+        (
+            "dead with digits, the other runs",
+            vec![of("c-dead", None, exited), of("c-good", plain, run)],
+            "c-dead",
+            true,
+        ),
+        (
+            "dead without digits, the other runs",
+            vec![of("c-dead", plain, exited), of("c-good", None, run)],
+            "c-dead",
+            true,
+        ),
+        (
+            "dead and of another content",
+            vec![other, of("c-good", None, run)],
+            "c-dead",
+            true,
+        ),
+        (
+            "the one that runs",
+            vec![of("c-dead", None, exited), of("c-good", plain, run)],
+            "c-good",
+            false,
+        ),
+        (
+            "both run",
+            vec![of("c-dead", None, run), of("c-good", plain, run)],
+            "c-dead",
+            false,
+        ),
+        (
+            "both are dead",
+            vec![of("c-dead", None, exited), of("c-good", plain, exited)],
+            "c-dead",
+            false,
+        ),
+        (
+            "dead and alone",
+            vec![of("c-dead", None, exited)],
+            "c-dead",
+            false,
+        ),
+        (
+            "under a name that somebody else gave",
+            vec![
+                of("c-dead", Some("archaic-deploy-pero-old"), exited),
+                of("c-good", None, run),
+            ],
+            "c-dead",
+            false,
+        ),
+        (
+            "of another fleet",
+            vec![theirs, of("c-good", None, run)],
+            "c-dead",
+            false,
+        ),
+    ];
+    for (n, (what, there, gone, may)) in cases.into_iter().enumerate() {
+        let fake = FakeHost::default();
+        there.into_iter().for_each(|c| fake.add(c));
+        // nobody brings anything back meanwhile
+        let held = dep("nobody", 8390, true);
+        let (r, c, me) = rig(&format!("apply-twin{n}"), fake, true, |dir| {
+            write_desired(dir, vec![held])
+        })
+        .await;
+        let (conn, mut evs) = connect(c.as_ref().unwrap(), &me).await;
+        let items = vec![
+            item("pero", Action::Keep, None),
+            item("pero", Action::Delete, Some(gone)),
+        ];
+        let stop = apply(Phase::Stop, items, vec![d.clone()]);
+        let st = put_desired(&conn, &stop).await;
+        if may {
+            assert_eq!(st, StatusCode::ACCEPTED, "{what}");
+            steps_until(&mut evs, |s| s.outcome == StepOutcome::Stopped).await;
+            let ids: Vec<_> = r.fake.containers().into_iter().map(|c| c.id.0).collect();
+            assert_eq!(ids, ["c-good"], "{what}");
+        } else {
+            assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{what}");
+            assert!(r.fake.calls().is_empty(), "{what}: {:?}", r.fake.calls());
+        }
+        done(r);
+    }
+}
+
+/// A list from before a start and a status from after it would say "ready" of a container that is not listed.
+#[tokio::test]
+async fn a_heartbeat_is_of_one_moment() {
+    let (r, c, me) = rig("apply-moment", FakeHost::default(), true, |_| {}).await;
+    let (conn, mut evs) = connect(c.as_ref().unwrap(), &me).await;
+    r.fake.answer_late();
+    let d = dep("pero", 8300, false);
+    let start = apply(
+        Phase::Start,
+        vec![item("pero", Action::Create, None)],
+        vec![d],
+    );
+    assert_eq!(put_desired(&conn, &start).await, StatusCode::ACCEPTED);
+    let ready = |hb: &Heartbeat| state_of(hb, "pero").is_some_and(|(s, _)| s == State::Ready);
+    let hb = beat_where(&mut evs, ready).await;
+    assert_eq!(hb.containers.len(), 1, "{:?}", hb.containers);
     done(r);
 }

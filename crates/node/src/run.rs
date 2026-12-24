@@ -131,12 +131,24 @@ impl Ctx {
             eprintln!("gpus: {e}");
             vec![]
         });
-        let containers = owned_containers(host.as_ref(), self.node.fleet())
-            .await
-            .unwrap_or_else(|e| {
+        let list = async || {
+            let all = owned_containers(host.as_ref(), self.node.fleet()).await;
+            all.unwrap_or_else(|e| {
                 eprintln!("containers: {e}");
                 vec![]
-            });
+            })
+        };
+        // Both of one moment: with a list from before and statuses from after a start, it would say "ready" of what it does not
+        // list, and a plan would start it again.
+        let mut containers = list().await;
+        let mut statuses = self.node.manager().statuses();
+        for _ in 0..3 {
+            let now = list().await;
+            if std::mem::replace(&mut containers, now) == containers {
+                break;
+            }
+            statuses = self.node.manager().statuses();
+        }
         let roots = self.roots.clone();
         let hardware = tokio::task::spawn_blocking(move || hardware(&roots, &gpus))
             .await
@@ -147,7 +159,7 @@ impl Ctx {
             at: now,
             hardware,
             containers,
-            statuses: self.node.manager().statuses(),
+            statuses,
             desired_plan: self.node.desired_plan(),
             key_age_days: (now.saturating_sub(self.key_created.load(Ordering::Relaxed)) / 86_400)
                 as u32,

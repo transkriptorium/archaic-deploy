@@ -13,9 +13,9 @@ use serde::{Deserialize, Serialize};
 use crate::{
     Action, Catalogue, ContainerState, Deployment, DeploymentName, DeploymentsFile, Expect,
     FleetFile, GpuInfo, Host, HostName, Interrupts, Live, Manager, Placed, Plan, PlanItem,
-    PolicyKind, Probe, Readiness, RecipeReqs, State, Status, SystemClock, Timing, Wanted,
-    check_fit, container_spec, current_from_live, derive, evaluate, own_container, place_beside,
-    requested_mib,
+    PolicyKind, Probe, Readiness, RecipeReqs, Refused, State, Status, SystemClock, Timing, Wanted,
+    check_fit, container_spec, current_from_live, derive, derive_each, evaluate, functions_told,
+    own_container, place_beside, requested_mib,
 };
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -206,6 +206,9 @@ pub fn check_fresh(saved: &Plan, now: &Plan) -> R<()> {
     if bare(saved) != bare(now) {
         return Err("plan is stale: the planned items differ".into());
     }
+    if saved.refused != now.refused {
+        return Err("plan is stale: other recipes are refused, or for another reason".into());
+    }
     Ok(())
 }
 
@@ -224,6 +227,24 @@ pub fn derive_placed(
         &current_from_live(&wanted, fleet, live),
         live,
     )
+}
+
+/// `derive_placed`, where a recipe that the catalogue cannot serve does not stop the others (see `derive_each`), and with the
+/// functions that run (see `functions_told`). Gives the refused ones, and the functions that the catalogue forgot.
+#[allow(clippy::type_complexity)]
+pub fn derive_placed_each(
+    reqs: &[RecipeReqs],
+    cat: &Catalogue,
+    fleet: &FleetFile,
+    live: &[Live],
+) -> R<(DeploymentsFile, Placed, Vec<Refused>, Vec<DeploymentName>)> {
+    let ours = live.iter().filter(|l| l.is_ours(&fleet.fleet));
+    let (stay, forgotten) = functions_told(ours.map(|l| &l.deployment), cat);
+    let reqs: Vec<_> = reqs.iter().cloned().chain([stay]).collect();
+    let (wanted, refused) = derive_each(&reqs, cat, fleet).map_err(|e| e.to_string())?;
+    let current = current_from_live(&wanted, fleet, live);
+    let (file, placed) = place_checked(&wanted, fleet, &current, live)?;
+    Ok((file, placed, refused, forgotten))
 }
 
 /// `place` (keeping `current` where it still fits), then the per-card fit and file checks
@@ -890,6 +911,13 @@ pub async fn apply_items(
             .filter(|n| !past(n))
             .map(|n| n.as_ref() as &str)
             .collect();
+        if !plan.refused.is_empty() {
+            let names: Vec<_> = plan.refused.iter().map(|r| r.recipe.as_str()).collect();
+            return Err(format!(
+                "nothing more was stopped: what a refused recipe needs may be what replaces it ({}); repair the recipe or the catalogue, or leave the recipe out",
+                names.join(", ")
+            ));
+        }
         if !left.is_empty() {
             return Err(format!(
                 "nothing more was stopped: skipped, and may be what replaces it: {}",

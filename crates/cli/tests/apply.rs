@@ -1594,3 +1594,69 @@ async fn a_dead_one_stays_when_its_image_is_gone() {
     assert_eq!(code, 1, "{out}{err}");
     assert!(f.calls().is_empty(), "{:?}", f.calls());
 }
+
+/// One recipe that the catalogue cannot serve: it stands at the top, the others get what they need, and nothing is deleted.
+#[tokio::test]
+async fn a_refused_recipe_stands_at_the_top_and_stops_no_other() {
+    // `tatr` runs for the refused one, and `stray` for nobody; `pero` is missing
+    let mut live = applied();
+    live.retain(|c| !c.deployment.as_ref().starts_with("pero"));
+    live.extend(["tatr-0", "stray-0"].map(|n| {
+        let mut c = stray(n, "example");
+        c.port = None;
+        c
+    }));
+    let f = Fake::with(live);
+    let both = ["--recipes", "lost"];
+    let (code, out, err) = run("plan", "transcribe-pages", &both, &f, true).await;
+    assert_eq!(code, 1, "{out}{err}");
+    let mut lines = out.lines();
+    let top = lines.next().unwrap();
+    assert!(
+        top.starts_with("REFUSED recipe lost: model org/none is not in the catalogue"),
+        "{out}"
+    );
+    assert!(
+        lines
+            .next()
+            .unwrap()
+            .contains("left as it is, as this recipe needs it: tatr-0"),
+        "{out}"
+    );
+    assert!(!out.contains("delete  tatr"), "{out}");
+    let extra = ["--recipes", "lost", "--force-leases", "--wait-secs", "5"];
+    let (code, out, err) = run("apply", "transcribe-pages", &extra, &f, true).await;
+    assert_eq!(code, 1, "{out}{err}");
+    assert!(out.starts_with("REFUSED recipe lost"), "{out}");
+    assert!(
+        err.contains("nothing more was stopped") && err.contains("(lost)"),
+        "{err}"
+    );
+    let calls = f.calls();
+    assert!(
+        !calls.is_empty()
+            && calls
+                .iter()
+                .all(|c| c.starts_with("start archaic-deploy-pero-")),
+        "{calls:?}"
+    );
+    // left out by its name nothing of it counts, as ever
+    let (code, out, err) = run(
+        "apply",
+        "transcribe-pages",
+        &["--force-leases", "--wait-secs", "5"],
+        &f,
+        true,
+    )
+    .await;
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(
+        f.calls().contains(&"stop c-stray-0".to_owned()),
+        "{:?}",
+        f.calls()
+    );
+    // a file has no place to say it: none is written
+    let (code, out, err) = run("render", "transcribe-pages", &both, &f, true).await;
+    assert_eq!((code, out.as_str()), (1, ""), "{err}");
+    assert!(err.contains("recipe lost: model org/none"), "{err}");
+}

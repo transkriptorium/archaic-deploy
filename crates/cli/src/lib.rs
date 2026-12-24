@@ -431,8 +431,14 @@ async fn compute(
     };
     let fleet_id = d.fleet.fleet.to_string();
     let outside = live::read_outside_use(&hosts, &d.placed, &live, &fleet_id).await?;
-    let plan = make_plan(&fleet_id, &d.placed, &live, leases.as_ref(), &outside)
+    let mut plan = make_plan(&fleet_id, &d.placed, &live, leases.as_ref(), &outside)
         .map_err(|e| e.to_string())?;
+    plan.refuse(d.refused.clone());
+    for n in &d.forgotten {
+        plan.warnings.push(format!(
+            "{n}: the catalogue no longer has this function, so the plan takes it away; put its entry back to keep it"
+        ));
+    }
     let managed = leases.iter().flat_map(|m| m.keys().cloned()).collect();
     Ok(Computed {
         d,
@@ -473,6 +479,10 @@ async fn exec(cli: &Cli, hosts: Hosts, probe: Probe, out: &mut dyn Write) -> R<i
                 false => vec![],
             };
             let d = fleet::derive_all(recipes, hosts_file, catalogue, engine, &there)?;
+            // a file has no place to say that something is missing in it
+            if let Some(r) = d.refused.first() {
+                return Err(format!("recipe {}: {}", r.recipe, r.why));
+            }
             let yaml = serde_yaml::to_string(&d.file).map_err(|e| e.to_string())?;
             if !live {
                 write!(out, "{NOT_LOOKED}").map_err(w)?;
@@ -499,7 +509,11 @@ async fn exec(cli: &Cli, hosts: Hosts, probe: Probe, out: &mut dyn Write) -> R<i
             } else {
                 fleet::write_plan(&plan, out).map_err(w)?;
             }
-            return Ok(if plan.has_changes() { 3 } else { 0 });
+            return Ok(match (plan.refused.is_empty(), plan.has_changes()) {
+                (false, _) => 1,
+                (true, true) => 3,
+                (true, false) => 0,
+            });
         }
         Cmd::Apply {
             recipes,

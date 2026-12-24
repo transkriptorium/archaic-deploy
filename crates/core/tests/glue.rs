@@ -607,3 +607,22 @@ fn the_defaults_agree() {
         s.max_memory_mib
     );
 }
+
+/// No recipe needs it, and it stays: `functions_told` makes its need out of what the machines were told.
+#[test]
+fn a_function_that_was_told_stays() {
+    let c = Catalogue::from_yaml(include_str!("fixtures/glue-entry.yaml")).unwrap();
+    let service = c.services.keys().next().unwrap().to_string();
+    let name = |n: String| DeploymentName::try_new(n).unwrap();
+    let told = [
+        name(format!("{service}-0")),
+        name("pero-0".into()),
+        name("glue-gone-1-0-0-0".into()),
+        name(format!("{service}-1")),
+    ];
+    let (stay, forgotten) = functions_told(&told, &c);
+    assert_eq!(stay.services.keys().collect::<Vec<_>>(), [&service]);
+    assert_eq!(forgotten, [told[2].clone(), told[3].clone()]);
+    assert_eq!(c.function(&told[0]).unwrap().to_string(), service);
+    assert!(c.function(&told[1]).is_none());
+}

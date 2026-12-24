@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use archaic_deploy_core::{
-    Action, Catalogue, DeploymentsFile, FleetFile, Live, Placed, Plan, RecipeReqs, derive_placed,
+    Action, Catalogue, DeploymentName, DeploymentsFile, FleetFile, Live, Placed, Plan, RecipeReqs,
+    Refused, derive_placed_each,
 };
 
 type R<T> = Result<T, String>;
@@ -13,6 +14,9 @@ pub struct Derived {
     pub fleet: FleetFile,
     pub file: DeploymentsFile,
     pub placed: Placed,
+    pub refused: Vec<Refused>,
+    /// Functions that run and are no longer in the catalogue.
+    pub forgotten: Vec<DeploymentName>,
 }
 
 /// Runs `<engine> requirements <recipe>`; a recipe's internals are never read here.
@@ -58,16 +62,41 @@ pub fn derive_all(
         .iter()
         .map(|r| requirements_of(engine, r))
         .collect::<R<Vec<_>>>()?;
-    let (file, placed) = derive_placed(&reqs, &cat, &fleet, live)?;
+    let (file, placed, refused, forgotten) = derive_placed_each(&reqs, &cat, &fleet, live)?;
     Ok(Derived {
         fleet,
         file,
         placed,
+        refused,
+        forgotten,
     })
+}
+
+/// The recipes that the plan is not for, before anything else.
+pub fn write_refused(plan: &Plan, out: &mut dyn std::io::Write) -> std::io::Result<()> {
+    for r in &plan.refused {
+        writeln!(out, "REFUSED recipe {}: {}", r.recipe, r.why)?;
+        let left: Vec<&str> = r.left_alone.iter().map(|n| n.as_ref()).collect();
+        if !left.is_empty() {
+            writeln!(
+                out,
+                "  left as it is, as this recipe needs it: {}",
+                left.join(", ")
+            )?;
+        }
+    }
+    if !plan.refused.is_empty() {
+        writeln!(
+            out,
+            "what follows is for the other recipes; nothing is deleted while a recipe is refused"
+        )?;
+    }
+    Ok(())
 }
 
 /// The plan as a table: items, one line per card, warnings, foreign containers.
 pub fn write_plan(plan: &Plan, out: &mut dyn std::io::Write) -> std::io::Result<()> {
+    write_refused(plan, out)?;
     writeln!(
         out,
         "{:<7} {:<28} {:<10} {:<6} NOTE",

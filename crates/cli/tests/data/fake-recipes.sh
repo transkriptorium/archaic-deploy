@@ -10,6 +10,8 @@ case "$(basename "$2")" in
     echo '{"recipe":"only-qwen","models":{"vllm":{"model":"Qwen/Qwen3-VL-8B-Instruct"}}}' ;;
   tuned)
     echo '{"recipe":"tuned","models":{"vllm":{"model":"tuned-vl"}},"services":{}}' ;;
+  lost)
+    echo '{"recipe":"lost","models":{"vllm":{"model":"org/none"}},"services":{"tatr":{"concurrency":1}}}' ;;
   broken) echo "recipe is malformed" >&2; exit 3 ;;
   *) echo "unknown recipe" >&2; exit 4 ;;
 esac

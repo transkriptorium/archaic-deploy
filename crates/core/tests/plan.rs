@@ -415,3 +415,56 @@ fn a_plan_says_what_an_old_node_and_the_operator_do() {
     let mut pl = plan(&p, &live_of(&p, Some(F)));
     assert!(!pl.stop_first(&name));
 }
+
+#[test]
+fn what_a_refused_recipe_needs_is_not_taken_for_unneeded() {
+    let p = placed("v/v:1", 8300, "0.4");
+    let mut live = live_of(&p, Some(F));
+    let mut more = |name: &str, id: &str| {
+        let mut l = live[0].clone();
+        l.id = ContainerId(id.into());
+        l.deployment = DeploymentName::try_new(name).unwrap();
+        l.port = Some(8350);
+        live.push(l);
+    };
+    more("layout-0", "c-layout");
+    more("other-0", "c-other");
+    let own = p.deployments[0].name.to_string();
+    more(&own, "c-before");
+    let refused = || Refused {
+        recipe: "lost".into(),
+        why: "no".into(),
+        models: vec![ModelId::try_new("org/a").unwrap()],
+        services: vec!["layout".into()],
+        left_alone: vec![],
+    };
+    let mut pl = plan(&p, &live);
+    pl.refuse(vec![refused()]);
+    let of: Vec<_> = pl
+        .items
+        .iter()
+        .map(|i| (i.name.to_string(), i.action))
+        .collect();
+    // what another recipe needs too is planned as ever, and so is an old container of it
+    let want = [
+        ("other-0".to_owned(), Action::Delete),
+        (own.clone(), Action::Keep),
+        (own, Action::Delete),
+    ];
+    assert_eq!(of, want);
+    let left: Vec<_> = pl.refused[0]
+        .left_alone
+        .iter()
+        .map(|n| n.to_string())
+        .collect();
+    assert_eq!(left, ["layout-0"]);
+    // it stands before everything else, and a plan without it is written as before
+    let v = serde_json::to_string(&pl).unwrap();
+    assert!(v.find("refused").unwrap() < v.find("items").unwrap());
+    assert!(
+        !serde_json::to_string(&plan(&p, &live))
+            .unwrap()
+            .contains("refused")
+    );
+    assert!(check_fresh(&pl, &plan(&p, &live)).is_err());
+}
