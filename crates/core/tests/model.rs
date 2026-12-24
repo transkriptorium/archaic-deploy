@@ -380,4 +380,13 @@ fn the_reason_belongs_to_the_word_that_counts() {
     assert_eq!(of("1"), (Commercial::Contradiction, None, file, card));
     let reason = Some("contract 12".into());
     assert_eq!(of("2"), (Commercial::Yes, reason, file, card));
+    // what the entry for all adds does not take the reason away
+    let ours = OurFacts::from_yaml(
+        "- {source: folder, name: invented, version: 1, commercial: yes, reason: contract 12}\n\
+         - {source: folder, name: invented, licence: cc-by-nc-4.0}\n",
+    )
+    .unwrap();
+    let mut f = ModelFacts::default();
+    ours.fill("folder", "invented", "1", &mut f);
+    assert_eq!(f.may_be_hosted(), Commercial::Yes, "{f:?}");
 }
