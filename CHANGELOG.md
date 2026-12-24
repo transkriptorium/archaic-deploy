@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.7.0
+
+A changed service no longer has a gap. **Update the control first, then the nodes**, as always; from 0.6.0 on each order works, but only both together do what is new.
+
+### Node
+
+- **Calls change over before the old container stops.** Until now a service that was in use was changed only with `force_leases`, and then there was a gap of 0.6 to 2.6 seconds. Now the new container gets the calls when it is ready, and the old one ends those it has, for `--drain-secs` (600) at most. docs/node.md, "A change without a gap", has the rest.
+- **No `force_leases` for that any more.** What counts are the calls that the old container still has, and not whether somebody holds a lease.
+- A change there and back does not start the first one again while it still ends its calls: it takes over again.
+- New in the heartbeat: `draining`, the old containers with the calls they still have. Only a control that says its version gets it, as an older one refuses a field that it does not know. The control says it from this version on, in every request.
+- **Repaired: a disk that stood still broke the node's tunnel.** The node flushed its files to disk on the threads that also serve the tunnel. When a flush took longer than some ten seconds, as on a disk that is being cleared or is full, calls were not answered, and after about 20 seconds without an answer to its pings the tunnel was closed: every call on that node failed until it had connected again. 0.6.0 to 0.6.2 have this fault. Now those flushes have threads of their own.
+- **Repaired: no call waits for a container that Docker holds.** At every call the node inspected each container on the machine, also those of others. Docker holds a container while it starts or removes it, and the inspect waits so long: as a rule a moment, on a slow disk half a minute, and then every call on that node was lost. It took no change of the service that was called. 0.6.0 to 0.6.2 have this fault. Now a call asks only for Docker's list of what runs for this fleet, which waits for no container. When Docker gives no list within ten seconds, the caller hears that Docker on this machine doesn't answer.
+- **An old container that Docker does not stop runs on**, and is tried again after 5 seconds, then after longer pauses up to a minute. The node's log says so, and what a person can do. Until it is gone its content can come back into use, and no plan waits longer than three minutes for a stop.
+- Calls go only to the very container that was found ready. Until now one with our labels on the same port could get them, also when nobody knew its content.
+- A paused container gets no calls: the answer is "not ready" at once. Until now they went to it and got none.
+- The end of a tunnel says which side ended it and why, in the node's log and in the error of a call. It said "connection error".
+- A node whose key the control does not take says in its log that it may have been unpaired, and what to do. It said only "connection error".
+- For that short time two containers of a service hold memory. A plan that is made meanwhile sees it as memory in use.
+
+### Command line
+
+- **An `apply` exits 4, too, when something that it keeps is not ready**, and the last line names it. That was a 0, and a script did not see it. Whoever names the service with `--proceed-without` gets the 0.
+- To bring a dead container back counts as something done in the last line.
+- An error in a catalogue, a hosts file, a deployments file or our facts of models no longer says the value that it found: a key in the wrong place is not to be on a screen or in a log.
+
+### Models
+
+- **Files in MLflow are asked for only in our own stores.** Such a question makes MLflow connect to the place that stands in the run or logged model, whoever wrote it there, and an older MLflow does not check which. A model whose files lie in a bucket needs that bucket in the settings now (`MlflowCfg::stores`), or its size is not known and it cannot be fetched.
+
+### API
+
+- `ApplyOpts` has `handover` (`None`: as before), with the trait `Handover`; `Manager::take_over`; `without_value`; `Heartbeat` has `draining`, and `RunCfg` has `drain`. `ContainerRuntime` has `running(fleet)`, with a default that asks `list_managed`. A dead container that is brought back has a step `Started`.
+
 ## 0.6.2
 
 Whether a model may be hosted for money. Nothing else has changed, and nothing on a node.

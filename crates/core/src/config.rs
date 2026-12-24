@@ -8,7 +8,7 @@ use crate::{check_closed, near};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
-    #[error("invalid yaml: {0}")]
+    #[error("invalid yaml: {}", crate::without_value(.0))]
     Yaml(#[from] serde_yaml::Error),
     #[error("bind address {0} is not loopback or private")]
     BindNotPrivate(IpAddr),

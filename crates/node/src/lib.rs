@@ -1,6 +1,9 @@
 //! The node daemon: pairs with a control, dials out, heartbeats, reports hardware.
 
+#[cfg(test)]
+mod a_slow_disk;
 pub mod apply;
+mod drain;
 pub mod hardware;
 pub mod owned;
 pub mod pair;
@@ -9,6 +12,10 @@ pub mod routes;
 pub mod run;
 pub mod state;
 mod svc;
+
+// the helpers of the tests name this crate from outside
+#[cfg(test)]
+extern crate self as archaic_deploy_node;
 
 pub use apply::{DESIRED_FILE, Desired, Node, Refusal};
 pub use hardware::{OptionalGpus, hardware};
@@ -44,6 +51,7 @@ pub async fn unpair(
         "next.key",
         "next.crt",
         DESIRED_FILE,
+        crate::drain::FILE,
     ] {
         match std::fs::remove_file(dir.join(f)) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("{f}: {e}")),

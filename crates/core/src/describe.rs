@@ -127,6 +127,28 @@ pub enum SettingType {
     Bool,
 }
 
+/// What a parser says of a file, without the value that it found: a key in the wrong place is not to be on a screen or in a log.
+/// Where it is, what belongs there and the names of fields stay.
+pub fn without_value(e: &impl std::fmt::Display) -> String {
+    let e = e.to_string();
+    let kinds = [
+        "invalid type",
+        "invalid value",
+        "invalid length",
+        "unknown variant",
+    ];
+    let at = kinds
+        .iter()
+        .filter_map(|k| e.find(k).map(|i| i + k.len()))
+        .min();
+    // the last one: what was found can have these words too
+    match (at, e.rfind(", expected ")) {
+        (Some(i), Some(j)) if i <= j => format!("{}{}", &e[..i], &e[j..]),
+        (Some(i), _) => e[..i].to_owned(),
+        _ => e,
+    }
+}
+
 /// `s` as it may be shown: on one line, without control characters, marks that turn the writing direction and
 /// characters that show nothing, at most `max` characters. Pages still escape it.
 pub fn clean(s: &str, max: usize) -> String {

@@ -107,6 +107,8 @@ pub(crate) async fn apply(c: Computed, probe: Probe, o: &Opts<'_>, out: &mut dyn
         looked_after: c.managed.clone(),
         wait: o.wait,
         poll: o.poll,
+        // clients call the containers themselves
+        handover: None,
     };
     let server = c.server.map(Arc::new);
     let late = || -> archaic_deploy_core::BoxFuture<'static, R<_>> {
@@ -160,6 +162,8 @@ pub(crate) async fn apply(c: Computed, probe: Probe, o: &Opts<'_>, out: &mut dyn
                         flags.insert(format!("{} ({flag})", s.name));
                     }
                 }
+                // a dead one of the plan's that was brought back
+                StepOutcome::Started if s.action == Action::Keep => done = true,
                 StepOutcome::Started => {
                     done = true;
                     started.insert(s.name.clone());
@@ -210,8 +214,13 @@ pub(crate) async fn apply(c: Computed, probe: Probe, o: &Opts<'_>, out: &mut dyn
         s.deployment.policy.kind != PolicyKind::AlwaysOn
             && s.container == Some(ContainerState::Missing)
     };
+    let mut not_ready = Vec::new();
     for s in now.iter().filter(|s| s.state != State::Ready && !asleep(s)) {
         let n = &s.deployment.name;
+        // whoever named it knows
+        if !o.proceed_without.iter().any(|p| p == n.as_ref() as &str) {
+            not_ready.push(n.to_string());
+        }
         let why = s.why.clone().unwrap_or_else(|| state_str(s.state));
         // the wait for it ended the apply
         if kept.contains(n) && r.is_err() {
@@ -230,7 +239,8 @@ pub(crate) async fn apply(c: Computed, probe: Probe, o: &Opts<'_>, out: &mut dyn
         writeln!(out, "starts are not ready: nothing more was stopped").map_err(w)?;
         return Ok(1);
     }
-    if !sum.skipped && plan.refused.is_empty() && plan.waiting.is_empty() {
+    let stuck = !plan.refused.is_empty() || !plan.waiting.is_empty();
+    if !sum.skipped && !stuck && not_ready.is_empty() {
         return Ok(0);
     }
     // the last line: whether anything was done, and what lets the rest through
@@ -242,10 +252,15 @@ pub(crate) async fn apply(c: Computed, probe: Probe, o: &Opts<'_>, out: &mut dyn
     if !names.is_empty() {
         last += &format!("; refused: {}", names.join(", "));
     }
-    last += &match flags.is_empty() {
-        false => format!("; can go on: {}", flags.into_iter().collect::<Vec<_>>().join(", ")),
-        true => "; to apply again changes nothing until the recipe or the catalogue is repaired, or the recipe is left out".to_owned(),
-    };
+    if !not_ready.is_empty() {
+        last += &format!("; not ready: {}", not_ready.join(", "));
+    }
+    if !flags.is_empty() {
+        let flags: Vec<String> = flags.into_iter().collect();
+        last += &format!("; can go on: {}", flags.join(", "));
+    } else if stuck {
+        last += "; to apply again changes nothing until the recipe or the catalogue is repaired, or the recipe is left out";
+    }
     writeln!(out, "{last}").map_err(w)?;
     Ok(4)
 }

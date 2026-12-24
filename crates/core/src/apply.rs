@@ -11,8 +11,8 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Action, Catalogue, ContainerState, Deployment, DeploymentName, DeploymentsFile, Expect,
-    FleetFile, GpuInfo, Host, HostName, Interrupts, Live, Manager, Placed, Plan, PlanItem,
+    Action, Catalogue, ContainerId, ContainerState, Deployment, DeploymentName, DeploymentsFile,
+    Expect, FleetFile, GpuInfo, Host, HostName, Interrupts, Live, Manager, Placed, Plan, PlanItem,
     PolicyKind, Probe, Readiness, RecipeReqs, Refused, State, Status, SystemClock, Timing, Wanted,
     check_fit, container_spec, current_from_live, derive, derive_each, evaluate, functions_told,
     own_container, place_beside, requested_mib,
@@ -32,6 +32,19 @@ pub struct ApplyOpts {
     pub looked_after: BTreeSet<DeploymentName>,
     pub wait: Duration,
     pub poll: Duration,
+    /// Whoever sends the calls to the containers, when that is known: they change over before the old one stops, and the calls that
+    /// are going on hold up nothing.
+    pub handover: Option<Arc<dyn Handover>>,
+}
+
+pub trait Handover: Send + Sync {
+    /// The new container of `name` is ready: from now on it gets the calls. True: the old one, `old`, has none left and is to be
+    /// stopped. False: it still has some, and whoever answers stops it after the last one.
+    fn hand_over<'a>(
+        &'a self,
+        name: &'a DeploymentName,
+        old: &'a ContainerId,
+    ) -> BoxFuture<'a, R<bool>>;
 }
 
 /// Why an item was left alone.
@@ -580,7 +593,10 @@ async fn start_dead(
         }
         .await;
         let state = match r {
-            Ok(()) => State::Starting,
+            Ok(()) => {
+                let _ = sink.send(step(it, &it.host, StepOutcome::Started));
+                State::Starting
+            }
             Err(e) => {
                 // another container of its name: another apply made it, and may be starting it this moment
                 let mut theirs = false;
@@ -702,6 +718,16 @@ pub async fn apply_items(
             unknown.join(", ")
         ));
     }
+    // an old container beside the one that takes its calls over, of a change or of an earlier one
+    let hands = |i: &PlanItem| {
+        let stays = || file.deployments.iter().any(|d| d.name == i.name);
+        o.handover.is_some()
+            && match i.action {
+                Action::Update => i.beside(),
+                Action::Delete => stays(),
+                _ => false,
+            }
+    };
     let mut skipped = false;
     let mut left_alone = Vec::new();
     let (mut starts, mut deletes): (Vec<&PlanItem>, Vec<&PlanItem>) = (vec![], vec![]);
@@ -715,7 +741,7 @@ pub async fn apply_items(
             && it.leases.unwrap_or(0) > 0
             && !o.force_leases
             // the calls go on: it is only stopped when they have ended
-            && !(it.action == Action::Update && it.beside())
+            && !(it.action == Action::Update && it.beside() || hands(it))
         {
             Some(Skip::HoldsLeases {
                 n: it.leases.unwrap_or(0),
@@ -888,7 +914,10 @@ pub async fn apply_items(
     if !o.force_leases {
         let fresh = late_leases().await?;
         late.retain(|i| {
-            let n = fresh.get(&i.name).copied().unwrap_or(0);
+            let n = match hands(i) {
+                true => 0,
+                false => fresh.get(&i.name).copied().unwrap_or(0),
+            };
             if n > 0 {
                 skipped = true;
                 tell(step(
@@ -905,6 +934,12 @@ pub async fn apply_items(
     // its source goes, as its new container may have died since it was ready.
     let (moved, deleted): (Vec<_>, Vec<_>) =
         late.into_iter().partition(|i| i.action != Action::Delete);
+    let may_stop = async |it: &PlanItem| -> R<bool> {
+        match (&o.handover, victim(live, it)) {
+            (Some(h), Some(l)) if hands(it) => h.hand_over(&it.name, &l.id).await,
+            _ => Ok(true),
+        }
+    };
     let mut dead = Vec::new();
     for it in moved.into_iter().filter(|i| victim(live, i).is_some()) {
         let others = |n: &DeploymentName| *n != it.name;
@@ -917,7 +952,11 @@ pub async fn apply_items(
             tokio::time::sleep(o.poll).await;
             now = standing(file, &others, hosts, &*ask).await;
         }
-        if past(&it.name) || now.iter().any(|s| s.state == State::Ready) {
+        let ready = now.iter().any(|s| s.state == State::Ready);
+        if ready && !may_stop(it).await? {
+            continue;
+        }
+        if past(&it.name) || ready {
             stop_items(&[it], plan, live, hosts, &mut stopped, sink).await?;
         } else {
             dead.push(not_ready(&it.name, now.first()));
@@ -952,7 +991,15 @@ pub async fn apply_items(
         .await
         .map_err(|e| and_why(format!("nothing more was stopped: kept and not ready: {e}")))?;
     }
-    stop_items(&deleted, plan, live, hosts, &mut stopped, sink).await?;
+    let mut gone = Vec::new();
+    for it in deleted {
+        match may_stop(it).await? {
+            true => gone.push(it),
+            // nothing is left to be done for it here
+            false => tell(step(it, &it.host, StepOutcome::Stopped)),
+        }
+    }
+    stop_items(&gone, plan, live, hosts, &mut stopped, sink).await?;
     if !started_again.is_empty() {
         let leave = |n: &DeploymentName| past(n) || !started_again.contains(n);
         let lost = |_: &DeploymentName| Some("and nobody starts it again");

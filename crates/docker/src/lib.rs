@@ -1,6 +1,6 @@
 //! Docker access for archaic-deploy.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -16,8 +16,9 @@ use bollard::{
     auth::DockerCredentials,
     errors::Error,
     models::{
-        ContainerCreateBody, ContainerStateStatusEnum, DeviceRequest, HostConfig,
-        NetworkCreateRequest, PortBinding, RestartPolicy, RestartPolicyNameEnum,
+        ContainerCreateBody, ContainerStateStatusEnum, ContainerSummary, ContainerSummaryStateEnum,
+        DeviceRequest, HostConfig, NetworkCreateRequest, PortBinding, RestartPolicy,
+        RestartPolicyNameEnum,
     },
     query_parameters::{
         CreateContainerOptionsBuilder, CreateImageOptionsBuilder, ListContainersOptionsBuilder,
@@ -27,7 +28,18 @@ use bollard::{
 };
 use futures_util::StreamExt;
 
+/// How a container ended, by the words of Docker's list: `Exited (137) 2 seconds ago`. One that was only made has not run: that is no
+/// clean end either.
+fn ended(status: Option<&str>) -> ContainerState {
+    let code = status.and_then(|s| s.strip_prefix("Exited (")?.split(')').next()?.parse().ok());
+    ContainerState::Exited {
+        code: code.unwrap_or(-1),
+    }
+}
+
 pub struct DockerRuntime {
+    /// See `declared`.
+    declared: Mutex<HashMap<ContainerId, (u16, Option<IpAddr>)>>,
     docker: Docker,
     /// A bridge network every started container joins, created on first use
     /// with inter-container traffic off.
@@ -69,6 +81,9 @@ fn host_err(e: Error) -> HostError {
 
 /// The longest one container, or their list, may take to be read.
 const ONE_WAIT: Duration = Duration::from_secs(3);
+/// The list says what runs without waiting for any container, so this long means that Docker itself is stuck. Shorter than what
+/// callers wait, so that they hear of it.
+const LIST_WAIT: Duration = Duration::from_secs(10);
 /// Containers read at once.
 const AT_ONCE: usize = 8;
 
@@ -115,6 +130,7 @@ impl DockerRuntime {
 
     fn over(docker: Docker) -> Self {
         Self {
+            declared: Mutex::default(),
             docker,
             network: None,
             ready: Mutex::default(),
@@ -231,6 +247,103 @@ impl DockerRuntime {
             made.address = ip.map(|ip| SocketAddr::new(ip, CONTAINER_PORT));
         }
         Ok((state, made))
+    }
+
+    /// The containers of deployments, or only those of `running_of` that run: the ones of other fleets don't come into it then.
+    async fn listed(&self, running_of: Option<&str>) -> Result<Vec<ContainerSummary>, HostError> {
+        let of = running_of.map(|f| format!("{LABEL_FLEET}={f}"));
+        let labels = [LABEL_DEPLOYMENT.to_string()].into_iter().chain(of);
+        let filters = HashMap::from([("label".to_string(), labels.collect::<Vec<_>>())]);
+        let opts = ListContainersOptionsBuilder::new()
+            .all(running_of.is_none())
+            .filters(&filters)
+            .build();
+        let listed = tokio::time::timeout(LIST_WAIT, self.docker.list_containers(Some(opts)));
+        listed
+            .await
+            .map_err(|_| {
+                HostError::Unreachable(format!(
+                    "Docker on this machine doesn't answer: no list of its containers within {} s",
+                    LIST_WAIT.as_secs()
+                ))
+            })?
+            .map_err(host_err)
+    }
+
+    /// `None`: not a deployment's. Docker holds a container while it makes or removes it, and an inspect of it waits so long, half a
+    /// minute on a slow disk. So one that runs is told from the list alone, and any other one is waited for only a moment.
+    async fn managed(&self, c: ContainerSummary) -> Result<Option<ManagedContainer>, HostError> {
+        let labels: BTreeMap<String, String> = c.labels.unwrap_or_default().into_iter().collect();
+        let label = labels.get(LABEL_DEPLOYMENT).cloned();
+        let deployment = label.and_then(|l| DeploymentName::try_new(l).ok());
+        let (Some(id), Some(deployment)) = (c.id, deployment) else {
+            return Ok(None);
+        };
+        let id = ContainerId(id);
+        let closed = self.network.as_deref().map(closed_network);
+        let network = c.host_config.and_then(|h| h.network_mode);
+        let walled = closed.is_some() && network == closed;
+        let (state, made) = if c.state == Some(ContainerSummaryStateEnum::RUNNING) {
+            let nets = c.network_settings.and_then(|n| n.networks);
+            let ip = nets
+                .filter(|_| walled)
+                .and_then(|mut n| n.remove(&closed?)?.ip_address?.parse().ok());
+            let made = Made {
+                // nothing is published there, and only an inspect says what was declared; it never changes
+                published: if walled {
+                    self.declared(&id).await
+                } else {
+                    None
+                },
+                address: ip.map(|ip| SocketAddr::new(ip, CONTAINER_PORT)),
+            };
+            (ContainerState::Running, made)
+        } else {
+            match tokio::time::timeout(ONE_WAIT, self.look(&id)).await {
+                Ok(r) => r?,
+                Err(_) => (ended(c.status.as_deref()), Made::default()),
+            }
+        };
+        let published = c.ports.as_ref().and_then(|p| {
+            p.iter()
+                .find_map(|p| Some((p.public_port?, p.ip.as_deref().and_then(|s| s.parse().ok()))))
+        });
+        // the list names no port of a container that does not run, or has no way out
+        let published = published.or(made.published);
+        let name = c.names.as_ref().and_then(|n| n.first());
+        Ok(Some(ManagedContainer {
+            name: name
+                .map(|n| n.trim_start_matches('/').to_string())
+                .unwrap_or_default(),
+            id,
+            deployment,
+            state,
+            labels,
+            image: c.image.unwrap_or_default(),
+            port: published.map(|p| p.0),
+            port_ip: published.and_then(|p| p.1),
+            address: made.address,
+        }))
+    }
+
+    /// The port that a container was made to publish, asked once.
+    async fn declared(&self, id: &ContainerId) -> Option<(u16, Option<IpAddr>)> {
+        let known = || self.declared.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = known().get(id) {
+            return Some(*p);
+        }
+        let (_, made) = tokio::time::timeout(ONE_WAIT, self.look(id))
+            .await
+            .ok()?
+            .ok()?;
+        let p = made.published?;
+        let mut known = known();
+        // shortcut: those that are gone stay in it until there are a thousand, some hundred bytes each
+        if known.len() > 1_000 {
+            known.clear();
+        }
+        known.insert(id.clone(), p);
+        Some(p)
     }
 
     async fn remove(&self, id: &str) -> Result<(), HostError> {
@@ -482,53 +595,24 @@ impl ContainerRuntime for DockerRuntime {
     }
 
     async fn list_managed(&self) -> Result<Vec<ManagedContainer>, HostError> {
-        let filters = HashMap::from([("label".to_string(), vec![LABEL_DEPLOYMENT.to_string()])]);
-        let opts = ListContainersOptionsBuilder::new()
-            .all(true)
-            .filters(&filters)
-            .build();
-        let listed = self
-            .docker
-            .list_containers(Some(opts))
-            .await
-            .map_err(host_err)?;
-        let mut out = Vec::new();
-        for c in listed {
-            let labels: std::collections::BTreeMap<String, String> =
-                c.labels.unwrap_or_default().into_iter().collect();
-            let (Some(id), Some(label)) = (c.id, labels.get(LABEL_DEPLOYMENT).cloned()) else {
-                continue;
-            };
-            let Ok(deployment) = DeploymentName::try_new(label) else {
-                continue;
-            };
-            let name = c
-                .names
-                .as_ref()
-                .and_then(|n| n.first())
-                .map(|n| n.trim_start_matches('/').to_string())
-                .unwrap_or_default();
-            let id = ContainerId(id);
-            let (state, made) = self.look(&id).await?;
-            let published = c.ports.as_ref().and_then(|p| {
-                p.iter().find_map(|p| {
-                    Some((p.public_port?, p.ip.as_deref().and_then(|s| s.parse().ok())))
-                })
-            });
-            // the list names no port of a container that does not run, or has no way out
-            let published = published.or(made.published);
-            out.push(ManagedContainer {
-                name,
-                id,
-                deployment,
-                state,
-                labels,
-                image: c.image.unwrap_or_default(),
-                port: published.map(|p| p.0),
-                port_ip: published.and_then(|p| p.1),
-                address: made.address,
-            });
+        let listed = self.listed(None).await?;
+        let all = futures_util::stream::iter(listed)
+            .map(|c| self.managed(c))
+            .buffered(AT_ONCE);
+        let all: Vec<Result<_, HostError>> = all.collect().await;
+        all.into_iter().filter_map(Result::transpose).collect()
+    }
+
+    async fn running(&self, fleet: &str) -> Result<Vec<ManagedContainer>, HostError> {
+        let mut out = vec![];
+        let runs = |c: &ContainerSummary| {
+            c.state
+                .is_none_or(|s| s == ContainerSummaryStateEnum::RUNNING)
+        };
+        for c in self.listed(Some(fleet)).await?.into_iter().filter(runs) {
+            out.extend(self.managed(c).await?);
         }
+        out.retain(|c| c.state == ContainerState::Running);
         Ok(out)
     }
 

@@ -336,9 +336,10 @@ async fn dead_peer_is_noticed_within_ping_timeout() {
     // The node's side is never polled: the socket stays open, nothing answers.
     let (conn, _silent_node) = tunnel(Router::new(), l).await;
     let t = Instant::now();
-    tokio::time::timeout(Duration::from_secs(3), conn.closed())
+    let why = tokio::time::timeout(Duration::from_secs(3), conn.closed())
         .await
         .expect("a silent peer was never noticed");
+    assert!(why.contains("this side closed it"), "{why}");
     assert!(
         t.elapsed() < Duration::from_millis(1500),
         "{:?}",
@@ -387,6 +388,7 @@ fn heartbeat() -> Heartbeat {
         ],
         desired_plan: Some("plan-1".into()),
         key_age_days: 3,
+        draining: vec![],
     }
 }
 
@@ -533,4 +535,49 @@ async fn a_path_cannot_climb_out_of_the_node_api() {
         assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
         assert_ne!(body, "leaked", "{path}");
     }
+}
+
+/// A control that does not know the key, as after an unpairing, is told from one that is not there: the node's log says so.
+#[tokio::test]
+async fn a_node_can_tell_that_it_was_turned_away() {
+    let e = ends().await;
+    let other = Identity::generate("other");
+    let server = async {
+        let (tcp, _) = e.listener.accept().await.unwrap();
+        accept(
+            tcp,
+            pinned_server_config(&e.control, pins(&other)),
+            pairing_server_config(&e.control),
+            HANDSHAKE_TIMEOUT,
+        )
+        .await
+        .is_ok()
+    };
+    let tls = client_config(&e.node, pins(&e.control), ALPN_NODE);
+    let limits = Limits::default();
+    let dialed = dial(&e.addr, tls.clone(), Router::new(), &limits);
+    let (_, r) = tokio::join!(server, dialed);
+    let why = r.err().expect("no tunnel");
+    assert!(why.turned_away(), "{why:?}");
+    drop(e.listener);
+    let why = dial(&e.addr, tls, Router::new(), &limits).await;
+    let why = why.err().expect("nobody is there");
+    assert!(!why.turned_away(), "{why:?}");
+}
+
+/// The node's program is gone: whoever calls is told that the tunnel ended, and not only that there was an error.
+#[tokio::test]
+async fn a_call_over_a_tunnel_that_ended_says_so() {
+    let (conn, node) = tunnel(Router::new(), Limits::default()).await;
+    let node = tokio::spawn(node);
+    let ask = || conn.send(Request::get("/svc/a/b").body(Body::empty()).unwrap());
+    assert!(ask().await.is_ok());
+    node.abort();
+    let _ = node.await;
+    let e = ask().await.unwrap_err();
+    assert!(
+        matches!(&e, TunnelError::Ended(why) if !why.is_empty()),
+        "{e:?}"
+    );
+    assert!(!e.to_string().contains("this side"), "{e}");
 }

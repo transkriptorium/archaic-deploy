@@ -4,19 +4,25 @@
 //! node's fleet label, or that container's own address when it is on the
 //! network without a way out. Only the path and query are forwarded.
 
+use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
 
 use archaic_deploy_core::{ContainerState, DeploymentName, State};
-use axum::body::Body;
+use axum::body::{Body, HttpBody};
 use axum::extract::State as Ax;
 use axum::http::header::{CONNECTION, CONTENT_LENGTH, HOST};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use http_body_util::Limited;
+use hyper::body::{Frame, SizeHint};
 use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
 
-use crate::owned::{owned_containers, reached_at};
+use crate::drain::Call;
+use crate::owned::{owned_running, reached_at};
 use crate::routes::Fail;
 use crate::run::Ctx;
 
@@ -95,30 +101,7 @@ async fn forward(ctx: &Ctx, req: Request<Body>) -> Result<Response, Fail> {
         Some(q) => format!("{tail}?{q}"),
         None => tail.to_string(),
     };
-    let st = ctx.node.manager().status(&name).ok_or_else(|| {
-        fail(
-            StatusCode::NOT_FOUND,
-            "unknown_deployment",
-            name.to_string(),
-        )
-    })?;
-    let port = st.url.as_ref().and_then(|u| u.port());
-    // The owned, running container published on exactly 127.0.0.1 and this port
-    // is the one address this node may reach. The policy publishes only there,
-    // and the IP check also holds for an adopted container no policy started.
-    let mine = owned_containers(ctx.node.host().as_ref(), ctx.node.fleet())
-        .await
-        .map_err(|e| fail(StatusCode::BAD_GATEWAY, "host_unreachable", e.to_string()))?
-        .into_iter()
-        .find(|c| c.deployment == name && c.state == ContainerState::Running && c.port == port)
-        .and_then(|c| reached_at(&c));
-    let Some(to) = mine.filter(|_| st.state == State::Ready) else {
-        return Err(fail(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "not_ready",
-            format!("{name} is not ready"),
-        ));
-    };
+    let (to, call) = goes_to(ctx, &name).await?;
     let max = ctx.svc_max_body;
     let (mut parts, body) = req.into_parts();
     let declared = parts
@@ -166,7 +149,86 @@ async fn forward(ctx: &Ctx, req: Request<Body>) -> Result<Response, Fail> {
         .map_err(|e| fail(StatusCode::BAD_GATEWAY, "service_error", e))?;
     let (mut rp, rb) = res.into_parts();
     strip_hop(&mut rp.headers);
-    Ok(Response::from_parts(rp, Body::new(Limited::new(rb, max))))
+    let body = Held {
+        body: Limited::new(rb, max),
+        _call: call,
+    };
+    Ok(Response::from_parts(rp, Body::new(body)))
+}
+
+/// Where a call to `name` goes now, and the call itself, which counts until it is dropped.
+async fn goes_to(ctx: &Ctx, name: &DeploymentName) -> Result<(SocketAddr, Call), Fail> {
+    // the container that was found can be on its way out by now: then another one has its calls already
+    for _ in 0..5 {
+        let (st, own) = ctx.node.manager().status_of(name).ok_or_else(|| {
+            fail(
+                StatusCode::NOT_FOUND,
+                "unknown_deployment",
+                name.to_string(),
+            )
+        })?;
+        let port = st.url.as_ref().and_then(|u| u.port());
+        // The owned, running container that was found ready, published on exactly 127.0.0.1 and this
+        // port, is the one address this node may reach. The policy publishes only there,
+        // and the IP check also holds for an adopted container no policy started.
+        let all = owned_running(ctx.node.host().as_ref(), ctx.node.fleet())
+            .await
+            .map_err(|e| fail(StatusCode::BAD_GATEWAY, "host_unreachable", e.to_string()))?;
+        let mut mine = all
+            .iter()
+            .filter(|c| c.deployment == *name && c.state == ContainerState::Running);
+        let old = ctx.node.drain.old_of(name);
+        let found = match st.state == State::Ready {
+            true => mine.find(|c| Some(&c.id) == own.as_ref() && c.port == port),
+            // an old one that still ends its calls does the work while the new one can't
+            false if !st.held => mine.find(|c| old.contains(&c.id)),
+            false => None,
+        };
+        let Some((to, id)) = found.and_then(|c| Some((reached_at(c)?, &c.id))) else {
+            // Ready, and its container is not there: it died, or a change went on between the two looks, there and back even. Asleep
+            // or loading is the answer at once, unless that has just changed.
+            let now = ctx.node.manager().status(name);
+            if st.state != State::Ready && now.is_some_and(|n| n.state == st.state) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            continue;
+        };
+        if let Some(call) = ctx.node.drain.enter(id) {
+            return Ok((to, call));
+        }
+    }
+    Err(fail(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "not_ready",
+        format!("{name} is not ready"),
+    ))
+}
+
+/// The call goes on until its answer was read or nobody wants it any more.
+struct Held<B> {
+    body: B,
+    _call: Call,
+}
+
+impl<B: HttpBody + Unpin> HttpBody for Held<B> {
+    type Data = B::Data;
+    type Error = B::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        Pin::new(&mut self.body).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
 }
 
 #[cfg(test)]

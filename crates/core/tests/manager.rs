@@ -770,3 +770,28 @@ async fn a_node_never_runs_two_that_write_to_one_folder() {
         }
     }
 }
+
+/// Whoever holds a lease on the old one holds it on the new one: else it would fall asleep under a call.
+#[tokio::test]
+async fn a_lease_goes_on_with_the_one_that_takes_over() {
+    let m = Arc::new(rig().mgr);
+    let d = dep("a", 8300, "here");
+    let of = |id: &str| ManagedContainer {
+        id: ContainerId(id.into()),
+        deployment: d.name.clone(),
+        name: String::new(),
+        state: ContainerState::Running,
+        labels: Default::default(),
+        image: String::new(),
+        port: Some(8300),
+        port_ip: None,
+        address: None,
+    };
+    m.take_over(d.clone(), &of("c-1"));
+    let held = m.lease(&d.name);
+    m.take_over(d.clone(), &of("c-2"));
+    let st = m.status(&d.name).unwrap();
+    assert_eq!((st.state, st.leases), (State::Ready, 1));
+    drop(held);
+    assert_eq!(m.status(&d.name).unwrap().leases, 0);
+}

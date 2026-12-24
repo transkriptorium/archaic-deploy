@@ -46,6 +46,18 @@ The image runs as root because it drives the Docker socket, which is root-equiva
 
 The state directory is a host directory mounted at the same path. Run `pair`, `unpair` and `rotate` with the same mounts (`rotate` can also run through `docker exec` in the running node container).
 
+### A change without a gap
+
+When a new container of a service is ready, the calls that go through the node (`/svc`) change over to it at once. The old one gets no new calls, ends those it has, and is stopped after the last one. `--drain-secs` (600) is the longest that takes; then it is stopped, and the calls it still has are cut.
+
+- No `force_leases` is needed for such a change, also when somebody is using the service.
+- As long as the new one cannot take calls, because it crashed say, the old one does the work and is not stopped. A service that somebody stopped by hand gets no calls, from the old one either.
+- When the old content is wanted again meanwhile, its container goes on; none is started.
+- When Docker does not get it stopped ("did not receive an exit event"), it runs on and is tried again, after 5 seconds and then after longer pauses. The node's log names it; `docker rm -f` with that name removes it when nothing else does.
+- The heartbeat says in `draining` which containers these are, how many calls each still has, and until when. A plan leaves them out: they go by themselves, but hold their memory until then.
+- The node remembers them in `draining.json`. When it is started again, their calls are gone, as they went through the node, and they are stopped.
+- That holds for a new container beside the old one on the same node. A move to another node, a deletion, and a change with `--stop-first` are as before. So is `apply` from the command line, as callers reach those services without a node.
+
 ### Host firewall and writable mounts
 
 The node's containers share the bridge `archaic-deploy-node` with container-to-container traffic off. That bridge still reaches the host, the LAN and metadata addresses, so block it with host firewall rules for the network's subnet (`docker network inspect archaic-deploy-node`), in `DOCKER-USER` for forwarded traffic and in `INPUT` for traffic to the host. Open the control's node port only to the node IPs.

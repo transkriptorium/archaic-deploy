@@ -22,6 +22,16 @@ pub async fn owned_containers(
     Ok(all)
 }
 
+/// Those of them that run, for whoever has a call waiting: see `ContainerRuntime::running`.
+pub async fn owned_running(
+    host: &dyn ContainerRuntime,
+    fleet: &str,
+) -> Result<Vec<ManagedContainer>, HostError> {
+    let mut all = host.running(fleet).await?;
+    all.retain(|c| is_owned(c, fleet));
+    Ok(all)
+}
+
 /// The one test of ownership: the container's fleet label equals `fleet`.
 pub fn is_owned(c: &ManagedContainer, fleet: &str) -> bool {
     c.labels.get(LABEL_FLEET).is_some_and(|f| f == fleet)
@@ -56,7 +66,7 @@ pub(crate) struct AtItsAddress {
 impl Probe for AtItsAddress {
     // shortcut: lists the host's containers for each question, as `PolicyHost::state` does.
     async fn probe(&self, base: &Url, kind: ServiceKind) -> Observed {
-        let all = owned_containers(self.host.as_ref(), &self.fleet).await;
+        let all = owned_running(self.host.as_ref(), &self.fleet).await;
         let of = |c: &ManagedContainer| {
             c.address
                 .filter(|_| c.port.is_some() && c.port == base.port())

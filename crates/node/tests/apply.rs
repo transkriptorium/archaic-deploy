@@ -1140,9 +1140,9 @@ async fn a_new_policy_of_what_is_kept_stops_nothing() {
     done(r);
 }
 
-/// Calls that came meanwhile are still at the old one: it is left for them, and new calls go to the new one.
+/// The control says that somebody uses it. That holds nothing up: what counts are the calls that the old one still has (drain.rs).
 #[tokio::test]
-async fn an_old_one_with_late_calls_is_left_and_the_new_one_takes_over() {
+async fn an_old_one_that_somebody_uses_and_that_has_no_calls_goes() {
     let old = dep("pero", 8300, false);
     let (new, it) = change(&old, "c-old", 8301);
     let fake = FakeHost::default();
@@ -1166,11 +1166,10 @@ async fn an_old_one_with_late_calls_is_left_and_the_new_one_takes_over() {
     let start = apply(Phase::Start, vec![it], vec![new.clone()]);
     assert_eq!(put_desired(&conn, &start).await, StatusCode::ACCEPTED);
     eventually("the new one has taken over", || kept(&r) == [new.clone()]).await;
-    assert!(
-        !r.fake.calls().contains(&"stop c-old".to_owned()),
-        "{:?}",
-        r.fake.calls()
-    );
+    eventually("the old one is stopped", || {
+        r.fake.calls().contains(&"stop c-old".to_owned())
+    })
+    .await;
     done(r);
 }
 
@@ -1215,13 +1214,19 @@ async fn the_one_that_replaces_a_closed_one_has_the_same_walls() {
         let start = apply(Phase::Start, vec![it], vec![new.clone()]);
         assert_eq!(put_desired(&conn, &start).await, StatusCode::ACCEPTED);
         eventually("the new one has taken over", || kept(&r) == [new.clone()]).await;
+        // the record can be written before the one stops and before the other starts, so both are waited for
+        let (start, stop) = ("start archaic-deploy-glue-vote-0", "stop c-old");
+        eventually("the one has stopped and the other started", || {
+            let calls = r.fake.calls();
+            [start, stop].iter().all(|w| calls.iter().any(|c| c == w))
+        })
+        .await;
         let order: Vec<_> = r
             .fake
             .calls()
             .into_iter()
             .filter(|c| !c.starts_with("pull"))
             .collect();
-        let (start, stop) = ("start archaic-deploy-glue-vote-0", "stop c-old");
         let want = if why.is_none() {
             [start, stop]
         } else {

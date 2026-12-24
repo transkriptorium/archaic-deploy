@@ -15,18 +15,19 @@ use std::time::Duration;
 
 use archaic_deploy_catalogue::Store;
 use archaic_deploy_core::{
-    Action, ApplyOpts, ApplyStep, BoxFuture, Clock, ContainerSpec, ContainerState, Deployment,
-    DeploymentName, DeploymentsFile, Fail, Host, HostName, HostSpec, LABEL_SPEC_HASH, Lease, Live,
-    Manager, Plan, PlanItem, Probe, Skip, State, StepOutcome, Timing, apply_items, container_spec,
-    hash_of, wait_standing,
+    Action, ApplyOpts, ApplyStep, BoxFuture, Clock, ContainerId, ContainerSpec, ContainerState,
+    Deployment, DeploymentName, DeploymentsFile, Fail, Handover, Host, HostName, HostSpec,
+    LABEL_SPEC_HASH, Lease, Live, ManagedContainer, Manager, Plan, PlanItem, Probe, Skip, State,
+    StepOutcome, Timing, apply_items, container_spec, hash_of, wait_standing,
 };
 use archaic_deploy_fleet::wire::{ApplyEvent, Leases, NodeApply, NodeEvent, Phase};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{OwnedMutexGuard, broadcast};
 
+use crate::drain::Drain;
 use crate::owned::{AtItsAddress, is_owned};
 use crate::policy::PolicyHost;
-use crate::state::write_private;
+use crate::state::write_apart;
 
 pub const DESIRED_FILE: &str = "desired.json";
 /// Leases held per deployment at most; only zero or not matters to idle-stop.
@@ -73,12 +74,75 @@ pub struct Node {
     wait: Duration,
     poll: Duration,
     pull_timeout: Duration,
+    /// The calls that go through this node, and the old containers that end theirs.
+    pub(crate) drain: Arc<Drain>,
     /// The models on this machine, when it takes any.
     weights: Option<Arc<Store>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The calls of a phase's deployments change over to their new containers.
+struct Switch {
+    node: Arc<Node>,
+    given: Vec<Deployment>,
+    /// Those that have.
+    done: Mutex<BTreeSet<DeploymentName>>,
+    /// The old ones without calls, with their content. The phase stops them.
+    closed: Mutex<Vec<(DeploymentName, ContainerId, Option<String>)>>,
+}
+
+/// How often a plan looks whether an old container that is just being stopped is gone: with two seconds in between, three minutes. A
+/// stop ends, well or not, within the two that Docker's answer may take.
+const BEING_STOPPED: u32 = 90;
+
+fn not_stopped(id: &ContainerId, wait: u64, e: &str) -> String {
+    format!(
+        "{0}: this old container was not stopped and runs on; tried again in {wait} s ({e}). If that does not end, `docker rm -f {0}` on \
+         this machine removes it",
+        id.0
+    )
+}
+
+impl Handover for Switch {
+    fn hand_over<'a>(
+        &'a self,
+        name: &'a DeploymentName,
+        old: &'a ContainerId,
+    ) -> BoxFuture<'a, Result<bool, String>> {
+        Box::pin(async move {
+            let (n, d) = (&self.node, self.given.iter().find(|d| d.name == *name));
+            let d = d.ok_or_else(|| format!("{name} does not stay"))?;
+            let hash = hash_of(d).map_err(|e| e.to_string())?;
+            let all = n.host.list_managed().await.map_err(|e| e.to_string())?;
+            let of = |c: &ManagedContainer| c.labels.get(LABEL_SPEC_HASH).cloned();
+            let new = all.iter().find(|c| {
+                c.deployment == *name
+                    && c.id != *old
+                    && c.state == ContainerState::Running
+                    && is_owned(c, &n.fleet)
+                    && of(c).as_ref() == Some(&hash)
+            });
+            // a dead twin of the one that runs has nothing to hand over
+            let Some(new) = new else {
+                return Ok(true);
+            };
+            let was = all.iter().find(|c| c.id == *old).and_then(of);
+            // in this order: on the list while the calls still go to it, it could be closed under them
+            n.m.take_over(d.clone(), new);
+            n.drain.add(name, old, was.clone(), n.clock.now());
+            lock(&self.done).insert(name.clone());
+            let idle = n.drain.close_if_idle(old);
+            if idle {
+                n.drain.forget(old);
+                lock(&self.closed).push((name.clone(), old.clone(), was));
+            }
+            n.drain.write().await;
+            Ok(idle)
+        })
+    }
 }
 
 impl Node {
@@ -95,6 +159,7 @@ impl Node {
         timing: Timing,
         poll: Duration,
         pull_timeout: Duration,
+        drain_for: Duration,
     ) -> Node {
         let desired = match std::fs::read(dir.join(DESIRED_FILE)) {
             Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|e| {
@@ -124,7 +189,10 @@ impl Node {
         ));
         m.set_fleet(Some(fleet.clone()));
         m.set_adopt_by_hash(true);
+        let wanted = desired.deployments.iter().filter_map(|d| hash_of(d).ok());
+        let drain = Drain::load(dir.clone(), drain_for.as_secs(), &wanted.collect());
         let node = Node {
+            drain,
             host,
             check_all: Box::new(move |s| check.check_all(s)),
             m,
@@ -240,6 +308,28 @@ impl Node {
     pub async fn tick(&self) {
         let _g = self.busy.lock().await;
         self.m.reconcile().await;
+    }
+
+    /// Stops the old containers that have ended their calls, or whose time is up. Also during a phase, which can last long.
+    pub async fn end_old_ones(&self) {
+        // while the new one can't take calls, the old one does
+        let needed = |n: &DeploymentName| {
+            self.m.status(n).is_some_and(|s| {
+                !s.held && matches!(s.state, State::Starting | State::Loading | State::Failed)
+            })
+        };
+        for id in self.drain.due(self.clock.now(), &needed) {
+            match self.host.stop(&id).await {
+                Ok(()) => {
+                    self.drain.forget(&id);
+                    self.drain.write().await;
+                }
+                Err(e) => {
+                    let wait = self.drain.not_stopped(&id, self.clock.now());
+                    eprintln!("{}", not_stopped(&id, wait, &e.to_string()));
+                }
+            }
+        }
     }
 
     /// Nothing changes but by the caller: `None` while a phase runs; otherwise both
@@ -458,7 +548,7 @@ impl Node {
 
     /// What takes the place of a container that stops first is written down before it does. A node that is started again in the
     /// middle goes on with the new one, and does not bring the old one back beside it. The phase writes the list anew at its end.
-    fn before_the_stop(&self, a: &NodeApply, items: &[PlanItem]) {
+    async fn before_the_stop(&self, a: &NodeApply, items: &[PlanItem]) {
         let mut d = lock(&self.desired).clone();
         let mut any = false;
         for i in items
@@ -478,15 +568,13 @@ impl Node {
             }
         }
         if any {
-            self.write(&d);
+            self.write(&d).await;
         }
     }
 
-    fn write(&self, d: &Desired) {
+    async fn write(&self, d: &Desired) {
         let bytes = serde_json::to_vec_pretty(d).expect("desired serialises");
-        if let Err(e) = write_private(&self.dir, DESIRED_FILE, &bytes) {
-            eprintln!("{e}");
-        }
+        write_apart(&self.dir, DESIRED_FILE, bytes).await;
     }
 
     async fn run_phase(
@@ -547,6 +635,36 @@ impl Node {
         }
         let hosts = [(self.me.clone(), self.host.clone())].into();
         let given = self.file(a.deployments.clone());
+        // One that was ending its calls is wanted again: it stays. One that is being stopped is gone in a moment, and made anew.
+        let wanted: BTreeSet<String> = a
+            .deployments
+            .iter()
+            .filter_map(|d| hash_of(d).ok())
+            .collect();
+        let ending = !self.drain.standing().is_empty();
+        let mut looks = 0;
+        while !self.drain.keep(&wanted) {
+            looks += 1;
+            if looks > BEING_STOPPED {
+                let why = format!(
+                    "a container that this plan would keep is being stopped, and Docker on {} does not get that done. `docker ps` there \
+                     shows it, `docker rm -f` removes it; then plan again",
+                    self.me
+                );
+                not_started(&why, &BTreeSet::new());
+                return;
+            }
+            tokio::time::sleep(self.poll).await;
+        }
+        if ending {
+            self.drain.write().await;
+        }
+        let switch = Arc::new(Switch {
+            node: self.clone(),
+            given: a.deployments.clone(),
+            done: Mutex::default(),
+            closed: Mutex::default(),
+        });
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ApplyStep>();
         let forward = {
             let (tell, a) = (tell.clone(), a.clone());
@@ -617,6 +735,7 @@ impl Node {
                 looked_after: everything.clone(),
                 wait,
                 poll: self.poll,
+                handover: Some(switch.clone()),
             };
             let probe = self.probe.clone();
             apply_items(&plan, &given, &live, &hosts, probe, &opts, &late, &tx).await
@@ -645,7 +764,7 @@ impl Node {
             None => self.busy.clone().lock_owned().await,
         };
         if a.phase == Phase::Start {
-            self.before_the_stop(&a, &rest);
+            self.before_the_stop(&a, &rest).await;
         }
         if res.is_ok() && !rest.is_empty() {
             res = run(of(rest), &a.proceed_without, wait).await.map(drop);
@@ -656,6 +775,7 @@ impl Node {
             eprintln!("plan {} phase {:?}: {e}", a.plan_id, a.phase);
             not_started(e, &touched);
         }
+        let switched = lock(&switch.done).clone();
         // An item left alone keeps what it had; one that changed takes the new
         // declaration; a stopped one without a new declaration is forgotten.
         let untouched: BTreeSet<_> = changing
@@ -665,7 +785,22 @@ impl Node {
             .collect();
         // An old one that still runs does the work until the new one has taken over. So its declaration stays, and calls go to it.
         // One that is only left for its last calls does not count.
-        let now = self.host.list_managed().await.unwrap_or_default();
+        let now = self.host.list_managed().await;
+        // Docker can refuse to stop a container, and then it runs on. When nobody knows, a stop too many does no harm.
+        let closed = std::mem::take(&mut *lock(&switch.closed));
+        let mut left = false;
+        for (name, id, hash) in closed {
+            let there = |all: &Vec<ManagedContainer>| all.iter().any(|c| c.id == id);
+            if now.as_ref().map_or(true, there) {
+                let wait = self.drain.runs_on(&name, &id, hash, self.clock.now());
+                eprintln!("{}", not_stopped(&id, wait, "see the plan"));
+                left = true;
+            }
+        }
+        if left {
+            self.drain.write().await;
+        }
+        let now = now.unwrap_or_default();
         let runs = |d: &Deployment| {
             let hash = hash_of(d).ok();
             now.iter().any(|c| {
@@ -681,6 +816,7 @@ impl Node {
                 old.name == new.name
                     && hash_of(old).ok() != hash_of(new).ok()
                     && !late.contains(&old.name)
+                    && !switched.contains(&old.name)
                     && runs(old)
             })
         };
@@ -726,7 +862,9 @@ impl Node {
                 .filter(|d| goes_on(d))
                 .map(|d| &d.name)
                 .collect();
-            let again = |d: &&Deployment| started.contains(&d.name) && !kept.contains(&d.name);
+            let again = |d: &&Deployment| {
+                started.contains(&d.name) && !kept.contains(&d.name) && !switched.contains(&d.name)
+            };
             let rest = next.iter().filter(|d| !again(d)).cloned();
             if let Err(e) = self.m.adopt(&self.file(rest.collect())).await {
                 eprintln!("adopt: {e}");
@@ -741,7 +879,7 @@ impl Node {
             plan_id: Some(a.plan_id.clone()),
             deployments: next,
         };
-        self.write(&d);
+        self.write(&d).await;
         *lock(&self.desired) = d;
     }
 }

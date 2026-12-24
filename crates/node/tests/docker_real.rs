@@ -121,6 +121,7 @@ async fn images_really_are_pulled_by_digest() {
             },
             Duration::from_millis(100),
             Duration::from_secs(300),
+            Duration::from_secs(600),
         )
         .await,
     );
@@ -653,4 +654,191 @@ async fn a_crash_on_the_way_back_is_cleared_by_the_next_plan() {
         [format!("{plain} running"), format!("{digits} exited")]
     );
     assert_eq!((st, &seen[2]), (202, &vec![format!("{plain} running")]));
+}
+
+/// The real thing for a change of a service in use: real containers, the real program, callers that go on calling and one call that
+/// takes long. Not one is lost, and at the end the old container is gone. `ARCHAIC_NODE_BINARY` names another program.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a Docker daemon with registry:2 and busybox"]
+async fn a_change_in_use_loses_no_call() {
+    use archaic_deploy_core::{Live, Placed, make_plan};
+    use axum::body::Body;
+    use axum::http::Request;
+    use futures_util::StreamExt;
+    use http_body_util::BodyExt;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let binary = std::env::var("ARCHAIC_NODE_BINARY")
+        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_archaic-deploy-node").to_owned());
+    let serve = r#"ENTRYPOINT ["sh", "-c", "echo $V >/www/v; exec httpd -f -p $0 -h /www"]"#;
+    let page = [
+        "sh",
+        "-c",
+        r#"mkdir -p /www/cgi-bin; echo '{"ok":true}' >/www/health; printf '#!/bin/sh\necho; sleep 8; cat /www/v\n' >/www/cgi-bin/slow; chmod +x /www/cgi-bin/slow"#,
+    ];
+    let (reg, registry, image) = pushed("in-use", &[serve], &page).await;
+    let control = support::control().await;
+    let dir = temp_dir("docker-real-in-use");
+    let me = support::paired_state(&dir, &control);
+    let fleet = format!("fleet-test-{}-use", std::process::id());
+    let state = dir.join("control.json");
+    let text = std::fs::read_to_string(&state).unwrap();
+    std::fs::write(&state, text.replace("fleet-a", &fleet)).unwrap();
+    let mut node = Command::new(&binary)
+        .args([
+            "run",
+            "--allow-registry",
+            &registry,
+            "--heartbeat-secs",
+            "1",
+        ])
+        .arg("--state-dir")
+        .arg(&dir)
+        .spawn()
+        .unwrap();
+    let name = format!("in-use-{}", std::process::id());
+    let dep = |v: &str| -> Deployment {
+        serde_json::from_value(serde_json::json!({
+            "name": name, "service": "kraken", "image": image,
+            "settings": {"gpu_memory_mib": 0, "args": [], "env": {"V": v}},
+            "placement": {"host": "node1", "gpu": 0, "port": free_port(), "bind": "127.0.0.1", "cpu_only": true},
+            "policy": "always_on",
+        }))
+        .unwrap()
+    };
+    // how far it has come: a slow round and a stuck one look the same from outside
+    let since = std::time::Instant::now();
+    let stage = |what: &str| eprintln!("{:>4} s: {what}", since.elapsed().as_secs());
+    let run = async {
+        let conn = Arc::new(control.node_conn(&me, &Default::default()).await);
+        let q = Request::get("/node/v1/events").body(Body::empty()).unwrap();
+        let res = conn.send(q).await.unwrap();
+        let mut evs = Box::pin(archaic_deploy_fleet::sse_events(res.into_body(), 1 << 20));
+        let call = {
+            let (conn, name) = (conn.clone(), name.clone());
+            async move |path: &str| {
+                let q = Request::get(format!("/svc/{name}/{path}")).body(Body::empty());
+                let res = match conn.send(q.unwrap()).await {
+                    Ok(res) => res,
+                    Err(e) => {
+                        eprintln!("{:>4} s: a call is lost", since.elapsed().as_secs());
+                        return (0, format!("{e:?}"));
+                    }
+                };
+                let st = res.status().as_u16();
+                let b = res.into_body().collect().await.map(|b| b.to_bytes());
+                let b = b.map_or("cut".into(), |b| {
+                    String::from_utf8_lossy(&b).trim().to_owned()
+                });
+                (st, b)
+            }
+        };
+        let mut seen = vec![];
+        let over = Arc::new(AtomicBool::new(false));
+        let mut callers = vec![];
+        let mut slow = None;
+        for (id, d) in [("p1", dep("1")), ("p2", dep("2"))] {
+            let placed = Placed {
+                deployments: vec![d.clone()],
+                budgets: vec![],
+            };
+            let host = HostName::try_new("node1").unwrap();
+            let live = |c| Live::from_managed(host.clone(), c);
+            let live: Vec<_> = seen.iter().map(live).collect();
+            let (leases, none) = (Default::default(), Default::default());
+            let plan = make_plan(&fleet, &placed, &live, Some(&leases), &none).unwrap();
+            let a = NodeApply {
+                plan_id: id.into(),
+                plan_hash: "h".into(),
+                actor: "test".into(),
+                phase: Phase::Start,
+                items: plan.items,
+                deployments: vec![d],
+                allow_moves: false,
+                force_leases: false,
+                proceed_without: Default::default(),
+            };
+            let q = Request::put("/node/v1/desired")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&a).unwrap()))
+                .unwrap();
+            assert_eq!(conn.send(q).await.unwrap().status(), 202);
+            stage(&format!("{id} is taken"));
+            while let Some(ev) = evs.next().await {
+                if let NodeEvent::Heartbeat(h) = ev.unwrap()
+                    && h.desired_plan.as_deref() == Some(id)
+                    && h.containers.iter().any(|c| c.deployment.as_ref() == name)
+                {
+                    seen = h.containers;
+                    stage(&format!("{id} is written down"));
+                    break;
+                }
+            }
+            if id == "p1" {
+                for _ in 0..3 {
+                    let (call, over) = (call.clone(), over.clone());
+                    callers.push(tokio::spawn(async move {
+                        let (mut all, mut longest) = (vec![], Duration::ZERO);
+                        while !over.load(Ordering::SeqCst) {
+                            let at = std::time::Instant::now();
+                            all.push(call("v").await);
+                            longest = at.elapsed().max(longest);
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                        (all, longest)
+                    }));
+                }
+                let call = call.clone();
+                slow = Some(tokio::spawn(async move { call("cgi-bin/slow").await }));
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+        // the heartbeats go on while the old one ends its call, and in the end one container is left
+        let mut both = 0;
+        while let Some(ev) = evs.next().await {
+            if let NodeEvent::Heartbeat(h) = ev.unwrap() {
+                match h.containers.len() {
+                    1 => break,
+                    _ => both += 1,
+                }
+            }
+        }
+        stage("one container is left");
+        over.store(true, Ordering::SeqCst);
+        let (mut all, mut longest) = (vec![], Duration::ZERO);
+        for c in callers {
+            let (some, long) = c.await.unwrap();
+            all.extend(some);
+            longest = long.max(longest);
+        }
+        eprintln!("the slowest of these calls took {longest:?}");
+        (all, slow.unwrap().await.unwrap(), both, call("v").await)
+    };
+    // long enough for a disk that is made slow
+    let r = tokio::time::timeout(Duration::from_secs(900), run).await;
+    let _ = node.kill();
+    let _ = node.wait();
+    let label = format!("label={LABEL_FLEET}={fleet}");
+    for c in docker(&["ps", "-aq", "--filter", &label]).lines() {
+        docker(&["rm", "-f", c]);
+    }
+    let _ = Command::new("docker").args(["rmi", &image]).output();
+    docker(&["stop", &reg]);
+    let _ = std::fs::remove_dir_all(dir);
+    let (all, slow, both, last) = r.expect("in time");
+    let of = |v: &str| all.iter().filter(|a| **a == (200, v.to_owned())).count();
+    let (one, two) = (of("1"), of("2"));
+    let lost: Vec<_> = all
+        .iter()
+        .filter(|a| a.0 != 200 || a.1.len() != 1)
+        .collect();
+    println!(
+        "{binary}: {one} calls to the old one, {two} to the new one, lost {}: {:?}; slow {slow:?}; {both} heartbeats with two",
+        lost.len(),
+        &lost[..lost.len().min(4)]
+    );
+    assert!(lost.is_empty() && one > 0 && two > 0);
+    assert_eq!(slow, (200, "1".into()));
+    assert_eq!(last, (200, "2".into()));
 }

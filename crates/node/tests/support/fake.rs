@@ -21,6 +21,8 @@ struct Inner {
     stall_pull: bool,
     stall_stop: bool,
     stall_start: bool,
+    stall_list: bool,
+    refuse_stop: bool,
     started: Vec<ContainerSpec>,
 }
 
@@ -41,6 +43,17 @@ impl FakeHost {
     /// Pulls never answer, as from a registry stalled mid-layer.
     pub fn stall_pull(&self, on: bool) {
         self.0.lock().unwrap().stall_pull = on;
+    }
+    /// Docker holds one of the containers: whoever asks for all of them waits.
+    pub fn stall_list(&self, on: bool) {
+        self.0.lock().unwrap().stall_list = on;
+    }
+    /// As Docker does when a container does not die: "tried to kill container, but did not receive an exit event". It runs on.
+    pub fn refuse_stop(&self, on: bool) {
+        self.0.lock().unwrap().refuse_stop = on;
+    }
+    pub fn add_first(&self, c: ManagedContainer) {
+        self.0.lock().unwrap().containers.insert(0, c);
     }
     /// The next stop, or the next start, never ends: here the node dies in the middle of it.
     pub fn stall(&self, stop: bool, start: bool) {
@@ -93,6 +106,10 @@ impl ContainerRuntime for FakeHost {
             std::future::pending::<()>().await;
         }
         let mut g = self.0.lock().unwrap();
+        if g.refuse_stop {
+            g.calls.push(format!("refused {}", id.0));
+            return Err(HostError::Refused("docker 500: no exit event".into()));
+        }
         g.calls.push(format!("stop {}", id.0));
         g.containers.retain(|c| c.id != *id);
         Ok(())
@@ -109,7 +126,15 @@ impl ContainerRuntime for FakeHost {
         Ok(vec![])
     }
     async fn list_managed(&self) -> Result<Vec<ManagedContainer>, HostError> {
+        while self.0.lock().unwrap().stall_list {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
         Ok(self.0.lock().unwrap().containers.clone())
+    }
+    async fn running(&self, _fleet: &str) -> Result<Vec<ManagedContainer>, HostError> {
+        let mut all = self.0.lock().unwrap().containers.clone();
+        all.retain(|c| c.state == ContainerState::Running);
+        Ok(all)
     }
     async fn pull(&self, image: &str) -> Result<(), HostError> {
         let stall = {

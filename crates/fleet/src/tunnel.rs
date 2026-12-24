@@ -10,7 +10,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::http::{Method, Request, Response, StatusCode, header};
+use axum::http::{HeaderValue, Method, Request, Response, StatusCode, header};
 use axum::response::IntoResponse;
 use futures_util::Stream;
 use http_body_util::BodyExt;
@@ -86,12 +86,47 @@ pub enum TunnelError {
     Refused(StatusCode),
     #[error("the connection ended without an upgrade")]
     NoUpgrade,
-    #[error("no tunnel within {0:?}")]
+    #[error("no answer within {0:?}")]
     TimedOut(Duration),
+    #[error("the tunnel ended: {0}")]
+    Ended(String),
     #[error("an SSE event over {0} bytes")]
     EventTooLarge(usize),
     #[error("bad SSE event: {0}")]
     BadEvent(String),
+}
+
+/// Which side ended a tunnel, and why, as far as this side can tell: hyper alone says "connection error".
+fn why_ended(r: &Result<(), hyper::Error>) -> String {
+    let Err(e) = r else {
+        return "the other side closed it".into();
+    };
+    if e.is_timeout() {
+        return "this side closed it, as the other one did not answer its pings".into();
+    }
+    let mut why = format!("the connection broke: {e}");
+    let mut cause = std::error::Error::source(e);
+    while let Some(c) = cause {
+        why += &format!(": {c}");
+        cause = c.source();
+    }
+    why
+}
+
+impl TunnelError {
+    /// Somebody answered and ended the connection without a tunnel, as a control does with a key that it does not know. It gives no
+    /// reason, so it can also be another program at that address.
+    pub fn turned_away(&self) -> bool {
+        use std::io::ErrorKind::*;
+        match self {
+            Self::Io(e) => matches!(
+                e.kind(),
+                InvalidData | UnexpectedEof | ConnectionReset | BrokenPipe
+            ),
+            Self::Http(_) | Self::Refused(_) | Self::NoUpgrade => true,
+            _ => false,
+        }
+    }
 }
 
 /// The node's end of the tunnel: serves the node API until the connection
@@ -109,9 +144,10 @@ impl Served {
 }
 
 impl Future for Served {
-    type Output = Result<(), TunnelError>;
+    /// Why it ended.
+    type Output = String;
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        self.0.as_mut().poll(cx).map_err(TunnelError::from)
+        self.0.as_mut().poll(cx).map(|r| why_ended(&r))
     }
 }
 
@@ -267,10 +303,10 @@ pub(crate) async fn accept_upgraded(io: Upgraded, l: &Limits) -> Result<NodeConn
         .keep_alive_while_idle(true)
         .handshake(io)
         .await?;
-    let (done, closed) = watch::channel(());
+    let (done, closed) = watch::channel(None);
     tokio::spawn(async move {
-        let _ = conn.await;
-        drop(done);
+        let why = why_ended(&conn.await);
+        let _ = done.send(Some(why));
     });
     Ok(NodeConn { send, closed })
 }
@@ -279,7 +315,8 @@ pub(crate) async fn accept_upgraded(io: Upgraded, l: &Limits) -> Result<NodeConn
 #[derive(Debug, Clone)]
 pub struct NodeConn {
     send: SendRequest<Body>,
-    closed: watch::Receiver<()>,
+    /// Why it ended, once it has.
+    closed: watch::Receiver<Option<String>>,
 }
 
 impl NodeConn {
@@ -293,24 +330,35 @@ impl NodeConn {
     /// forever. The body is not covered: the caller bounds it.
     pub async fn send_within(
         &self,
-        req: Request<Body>,
+        mut req: Request<Body>,
         timeout: Duration,
     ) -> Result<Response<Incoming>, TunnelError> {
+        // so that the node knows what this side can read
+        let version = HeaderValue::from_static(env!("CARGO_PKG_VERSION"));
+        req.headers_mut()
+            .entry(archaic_deploy_core::VERSION_HEADER)
+            .or_insert(version);
         let mut send = self.send.clone();
         let head = async {
             send.ready().await?;
             send.send_request(req).await
         };
         match tokio::time::timeout(timeout, head).await {
-            Ok(res) => Ok(res?),
+            Ok(Ok(res)) => Ok(res),
+            // the end of the tunnel is known a moment after the call that it broke
+            Ok(Err(e)) => {
+                let ended = tokio::time::timeout(Duration::from_millis(200), self.closed()).await;
+                Err(ended.map_or(e.into(), TunnelError::Ended))
+            }
             Err(_) => Err(TunnelError::TimedOut(timeout)),
         }
     }
 
-    /// Resolves once the connection has ended, for whatever reason.
-    pub async fn closed(&self) {
+    /// Resolves once the connection has ended, and says why.
+    pub async fn closed(&self) -> String {
         let mut c = self.closed.clone();
-        while c.changed().await.is_ok() {}
+        let why = c.wait_for(Option::is_some).await;
+        why.ok().and_then(|w| w.clone()).unwrap_or_default()
     }
 }
 

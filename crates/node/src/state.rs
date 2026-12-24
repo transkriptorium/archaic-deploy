@@ -92,8 +92,20 @@ pub fn save_pin(dir: &Path, pin: &ControlPin) -> Result<(), String> {
     )
 }
 
+/// `write_private` for a node at work, on a thread of its own. A disk can stand still for many seconds, and on a thread of the runtime
+/// that would hold up more than its own task: the one that serves the tunnel can wait in the same thread's queue.
+pub(crate) async fn write_apart(dir: &Path, name: &'static str, bytes: Vec<u8>) {
+    let dir = dir.to_owned();
+    let write = tokio::task::spawn_blocking(move || write_private(&dir, name, &bytes));
+    if let Err(e) = write.await.unwrap_or_else(|e| Err(format!("{name}: {e}"))) {
+        eprintln!("{e}");
+    }
+}
+
 /// Writes `dir/name` through a 0600 temp file and a rename, so it is never half written.
 pub fn write_private(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
+    #[cfg(test)]
+    crate::a_slow_disk::stand_still();
     let (tmp, dest) = (dir.join(format!("{name}.tmp")), dir.join(name));
     let err = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
     let _ = std::fs::remove_file(&tmp);

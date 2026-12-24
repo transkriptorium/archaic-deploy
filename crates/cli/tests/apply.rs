@@ -653,11 +653,18 @@ async fn nothing_is_stopped_when_a_successor_was_skipped() {
 async fn an_apply_without_changes_says_what_does_not_answer() {
     let f = Fake::with(applied());
     let (code, out, _) = run("apply", "transcribe-pages", &[], &f, false).await;
-    assert_eq!(code, 0, "{out}");
+    // a script has to see it, though this apply had nothing to do
+    assert_eq!(code, 4, "{out}");
+    let last = out.lines().last().unwrap();
+    assert!(last.starts_with("nothing was done; not ready: "), "{out}");
+    assert!(
+        last.contains("pero-0") && !last.contains("changes nothing"),
+        "{out}"
+    );
     assert!(out.contains("pero-0 is kept and is not ready"), "{out}");
     assert!(!out.contains("proceed-without"), "{out}");
-    let (_, out, _) = run("apply", "transcribe-pages", &[], &f, true).await;
-    assert!(!out.contains("not ready"), "{out}");
+    let (code, out, _) = run("apply", "transcribe-pages", &[], &f, true).await;
+    assert!(code == 0 && !out.contains("not ready"), "{out}");
 }
 
 /// The way past a service that stays and will not answer: by its name, and only by that.
@@ -728,7 +735,7 @@ async fn an_apply_that_stops_nothing_does_not_wait_for_what_it_keeps() {
         false,
     )
     .await;
-    assert_eq!((code, err.as_str()), (0, ""), "{out}");
+    assert_eq!((code, err.as_str()), (4, ""), "{out}");
     assert!(f.calls().is_empty());
 }
 
@@ -1320,7 +1327,7 @@ async fn a_dead_one_that_the_server_manages_is_left_to_it() {
     let (url, k) = serve(vec![vec![(dead, 0)]]).await;
     let server = ["--server", url.as_str(), "--key-file", k.as_str()];
     let (code, out, err) = apply(&server, &f).await;
-    assert_eq!(code, 0, "{out}{err}");
+    assert_eq!(code, 4, "{out}{err}");
     assert_eq!(f.calls(), [format!("start archaic-deploy-{new}")]);
 }
 
@@ -1750,4 +1757,22 @@ async fn a_function_without_an_entry_runs_on_and_is_named() {
     let (code, out, err) = run("apply", "transcribe-pages", &["--force-leases"], &f, true).await;
     assert_eq!(code, 0, "{out}{err}");
     assert!(f.calls().is_empty(), "{:?}", f.calls());
+}
+
+/// Beside a refused recipe a dead container is brought back: something was done, and the last line says so.
+#[tokio::test]
+async fn to_bring_a_dead_one_back_is_to_do_something() {
+    let mut live = applied();
+    live.iter_mut()
+        .find(|c| c.deployment.as_ref().starts_with("pero"))
+        .unwrap()
+        .state = ContainerState::Exited { code: 1 };
+    let f = Fake::with(live);
+    let lost = ["--recipes", "lost", "--force-leases", "--wait-secs", "5"];
+    let (code, out, err) = run("apply", "transcribe-pages", &lost, &f, true).await;
+    let last = out.lines().last().unwrap();
+    assert!(code == 4 && last.starts_with("done, but"), "{out}{err}");
+    let (_, out, _) = run("apply", "transcribe-pages", &lost, &f, true).await;
+    let last = out.lines().last().unwrap();
+    assert!(last.starts_with("nothing was done"), "{out}");
 }
