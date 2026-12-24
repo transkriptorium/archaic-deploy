@@ -8,6 +8,7 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use archaic_deploy_core::{ContainerState, DeploymentName, State};
 use axum::body::{Body, HttpBody};
@@ -184,12 +185,14 @@ async fn goes_to(ctx: &Ctx, name: &DeploymentName) -> Result<(SocketAddr, Call),
             false => None,
         };
         let Some((to, id)) = found.and_then(|c| Some((reached_at(c)?, &c.id))) else {
-            // a change between the two looks, or it is so
+            // Ready, and its container is not there: it died, or a change went on between the two looks, there and back even. Asleep
+            // or loading is the answer at once, unless that has just changed.
             let now = ctx.node.manager().status(name);
-            match now.is_some_and(|n| (n.state, n.url) != (st.state, st.url)) {
-                true => continue,
-                false => break,
+            if st.state != State::Ready && now.is_some_and(|n| n.state == st.state) {
+                break;
             }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            continue;
         };
         if let Some(call) = ctx.node.drain.enter(id) {
             return Ok((to, call));
