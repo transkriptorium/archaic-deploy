@@ -185,6 +185,9 @@ fn nc_licences_are_not_commercial() {
         "CC-BY-NC-4.0",
         "cc-by-nc-sa-4.0",
         "PolyForm-Noncommercial-1.0.0",
+        "Archive Non-Commercial 2.0",
+        "for non commercial use",
+        "NONCOMMERCIAL",
     ] {
         assert_eq!(c(Some(l), None), Commercial::No, "{l}");
     }
@@ -194,6 +197,7 @@ fn nc_licences_are_not_commercial() {
         Some("other"),
         Some("CC-BY-4.0"),
         Some("Tencent"),
+        Some("a commercial non"),
         Some("MIT-like, see card"),
     ] {
         assert_eq!(c(l, None), Commercial::Unknown, "{l:?}");
@@ -202,10 +206,22 @@ fn nc_licences_are_not_commercial() {
     assert_eq!(c(Some("MIT"), Some("no")), Commercial::No);
     assert_eq!(c(Some("other"), Some("yes")), Commercial::Yes);
     assert_eq!(c(Some("MIT"), Some("perhaps")), Commercial::Unknown);
+    for yes in ["yes", "Yes", "TRUE", "true"] {
+        assert_eq!(c(None, Some(yes)), Commercial::Yes, "{yes}");
+        // a yes and a licence that forbids it: nobody knows which of the two is wrong
+        assert_eq!(
+            c(Some("cc-by-nc-4.0"), Some(yes)),
+            Commercial::Contradiction
+        );
+    }
+    for no in ["no", "No", "FALSE", "false"] {
+        assert_eq!(c(Some("MIT"), Some(no)), Commercial::No, "{no}");
+    }
+    assert_eq!(c(Some("cc-by-nc-4.0"), Some("perhaps")), Commercial::No);
 }
 
 #[test]
-fn a_tag_wins_over_our_file_fact_by_fact() {
+fn a_tag_wins_over_our_file_but_for_the_licence() {
     let ours = OurFacts::from_yaml(
         "- {source: mlflow, name: lines-htr, task: line-reading, format: onnx, licence: MIT}\n\
          - {source: mlflow, name: lines-htr, version: 3, format: torch, data: minutes}\n\
@@ -218,7 +234,7 @@ fn a_tag_wins_over_our_file_fact_by_fact() {
     };
     ours.fill("mlflow", "lines-htr", "3", &mut f);
     let of = |f: &Option<Fact>| f.as_ref().map(|f| (f.value.clone(), f.from));
-    assert_eq!(of(&f.licence), Some(("Apache-2.0".into(), Said::Tag)));
+    assert_eq!(of(&f.licence), Some(("MIT".into(), Said::File)));
     assert_eq!(of(&f.task), Some(("line-reading".into(), Said::File)));
     // the entry for this very version goes before the one for all
     assert_eq!(of(&f.format), Some(("torch".into(), Said::File)));
@@ -257,9 +273,120 @@ fn our_file_is_read_strictly() {
         "- {source: mlflow, name: a, tsk: x}",
         "- {source: mlflow, task: x}",
         "- {source: mlflow, name: a, commercial: perhaps}",
+        "- {source: mlflow, name: a, commercial: 1}",
+        "- {source: mlflow, name: a, commercial: yes, reason: \" \"}",
         "- {source: mlflow, name: a, task: x}\n- {source: mlflow, name: a, task: y}",
     ] {
         assert!(OurFacts::from_yaml(bad).is_err(), "{bad}");
     }
     assert!(OurFacts::from_yaml("[]").is_ok());
+}
+
+/// Whether a model may earn money hangs on this. Each line: what the source says (licence, `commercial`), who says it, our entry, and
+/// what comes out.
+#[test]
+fn who_wins_when_they_do_not_agree() {
+    use Commercial::*;
+    const NC: &str = "cc-by-nc-4.0";
+    let (t, c) = (Said::Tag, Said::Card);
+    for (licence, word, from, ours, want) in [
+        // our no wins over every yes, also when it is only the licence that says it
+        ("MIT", "yes", t, "commercial: no", No),
+        ("MIT", "yes", t, "commercial: false", No),
+        ("MIT", "yes", t, "licence: cc-by-nc-4.0", No),
+        ("MIT", "", c, "licence: cc-by-nc-4.0", No),
+        // our yes wins over a no
+        ("other", "no", t, "commercial: yes", Yes),
+        ("other", "no", t, "commercial: true", Yes),
+        // over a licence that forbids it only with a reason
+        (NC, "", c, "commercial: yes", Contradiction),
+        (NC, "no", t, "commercial: yes", Contradiction),
+        (
+            NC,
+            "",
+            c,
+            "commercial: yes, reason: contract 12 with the author",
+            Yes,
+        ),
+        (NC, "", t, "licence: MIT", Contradiction),
+        (NC, "yes", t, "licence: MIT", Contradiction),
+        (NC, "", t, "licence: MIT, reason: the card was wrong", Yes),
+        (
+            "",
+            "",
+            t,
+            "licence: cc-by-nc-4.0, commercial: yes",
+            Contradiction,
+        ),
+        (
+            "",
+            "",
+            t,
+            "licence: cc-by-nc-4.0, commercial: yes, reason: contract 12",
+            Yes,
+        ),
+        // a licence of ours that says neither makes no yes of it
+        (NC, "", t, "licence: special terms", No),
+        // a no of the source stays when our file only names a free licence
+        ("", "no", t, "licence: MIT", No),
+        // a reason is for our own yes, and not for that of somebody else
+        ("", "yes", t, "licence: cc-by-nc-4.0, reason: because", No),
+        (
+            NC,
+            "yes",
+            t,
+            "licence: MIT, reason: the card was wrong",
+            Yes,
+        ),
+        // a reason alone changes nothing
+        (
+            NC,
+            "yes",
+            t,
+            "data: minutes, reason: because",
+            Contradiction,
+        ),
+    ] {
+        let mut f = ModelFacts {
+            licence: Fact::new(licence, from),
+            commercial: Fact::new(word, from),
+            ..Default::default()
+        };
+        let ours = format!("- {{source: folder, name: invented, {ours}}}");
+        let ours = OurFacts::from_yaml(&ours).unwrap();
+        ours.fill("folder", "invented", "1", &mut f);
+        assert_eq!(f.may_be_hosted(), want, "{licence} {word} {ours:?}");
+    }
+}
+
+/// The entry for this very version goes before the one for all, and brings its own reason.
+#[test]
+fn the_reason_belongs_to_the_word_that_counts() {
+    let ours = OurFacts::from_yaml(
+        "- {source: folder, name: invented, version: 1, commercial: yes}\n\
+         - {source: folder, name: invented, commercial: yes, reason: contract 12}\n",
+    )
+    .unwrap();
+    let of = |version: &str| {
+        let mut f = ModelFacts {
+            licence: Fact::new("cc-by-nc-4.0", Said::Card),
+            ..Default::default()
+        };
+        ours.fill("folder", "invented", version, &mut f);
+        let from = f.commercial.as_ref().map(|c| c.from);
+        (f.may_be_hosted(), f.reason, from, f.licence.unwrap().from)
+    };
+    let (file, card) = (Some(Said::File), Said::Card);
+    assert_eq!(of("1"), (Commercial::Contradiction, None, file, card));
+    let reason = Some("contract 12".into());
+    assert_eq!(of("2"), (Commercial::Yes, reason, file, card));
+    // what the entry for all adds does not take the reason away
+    let ours = OurFacts::from_yaml(
+        "- {source: folder, name: invented, version: 1, commercial: yes, reason: contract 12}\n\
+         - {source: folder, name: invented, licence: cc-by-nc-4.0}\n",
+    )
+    .unwrap();
+    let mut f = ModelFacts::default();
+    ours.fill("folder", "invented", "1", &mut f);
+    assert_eq!(f.may_be_hosted(), Commercial::Yes, "{f:?}");
 }
