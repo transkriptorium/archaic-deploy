@@ -10,6 +10,8 @@ A changed service no longer has a gap. **Update the control first, then the node
 - **No `force_leases` for that any more.** What counts are the calls that the old container still has, and not whether somebody holds a lease.
 - A change there and back does not start the first one again while it still ends its calls: it takes over again.
 - New in the heartbeat: `draining`, the old containers with the calls they still have. Only a control that says its version gets it, as an older one refuses a field that it does not know. The control says it from this version on, in every request.
+- **Repaired: a disk that stood still broke the node's tunnel.** The node flushed its files to disk on the threads that also serve the tunnel. When a flush took longer than some ten seconds, as on a disk that is being cleared or is full, calls were not answered, and after about 20 seconds without an answer to its pings the tunnel was closed: every call on that node failed until it had connected again. 0.6.0 to 0.6.2 have this fault. Now those flushes have threads of their own.
+- The end of a tunnel says which side ended it and why, in the node's log and in the error of a call. It said "connection error".
 - A node whose key the control does not take says in its log that it may have been unpaired, and what to do. It said only "connection error".
 - For that short time two containers of a service hold memory. A plan that is made meanwhile sees it as memory in use.
 
