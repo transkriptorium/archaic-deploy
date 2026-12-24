@@ -687,6 +687,24 @@ async fn a_stop_without_an_end_ends_the_plan_that_waits_for_it() {
         "{said}"
     );
     assert_eq!(who(&r.conn).await, (StatusCode::OK, "2".into()));
+    // a plan that deletes the one that is just being stopped does not stop it a second time
+    let items = vec![
+        item(Action::Keep, r.id_of(&r.v2), Some(&r.v2)),
+        item(Action::Delete, r.id_of(&r.v1), None),
+    ];
+    r.send(Phase::Stop, items, &r.v2).await;
+    r.send(
+        Phase::Stop,
+        vec![item(Action::Keep, r.id_of(&r.v2), Some(&r.v2))],
+        &r.v2,
+    )
+    .await;
+    let calls = r.fake.calls();
+    assert_eq!(
+        calls.iter().filter(|c| *c == "stalled").count(),
+        1,
+        "{calls:?}"
+    );
     r.end();
 }
 
