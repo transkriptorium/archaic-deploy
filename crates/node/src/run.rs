@@ -101,6 +101,27 @@ impl RunCfg {
     }
 }
 
+/// What is listed, and how it stands, both of one moment. With a list from before a start and what stands from after it, it would say
+/// "ready" of what it does not list, and a plan would start it again. So it is listed again until nothing has changed meanwhile;
+/// after three times it is as it is.
+async fn of_one_moment<L: PartialEq, S, F: Future<Output = L>>(
+    list: impl Fn() -> F,
+    stands: impl Fn() -> S,
+) -> (L, S) {
+    let mut listed = list().await;
+    let mut standing = stands();
+    for _ in 0..3 {
+        let now = list().await;
+        let same = now == listed;
+        listed = now;
+        if same {
+            break;
+        }
+        standing = stands();
+    }
+    (listed, standing)
+}
+
 pub(crate) struct Ctx {
     pub(crate) node: Arc<Node>,
     roots: Vec<PathBuf>,
@@ -131,24 +152,15 @@ impl Ctx {
             eprintln!("gpus: {e}");
             vec![]
         });
-        let list = async || {
-            let all = owned_containers(host.as_ref(), self.node.fleet()).await;
+        let (of, fleet) = (host.as_ref(), self.node.fleet());
+        let list = move || async move {
+            let all = owned_containers(of, fleet).await;
             all.unwrap_or_else(|e| {
                 eprintln!("containers: {e}");
                 vec![]
             })
         };
-        // Both of one moment: with a list from before and statuses from after a start, it would say "ready" of what it does not
-        // list, and a plan would start it again.
-        let mut containers = list().await;
-        let mut statuses = self.node.manager().statuses();
-        for _ in 0..3 {
-            let now = list().await;
-            if std::mem::replace(&mut containers, now) == containers {
-                break;
-            }
-            statuses = self.node.manager().statuses();
-        }
+        let (containers, statuses) = of_one_moment(list, || self.node.manager().statuses()).await;
         let roots = self.roots.clone();
         let hardware = tokio::task::spawn_blocking(move || hardware(&roots, &gpus))
             .await
@@ -432,5 +444,33 @@ pub async fn run<H: Host + 'static>(
         () = ctx.unpaired.notified() => {
             let _ = tokio::time::timeout(Duration::from_millis(200), &mut main).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::of_one_moment;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    /// `lists` are the answers one after the other; what stands is how many of them were given.
+    async fn ask(lists: &[u8]) -> (u8, usize) {
+        let asked = AtomicUsize::new(0);
+        let count = &asked;
+        let list = move || async move {
+            let n = count.fetch_add(1, SeqCst);
+            lists[n.min(lists.len() - 1)]
+        };
+        of_one_moment(list, || asked.load(SeqCst)).await
+    }
+
+    #[tokio::test]
+    async fn what_stands_is_read_when_nothing_changes_around_it() {
+        // nothing happens: listed twice, and read between the two
+        assert_eq!(ask(&[7]).await, (7, 1));
+        // something starts, or stops, between the first two lists
+        assert_eq!(ask(&[0, 7]).await, (7, 2));
+        assert_eq!(ask(&[0, 1, 7]).await, (7, 3));
+        // it never comes to rest: the last list, and no more than four of them
+        assert_eq!(ask(&[0, 1, 2, 3, 4, 5]).await, (3, 4));
     }
 }

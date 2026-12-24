@@ -1490,22 +1490,3 @@ async fn only_the_dead_twin_of_a_running_container_is_deleted() {
         done(r);
     }
 }
-
-/// A list from before a start and a status from after it would say "ready" of a container that is not listed.
-#[tokio::test]
-async fn a_heartbeat_is_of_one_moment() {
-    let (r, c, me) = rig("apply-moment", FakeHost::default(), true, |_| {}).await;
-    let (conn, mut evs) = connect(c.as_ref().unwrap(), &me).await;
-    r.fake.answer_late();
-    let d = dep("pero", 8300, false);
-    let start = apply(
-        Phase::Start,
-        vec![item("pero", Action::Create, None)],
-        vec![d],
-    );
-    assert_eq!(put_desired(&conn, &start).await, StatusCode::ACCEPTED);
-    let ready = |hb: &Heartbeat| state_of(hb, "pero").is_some_and(|(s, _)| s == State::Ready);
-    let hb = beat_where(&mut evs, ready).await;
-    assert_eq!(hb.containers.len(), 1, "{:?}", hb.containers);
-    done(r);
-}

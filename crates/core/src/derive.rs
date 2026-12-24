@@ -149,7 +149,6 @@ pub fn derive_each(
     cat: &Catalogue,
     fleet: &FleetFile,
 ) -> Result<(Vec<Wanted>, Vec<Refused>), DeriveError> {
-    derive(&[], cat, fleet)?;
     let (mut good, mut refused) = (Vec::new(), Vec::new());
     for r in reqs {
         match derive(std::slice::from_ref(r), cat, fleet) {

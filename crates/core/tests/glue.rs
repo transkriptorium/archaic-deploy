@@ -626,3 +626,60 @@ fn a_function_that_was_told_stays() {
     assert_eq!(c.function(&told[0]).unwrap().to_string(), service);
     assert!(c.function(&told[1]).is_none());
 }
+
+/// In a plan of a machine on which it runs, and that no recipe asks for it.
+#[test]
+fn a_plan_keeps_a_function_that_runs() {
+    let c = Catalogue::from_yaml(
+        &include_str!("fixtures/glue-entry.yaml").replace("registry.example", "reg.test"),
+    )
+    .unwrap();
+    let service = c.services.keys().next().unwrap().to_string();
+    let f = FleetFile::from_yaml(
+        "fleet: f\nhosts:\n  n1:\n    kind: node\n    gpus: []\n    bind: 127.0.0.1\n    ports: {from: 8300, to: 8310}\n    mount_roots: []\n",
+    )
+    .unwrap();
+    let need = RecipeReqs {
+        recipe: "r".into(),
+        models: Default::default(),
+        services: [(service.clone(), ServiceReq { concurrency: 1 })].into(),
+    };
+    let (_, placed, ..) = derive_placed_each(&[need], &c, &f, &[]).unwrap();
+    let d = &placed.deployments[0];
+    let s = container_spec(d, Some("f")).unwrap();
+    let live = Live {
+        host: d.placement.host.clone(),
+        id: ContainerId("c".into()),
+        deployment: d.name.clone(),
+        name: s.name.clone(),
+        state: ContainerState::Running,
+        spec_hash: s.labels.get(LABEL_SPEC_HASH).cloned(),
+        fleet: Some("f".into()),
+        image: s.image.clone(),
+        port: Some(d.placement.port.into_inner()),
+    };
+    let (_, placed, refused, forgotten) =
+        derive_placed_each(&[], &c, &f, std::slice::from_ref(&live)).unwrap();
+    assert!(refused.is_empty() && forgotten.is_empty());
+    let plan = make_plan(
+        "f",
+        &placed,
+        std::slice::from_ref(&live),
+        None,
+        &Default::default(),
+    )
+    .unwrap();
+    let of: Vec<_> = plan
+        .items
+        .iter()
+        .map(|i| (i.name.to_string(), i.action))
+        .collect();
+    assert_eq!(of, [(format!("{service}-0"), Action::Keep)]);
+    // of another fleet it is nobody's here
+    let theirs = Live {
+        fleet: Some("g".into()),
+        ..live
+    };
+    let (_, placed, ..) = derive_placed_each(&[], &c, &f, &[theirs]).unwrap();
+    assert!(placed.deployments.is_empty());
+}

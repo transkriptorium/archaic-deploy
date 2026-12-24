@@ -1675,3 +1675,37 @@ async fn a_refused_recipe_stands_at_the_top_and_stops_no_other() {
     assert_eq!((code, out.as_str()), (1, ""), "{err}");
     assert!(err.contains("recipe lost: model org/none"), "{err}");
 }
+
+/// Nothing is there to be deleted, and everything else is done: a recipe is still refused, so it is a 1. What waits for a place is
+/// not said to be kept and dead.
+#[tokio::test]
+async fn a_refused_recipe_is_a_1_also_when_all_else_is_done() {
+    let lost = ["--recipes", "lost", "--force-leases", "--wait-secs", "5"];
+    let f = Fake::with(applied());
+    let (code, out, err) = run("apply", "transcribe-pages", &lost, &f, true).await;
+    assert_eq!(code, 1, "{out}{err}");
+    assert!(f.calls().is_empty(), "{:?}", f.calls());
+    assert!(
+        out.lines().last().unwrap().starts_with("nothing was done"),
+        "{out}"
+    );
+    // the language model is missing, and a stray one has the card
+    let mut live = applied();
+    live.retain(|c| !c.deployment.as_ref().starts_with("vllm"));
+    let mut other = stray("stray-0", "example");
+    other.port = None;
+    live.push(other);
+    let f = Arc::new(Fake {
+        st: made((live, vec![])),
+        taken: 48000,
+        ..Fake::default()
+    });
+    let (code, out, err) = run("apply", "transcribe-pages", &lost, &f, true).await;
+    assert_eq!(code, 1, "{out}{err}");
+    assert!(
+        out.contains("WAITS vllm-") && out.contains("while stray-0 stays"),
+        "{out}"
+    );
+    assert!(!out.contains("is kept and is not ready"), "{out}");
+    assert!(f.calls().is_empty(), "{:?}", f.calls());
+}
