@@ -69,6 +69,9 @@ enum Cmd {
         /// How long one image pull may take (GPU images are large).
         #[arg(long, default_value_t = 1800)]
         pull_timeout_secs: u64,
+        /// How long an old container may go on with its last calls after a new one of its deployment has taken over.
+        #[arg(long, default_value_t = 600)]
+        drain_secs: u64,
     },
     /// Forget the control and this node's key.
     Unpair {
@@ -113,6 +116,7 @@ async fn go(a: Args) -> Result<(), String> {
             heartbeat_secs,
             tell_all_containers,
             pull_timeout_secs,
+            drain_secs,
         } => {
             let state = NodeState::load(&state_dir)?;
             let mut docker = DockerRuntime::connect_local()
@@ -161,6 +165,7 @@ async fn go(a: Args) -> Result<(), String> {
                 DockerRuntime::connect_local().map_err(|e| e.to_string())?,
             ));
             cfg.tell_all_containers = tell_all_containers;
+            cfg.drain = std::time::Duration::from_secs(drain_secs);
             cfg.weights = weights;
             cfg.allow_registries = vec![registry];
             cfg.mount_roots = mount_roots.into_iter().chain(rw_roots).collect();

@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use archaic_deploy_core::{
-    ApplyStep, Deployment, DeploymentName, GpuInfo, ManagedContainer, PlanItem, Status,
+    ApplyStep, ContainerId, Deployment, DeploymentName, GpuInfo, ManagedContainer, PlanItem, Status,
 };
 use serde::{Deserialize, Serialize};
 
@@ -40,6 +40,21 @@ pub struct Heartbeat {
     /// The plan id of the desired state the node holds.
     pub desired_plan: Option<String>,
     pub key_age_days: u32,
+    /// Old containers that end their last calls: a new one of the same deployment has the calls already. They go by themselves, so a
+    /// plan leaves them out. Sent only to a control that says its version: an older one refuses a field it does not know.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub draining: Vec<Draining>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Draining {
+    pub deployment: DeploymentName,
+    pub container: ContainerId,
+    /// The calls that it still has.
+    pub calls: u32,
+    /// Unix seconds: then it is stopped, with calls or without.
+    pub until: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

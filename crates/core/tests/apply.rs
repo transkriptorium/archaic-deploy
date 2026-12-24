@@ -104,6 +104,7 @@ fn opts() -> ApplyOpts {
         looked_after: Default::default(),
         wait: Duration::from_secs(5),
         poll: Duration::from_millis(1),
+        handover: None,
     }
 }
 

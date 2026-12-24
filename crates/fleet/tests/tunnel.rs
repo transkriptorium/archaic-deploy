@@ -387,6 +387,7 @@ fn heartbeat() -> Heartbeat {
         ],
         desired_plan: Some("plan-1".into()),
         key_age_days: 3,
+        draining: vec![],
     }
 }
 

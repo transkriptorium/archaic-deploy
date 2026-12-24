@@ -10,7 +10,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::http::{Method, Request, Response, StatusCode, header};
+use axum::http::{HeaderValue, Method, Request, Response, StatusCode, header};
 use axum::response::IntoResponse;
 use futures_util::Stream;
 use http_body_util::BodyExt;
@@ -293,9 +293,13 @@ impl NodeConn {
     /// forever. The body is not covered: the caller bounds it.
     pub async fn send_within(
         &self,
-        req: Request<Body>,
+        mut req: Request<Body>,
         timeout: Duration,
     ) -> Result<Response<Incoming>, TunnelError> {
+        // so that the node knows what this side can read
+        let version = HeaderValue::from_static(env!("CARGO_PKG_VERSION"));
+        req.headers_mut()
+            .insert(archaic_deploy_core::VERSION_HEADER, version);
         let mut send = self.send.clone();
         let head = async {
             send.ready().await?;

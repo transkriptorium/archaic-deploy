@@ -1,6 +1,7 @@
 //! The node daemon: pairs with a control, dials out, heartbeats, reports hardware.
 
 pub mod apply;
+mod drain;
 pub mod hardware;
 pub mod owned;
 pub mod pair;
@@ -44,6 +45,7 @@ pub async fn unpair(
         "next.key",
         "next.crt",
         DESIRED_FILE,
+        crate::drain::FILE,
     ] {
         match std::fs::remove_file(dir.join(f)) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("{f}: {e}")),

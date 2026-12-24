@@ -15,15 +15,16 @@ use std::time::Duration;
 
 use archaic_deploy_catalogue::Store;
 use archaic_deploy_core::{
-    Action, ApplyOpts, ApplyStep, BoxFuture, Clock, ContainerSpec, ContainerState, Deployment,
-    DeploymentName, DeploymentsFile, Fail, Host, HostName, HostSpec, LABEL_SPEC_HASH, Lease, Live,
-    Manager, Plan, PlanItem, Probe, Skip, State, StepOutcome, Timing, apply_items, container_spec,
-    hash_of, wait_standing,
+    Action, ApplyOpts, ApplyStep, BoxFuture, Clock, ContainerId, ContainerSpec, ContainerState,
+    Deployment, DeploymentName, DeploymentsFile, Fail, Handover, Host, HostName, HostSpec,
+    LABEL_SPEC_HASH, Lease, Live, ManagedContainer, Manager, Plan, PlanItem, Probe, Skip, State,
+    StepOutcome, Timing, apply_items, container_spec, hash_of, wait_standing,
 };
 use archaic_deploy_fleet::wire::{ApplyEvent, Leases, NodeApply, NodeEvent, Phase};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{OwnedMutexGuard, broadcast};
 
+use crate::drain::Drain;
 use crate::owned::{AtItsAddress, is_owned};
 use crate::policy::PolicyHost;
 use crate::state::write_private;
@@ -73,12 +74,58 @@ pub struct Node {
     wait: Duration,
     poll: Duration,
     pull_timeout: Duration,
+    /// The calls that go through this node, and the old containers that end theirs.
+    pub(crate) drain: Arc<Drain>,
     /// The models on this machine, when it takes any.
     weights: Option<Arc<Store>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The calls of a phase's deployments change over to their new containers.
+struct Switch {
+    node: Arc<Node>,
+    given: Vec<Deployment>,
+    /// Those that have.
+    done: Mutex<BTreeSet<DeploymentName>>,
+}
+
+impl Handover for Switch {
+    fn hand_over<'a>(
+        &'a self,
+        name: &'a DeploymentName,
+        old: &'a ContainerId,
+    ) -> BoxFuture<'a, Result<bool, String>> {
+        Box::pin(async move {
+            let (n, d) = (&self.node, self.given.iter().find(|d| d.name == *name));
+            let d = d.ok_or_else(|| format!("{name} does not stay"))?;
+            let hash = hash_of(d).map_err(|e| e.to_string())?;
+            let all = n.host.list_managed().await.map_err(|e| e.to_string())?;
+            let of = |c: &ManagedContainer| c.labels.get(LABEL_SPEC_HASH).cloned();
+            let new = all.iter().find(|c| {
+                c.deployment == *name
+                    && c.id != *old
+                    && c.state == ContainerState::Running
+                    && is_owned(c, &n.fleet)
+                    && of(c).as_ref() == Some(&hash)
+            });
+            // a dead twin of the one that runs has nothing to hand over
+            let Some(new) = new else {
+                return Ok(true);
+            };
+            let was = all.iter().find(|c| c.id == *old).and_then(of);
+            n.drain.add(name, old, was, n.clock.now());
+            n.m.take_over(d.clone(), new);
+            lock(&self.done).insert(name.clone());
+            let idle = n.drain.close_if_idle(old);
+            if idle {
+                n.drain.forget(old);
+            }
+            Ok(idle)
+        })
+    }
 }
 
 impl Node {
@@ -95,6 +142,7 @@ impl Node {
         timing: Timing,
         poll: Duration,
         pull_timeout: Duration,
+        drain_for: Duration,
     ) -> Node {
         let desired = match std::fs::read(dir.join(DESIRED_FILE)) {
             Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|e| {
@@ -124,7 +172,10 @@ impl Node {
         ));
         m.set_fleet(Some(fleet.clone()));
         m.set_adopt_by_hash(true);
+        let wanted = desired.deployments.iter().filter_map(|d| hash_of(d).ok());
+        let drain = Drain::load(dir.clone(), drain_for.as_secs(), &wanted.collect());
         let node = Node {
+            drain,
             host,
             check_all: Box::new(move |s| check.check_all(s)),
             m,
@@ -240,6 +291,22 @@ impl Node {
     pub async fn tick(&self) {
         let _g = self.busy.lock().await;
         self.m.reconcile().await;
+    }
+
+    /// Stops the old containers that have ended their calls, or whose time is up. Also during a phase, which can last long.
+    pub async fn end_old_ones(&self) {
+        // while the new one can't take calls, the old one does
+        let needed = |n: &DeploymentName| {
+            self.m.status(n).is_some_and(|s| {
+                !s.held && matches!(s.state, State::Starting | State::Loading | State::Failed)
+            })
+        };
+        for id in self.drain.due(self.clock.now(), &needed) {
+            match self.host.stop(&id).await {
+                Ok(()) => self.drain.forget(&id),
+                Err(e) => eprintln!("{}: not stopped, tried again: {e}", id.0),
+            }
+        }
     }
 
     /// Nothing changes but by the caller: `None` while a phase runs; otherwise both
@@ -547,6 +614,20 @@ impl Node {
         }
         let hosts = [(self.me.clone(), self.host.clone())].into();
         let given = self.file(a.deployments.clone());
+        // One that was ending its calls is wanted again: it stays. One that is being stopped is gone in a moment, and made anew.
+        let wanted: BTreeSet<String> = a
+            .deployments
+            .iter()
+            .filter_map(|d| hash_of(d).ok())
+            .collect();
+        while !self.drain.keep(&wanted) {
+            tokio::time::sleep(self.poll).await;
+        }
+        let switch = Arc::new(Switch {
+            node: self.clone(),
+            given: a.deployments.clone(),
+            done: Mutex::default(),
+        });
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ApplyStep>();
         let forward = {
             let (tell, a) = (tell.clone(), a.clone());
@@ -617,6 +698,7 @@ impl Node {
                 looked_after: everything.clone(),
                 wait,
                 poll: self.poll,
+                handover: Some(switch.clone()),
             };
             let probe = self.probe.clone();
             apply_items(&plan, &given, &live, &hosts, probe, &opts, &late, &tx).await
@@ -656,6 +738,7 @@ impl Node {
             eprintln!("plan {} phase {:?}: {e}", a.plan_id, a.phase);
             not_started(e, &touched);
         }
+        let switched = lock(&switch.done).clone();
         // An item left alone keeps what it had; one that changed takes the new
         // declaration; a stopped one without a new declaration is forgotten.
         let untouched: BTreeSet<_> = changing
@@ -681,6 +764,7 @@ impl Node {
                 old.name == new.name
                     && hash_of(old).ok() != hash_of(new).ok()
                     && !late.contains(&old.name)
+                    && !switched.contains(&old.name)
                     && runs(old)
             })
         };
@@ -712,7 +796,7 @@ impl Node {
         for d in a
             .deployments
             .iter()
-            .filter(|d| !untouched.contains(&d.name) && !goes_on(d))
+            .filter(|d| switched.contains(&d.name) || !untouched.contains(&d.name) && !goes_on(d))
         {
             next.insert(d.name.clone(), d.clone());
         }
@@ -726,7 +810,9 @@ impl Node {
                 .filter(|d| goes_on(d))
                 .map(|d| &d.name)
                 .collect();
-            let again = |d: &&Deployment| started.contains(&d.name) && !kept.contains(&d.name);
+            let again = |d: &&Deployment| {
+                started.contains(&d.name) && !kept.contains(&d.name) && !switched.contains(&d.name)
+            };
             let rest = next.iter().filter(|d| !again(d)).cloned();
             if let Err(e) = self.m.adopt(&self.file(rest.collect())).await {
                 eprintln!("adopt: {e}");

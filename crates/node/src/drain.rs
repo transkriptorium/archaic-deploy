@@ -1,0 +1,207 @@
+//! Calls change over before a container stops. The node counts the calls that go through it, per container. When a new container of a
+//! deployment has taken over, the old one gets no new calls, ends those it has, and is stopped after the last one, or when its time
+//! is up.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use archaic_deploy_core::{ContainerId, DeploymentName};
+use archaic_deploy_fleet::wire::Draining;
+use serde::{Deserialize, Serialize};
+
+use crate::state::write_private;
+
+/// So that a node that is started again stops what it was about to stop. A file of its own: an older node drops a `desired.json` with
+/// a field that it does not know.
+pub(crate) const FILE: &str = "draining.json";
+
+/// An old container that ends its last calls.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Left {
+    deployment: DeploymentName,
+    container: ContainerId,
+    /// The content that it runs.
+    hash: Option<String>,
+    /// Unix seconds: then it is stopped, with calls or without.
+    until: u64,
+}
+
+#[derive(Default)]
+struct Inner {
+    calls: HashMap<ContainerId, u32>,
+    /// About to be stopped: no call gets in any more.
+    closed: HashSet<ContainerId>,
+    left: Vec<Left>,
+}
+
+pub(crate) struct Drain {
+    dir: PathBuf,
+    secs: u64,
+    inner: Mutex<Inner>,
+}
+
+/// A call that is going on, until this is dropped.
+pub(crate) struct Call {
+    of: Arc<Drain>,
+    to: ContainerId,
+}
+
+impl Drop for Call {
+    fn drop(&mut self) {
+        let mut g = self.of.lock();
+        if let Some(n) = g.calls.get_mut(&self.to) {
+            *n -= 1;
+            if *n == 0 {
+                g.calls.remove(&self.to);
+            }
+        }
+    }
+}
+
+impl Drain {
+    /// What was written down, without what runs one of `wanted`: the node was started again before the new one had taken over, or it
+    /// was put back since.
+    pub(crate) fn load(dir: PathBuf, secs: u64, wanted: &BTreeSet<String>) -> Arc<Drain> {
+        let mut left: Vec<Left> = match std::fs::read(dir.join(FILE)) {
+            Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|e| {
+                eprintln!("{FILE}: {e}");
+                vec![]
+            }),
+            Err(_) => vec![],
+        };
+        left.retain(|l| l.hash.as_ref().is_none_or(|h| !wanted.contains(h)));
+        let inner = Mutex::new(Inner {
+            left,
+            ..Inner::default()
+        });
+        Arc::new(Drain { dir, secs, inner })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write(&self, g: &Inner) {
+        let bytes = serde_json::to_vec_pretty(&g.left).expect("serialises");
+        if let Err(e) = write_private(&self.dir, FILE, &bytes) {
+            eprintln!("{e}");
+        }
+    }
+
+    /// `None`: that container is being stopped, so look again where calls go now.
+    pub(crate) fn enter(self: &Arc<Self>, to: &ContainerId) -> Option<Call> {
+        let mut g = self.lock();
+        if g.closed.contains(to) {
+            return None;
+        }
+        *g.calls.entry(to.clone()).or_default() += 1;
+        Some(Call {
+            of: self.clone(),
+            to: to.clone(),
+        })
+    }
+
+    /// `old` gets no new calls from now on: the caller has switched to the new one. Before that it is on the list, so that a call
+    /// finds one of the two at any time (`old_of`).
+    pub(crate) fn add(
+        &self,
+        name: &DeploymentName,
+        old: &ContainerId,
+        hash: Option<String>,
+        now: u64,
+    ) {
+        let mut g = self.lock();
+        g.left.retain(|l| l.container != *old);
+        g.left.push(Left {
+            deployment: name.clone(),
+            container: old.clone(),
+            hash,
+            until: now + self.secs,
+        });
+        self.write(&g);
+    }
+
+    /// True when it has no calls, and then it gets none any more.
+    pub(crate) fn close_if_idle(&self, id: &ContainerId) -> bool {
+        let mut g = self.lock();
+        let idle = !g.calls.contains_key(id);
+        if idle {
+            g.closed.insert(id.clone());
+        }
+        idle
+    }
+
+    /// It is stopped, or somebody else stops it.
+    pub(crate) fn forget(&self, id: &ContainerId) {
+        let mut g = self.lock();
+        g.left.retain(|l| l.container != *id);
+        self.write(&g);
+    }
+
+    /// The old ones of `name` that still take calls when the new one can't.
+    pub(crate) fn old_of(&self, name: &DeploymentName) -> Vec<ContainerId> {
+        let g = self.lock();
+        let of = |l: &&Left| l.deployment == *name && !g.closed.contains(&l.container);
+        g.left
+            .iter()
+            .filter(of)
+            .map(|l| l.container.clone())
+            .collect()
+    }
+
+    /// Those that can be stopped now; no call gets in any more. `needed`: the new one of that name can't take calls just now.
+    pub(crate) fn due(
+        &self,
+        now: u64,
+        needed: &dyn Fn(&DeploymentName) -> bool,
+    ) -> Vec<ContainerId> {
+        let mut g = self.lock();
+        let Inner {
+            calls,
+            closed,
+            left,
+        } = &mut *g;
+        let over = |l: &&Left| {
+            closed.contains(&l.container)
+                || !needed(&l.deployment) && (!calls.contains_key(&l.container) || now >= l.until)
+        };
+        let ids: Vec<ContainerId> = left
+            .iter()
+            .filter(over)
+            .map(|l| l.container.clone())
+            .collect();
+        closed.extend(ids.iter().cloned());
+        ids
+    }
+
+    /// The content of one of them is wanted again: it stays. False while one is being stopped, so that nobody takes over what goes.
+    pub(crate) fn keep(&self, wanted: &BTreeSet<String>) -> bool {
+        let mut g = self.lock();
+        let back = |l: &Left| l.hash.as_ref().is_some_and(|h| wanted.contains(h));
+        if g.left
+            .iter()
+            .any(|l| back(l) && g.closed.contains(&l.container))
+        {
+            return false;
+        }
+        let before = g.left.len();
+        g.left.retain(|l| !back(l));
+        if g.left.len() != before {
+            self.write(&g);
+        }
+        true
+    }
+
+    /// For the heartbeat.
+    pub(crate) fn standing(&self) -> Vec<Draining> {
+        let g = self.lock();
+        let one = |l: &Left| Draining {
+            deployment: l.deployment.clone(),
+            container: l.container.clone(),
+            calls: g.calls.get(&l.container).copied().unwrap_or(0),
+            until: l.until,
+        };
+        g.left.iter().map(one).collect()
+    }
+}

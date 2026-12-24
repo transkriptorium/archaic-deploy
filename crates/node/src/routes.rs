@@ -10,7 +10,7 @@ use archaic_deploy_fleet::wire::{Leases, NodeApply, RotateRequest};
 use axum::body::Body;
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::sse::{KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post, put};
@@ -123,7 +123,9 @@ async fn rotate(
 }
 
 /// Heartbeats on the interval, and each apply step as it happens.
-async fn events(State(ctx): State<Arc<Ctx>>) -> impl IntoResponse {
+async fn events(State(ctx): State<Arc<Ctx>>, headers: HeaderMap) -> impl IntoResponse {
+    let knows = headers.contains_key(archaic_deploy_core::VERSION_HEADER);
+    ctx.knows.store(knows, std::sync::atomic::Ordering::Relaxed);
     let rx = ctx.node.subscribe();
     let mut tick = tokio::time::interval(ctx.every);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);

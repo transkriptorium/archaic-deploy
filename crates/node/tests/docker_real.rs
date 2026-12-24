@@ -121,6 +121,7 @@ async fn images_really_are_pulled_by_digest() {
             },
             Duration::from_millis(100),
             Duration::from_secs(300),
+            Duration::from_secs(600),
         )
         .await,
     );

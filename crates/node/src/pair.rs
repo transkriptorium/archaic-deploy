@@ -33,6 +33,7 @@ pub async fn pair(bundle: &str, dir: &Path, now: u64) -> Result<ControlPin, Stri
         "node.crt",
         "next.key",
         crate::DESIRED_FILE,
+        crate::drain::FILE,
     ]
     .iter()
     .any(|f| dir.join(f).exists())

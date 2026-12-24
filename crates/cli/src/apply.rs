@@ -107,6 +107,8 @@ pub(crate) async fn apply(c: Computed, probe: Probe, o: &Opts<'_>, out: &mut dyn
         looked_after: c.managed.clone(),
         wait: o.wait,
         poll: o.poll,
+        // clients call the containers themselves
+        handover: None,
     };
     let server = c.server.map(Arc::new);
     let late = || -> archaic_deploy_core::BoxFuture<'static, R<_>> {

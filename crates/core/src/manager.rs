@@ -398,6 +398,28 @@ impl Manager {
         self.apply_with(file, false).await
     }
 
+    /// `d` is what `name` is from now on, and `c`, which was just seen ready, is its container. In one step: nobody finds it missing or
+    /// loading in between. Whoever holds a lease keeps it. What ran before is not stopped here.
+    pub fn take_over(&self, d: Deployment, c: &ManagedContainer) {
+        let ours = self.started(c);
+        let now = self.clock.now();
+        let mut g = self.lock();
+        let before = g.entries.get(&d.name);
+        if before.is_some_and(|e| e.container.as_ref() == Some(&c.id) && e.state == State::Ready) {
+            return;
+        }
+        let generation = before.map(|e| (e.generation, e.leases));
+        let mut e = Entry::new(d, self.next_generation());
+        if let Some((generation, leases)) = generation {
+            (e.generation, e.leases) = (generation, leases);
+        }
+        e.from_file = true;
+        e.take(c, ours, now);
+        e.state = State::Ready;
+        e.last_used = Some(now);
+        g.entries.insert(e.d.name.clone(), e);
+    }
+
     async fn apply_with(&self, file: &DeploymentsFile, launch: bool) -> Result<(), ManagerError> {
         let mut errors = Vec::new();
         // Validate the whole new set first: an invalid declaration leaves the old one running.

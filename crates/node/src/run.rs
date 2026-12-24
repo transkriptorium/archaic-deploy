@@ -74,6 +74,8 @@ pub struct RunCfg {
     pub svc_timeout: Duration,
     /// The most bytes a proxied request or response body may carry.
     pub svc_max_body: usize,
+    /// How long an old container may go on with its last calls after a new one has taken over.
+    pub drain: Duration,
     /// Where models lie on this machine. Its folder must be one of the policy's read-only roots.
     pub weights: Option<Arc<Store>>,
 }
@@ -96,6 +98,7 @@ impl RunCfg {
             pull_timeout: Duration::from_secs(30 * 60),
             svc_timeout: Duration::from_secs(10 * 60),
             svc_max_body: 1 << 30,
+            drain: Duration::from_secs(600),
             weights: None,
         }
     }
@@ -142,6 +145,8 @@ pub(crate) struct Ctx {
     pub(crate) gone: std::sync::atomic::AtomicBool,
     pub(crate) svc_timeout: Duration,
     pub(crate) svc_max_body: usize,
+    /// The control says its version, so it can read what an older one refuses.
+    pub(crate) knows: std::sync::atomic::AtomicBool,
 }
 
 impl Ctx {
@@ -161,14 +166,26 @@ impl Ctx {
             })
         };
         // the plan first: whoever reads its name in a heartbeat finds its services there too
-        let stands = || (self.node.desired_plan(), self.node.manager().statuses());
-        let (containers, (desired_plan, statuses)) = of_one_moment(list, stands).await;
+        let stands = || {
+            let old = self.node.drain.standing();
+            (
+                self.node.desired_plan(),
+                self.node.manager().statuses(),
+                old,
+            )
+        };
+        let (containers, (desired_plan, statuses, mut draining)) =
+            of_one_moment(list, stands).await;
         let roots = self.roots.clone();
         let hardware = tokio::task::spawn_blocking(move || hardware(&roots, &gpus))
             .await
             .expect("hardware probe");
         let now = self.node.now();
+        if !self.knows.load(Ordering::Relaxed) {
+            draining.clear();
+        }
         Heartbeat {
+            draining,
             seq: self.seq.fetch_add(1, Ordering::Relaxed) + 1,
             at: now,
             hardware,
@@ -338,6 +355,7 @@ pub async fn run<H: Host + 'static>(
             cfg.timing.clone(),
             cfg.poll,
             cfg.pull_timeout,
+            cfg.drain,
         )
         .await
         .with_weights(cfg.weights),
@@ -361,6 +379,15 @@ pub async fn run<H: Host + 'static>(
             loop {
                 node.tick().await;
                 tokio::time::sleep(cfg.tick).await;
+            }
+        }
+    };
+    let drain = {
+        let node = node.clone();
+        async move {
+            loop {
+                node.end_old_ones().await;
+                tokio::time::sleep(cfg.poll).await;
             }
         }
     };
@@ -390,6 +417,7 @@ pub async fn run<H: Host + 'static>(
         gone: Default::default(),
         svc_timeout: cfg.svc_timeout,
         svc_max_body: cfg.svc_max_body,
+        knows: Default::default(),
     });
     let router = crate::routes::router(ctx.clone());
     let connect = async {
@@ -438,7 +466,8 @@ pub async fn run<H: Host + 'static>(
             wait = (wait * 2).min(cfg.backoff_max);
         }
     };
-    let mut main = std::pin::pin!(async { tokio::join!(reconcile, connect, figures.run(), clean) });
+    let mut main =
+        std::pin::pin!(async { tokio::join!(reconcile, connect, figures.run(), clean, drain) });
     tokio::select! {
         _ = &mut main => {}
         // The control unpaired this node: its pin is gone. Keep the tunnel up a moment
