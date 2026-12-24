@@ -44,6 +44,9 @@ pub struct MlflowCfg {
     pub plain_http: bool,
     /// How long the whole list may take, and any other question.
     pub timeout: Duration,
+    /// Where models of ours lie besides MLflow's own store: `s3://bucket/folder`. A question for the files of a model makes MLflow
+    /// connect to the place that stands in its run, whoever wrote it there: so nothing is asked about any other place.
+    pub stores: Vec<String>,
 }
 
 impl MlflowCfg {
@@ -53,7 +56,30 @@ impl MlflowCfg {
             account: None,
             plain_http: false,
             timeout: Duration::from_secs(120),
+            stores: vec![],
         }
+    }
+
+    /// Whether `uri` is a place of ours.
+    fn has(&self, uri: &str) -> bool {
+        if uri.split('/').any(|p| p == "..") {
+            return false;
+        }
+        let own = |u: Url| match u.scheme() {
+            // without a host it is the server's own store
+            "mlflow-artifacts" if u.host().is_none() => true,
+            "mlflow-artifacts" | "http" | "https" => {
+                u.host_str() == self.url.host_str()
+                    && u.port_or_known_default() == self.url.port_or_known_default()
+            }
+            _ => false,
+        };
+        let within = |s: &String| {
+            let s = s.trim_end_matches('/');
+            let rest = uri.strip_prefix(s);
+            !s.is_empty() && rest.is_some_and(|r| r.is_empty() || r.starts_with('/'))
+        };
+        Url::parse(uri).is_ok_and(own) || self.stores.iter().any(within)
     }
 }
 
@@ -333,6 +359,35 @@ impl Mlflow {
         Ok(a.run)
     }
 
+    /// Where a logged model says that its files are.
+    async fn logged(&self, id: &str) -> R<String> {
+        #[derive(Deserialize)]
+        struct Answer {
+            model: Logged,
+        }
+        #[derive(Deserialize)]
+        struct Logged {
+            info: Info,
+        }
+        let a: Answer = self.api(&format!("logged-models/{id}"), &[]).await?;
+        Ok(a.model.info.artifact_uri)
+    }
+
+    /// Before the first question about files: see `MlflowCfg::stores`.
+    async fn in_our_stores(&self, place: &Place, run: Option<&Run>) -> R<()> {
+        let uri = match (place, run) {
+            (Place::Run { .. }, Some(r)) => r.info.artifact_uri.clone(),
+            (Place::Run { id, .. }, None) => self.run(id).await?.info.artifact_uri,
+            (Place::Logged { id }, _) => self.logged(id).await?,
+        };
+        match self.cfg.has(&uri) {
+            true => Ok(()),
+            false => unusable(
+                "its files lie outside of MLflow's own store and of those that the settings name (`stores`), so they are not asked for",
+            ),
+        }
+    }
+
     /// Where the files are, by what the version calls its source. `run` is the version's, when it has one.
     fn place(v: &Version, run: Option<&Run>) -> R<Place> {
         const NOT_OURS: &str = "its files are neither in its run nor in a logged model of MLflow";
@@ -451,7 +506,12 @@ impl Mlflow {
             }
         }
         // what cannot be used is said when somebody asks for its files
-        let size = match Self::place(v, run.as_ref()) {
+        let place = match Self::place(v, run.as_ref()) {
+            Ok(p) => self.in_our_stores(&p, run.as_ref()).await.map(|()| p),
+            Err(e) => Err(e),
+        };
+        let elsewhere = matches!(place, Err(SourceError::Unusable(_)));
+        let size = match place {
             Ok(p) => match self.walk(&p).await {
                 Ok(f) => Some(f.iter().map(|f| f.size).fold(0, u64::saturating_add)),
                 Err(SourceError::Unusable(_) | SourceError::NotThere(_)) => None,
@@ -460,11 +520,14 @@ impl Mlflow {
                     None
                 }
             },
-            Err(_) => None,
+            Err(SourceError::Unusable(_) | SourceError::NotThere(_)) => None,
+            Err(e) => {
+                failed.get_or_insert(e);
+                None
+            }
         };
         // of a run that is not there one cannot tell yet
-        let outside =
-            Self::place(v, run.as_ref()).is_err() && (run.is_some() || v.run_id.is_empty());
+        let outside = elsewhere && (run.is_some() || v.run_id.is_empty());
         let metrics = run.iter().flat_map(|r| those::<Metric>(&r.data.metrics));
         let mut measures: Vec<Measure> = metrics
             .filter_map(|m| {
@@ -625,7 +688,9 @@ impl Mlflow {
             true => Some(self.run(&v.run_id).await?),
             false => None,
         };
-        Self::place(&v, run.as_ref())
+        let place = Self::place(&v, run.as_ref())?;
+        self.in_our_stores(&place, run.as_ref()).await?;
+        Ok(place)
     }
 }
 

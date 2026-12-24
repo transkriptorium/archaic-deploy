@@ -154,6 +154,88 @@ async fn a_file_is_fetched_from_no_other_host() {
     assert!(other.asked().is_empty());
 }
 
+/// Whoever could once write into the registry has left an address of his own wherever one fits. Nobody calls it: not we, and we don't
+/// bring MLflow to it either, by asking for the files of a run that lie there.
+#[tokio::test]
+async fn an_address_that_a_stranger_wrote_is_never_called() {
+    let f = Fake::start().await;
+    let theirs = Fake::start().await;
+    let at = theirs.url();
+    f.set(|s| {
+        let sources = [
+            format!("{at}/x"),
+            format!("{at}/a/model"),
+            format!("runs:/{RUN}/model"),
+            format!("models:/{LOGGED}"),
+        ];
+        let made = (1..).zip(sources).map(|(n, source)| {
+            let mut v = version(&n.to_string(), &source, RUN);
+            v["run_link"] = json!(format!("{at}/run"));
+            v["description"] = json!(format!("see {at}/more"));
+            v["tags"] = json!([{"key": "archaic.data", "value": format!("{at}/data")}]);
+            v
+        });
+        s.versions = made.collect();
+        s.artifact_uri = format!("{at}/a");
+        s.logged_uri = format!("{at}/m");
+    });
+    let m = mlflow(&f);
+    let all = listed(&f).await;
+    assert_eq!(all.len(), 4);
+    for v in &all {
+        assert_eq!(v.facts.size_bytes, None);
+        let r = m.files(v).await;
+        assert!(
+            matches!(r, Err(SourceError::Unusable(_))),
+            "{}: {r:?}",
+            v.version
+        );
+        assert!(m.read(v, &file("model.pt", 1), 0).await.is_err());
+    }
+    assert!(theirs.asked().is_empty(), "{:?}", theirs.asked());
+    let asked = f.asked().join("\n");
+    assert!(!asked.contains("artifact"), "{asked}");
+}
+
+/// Which places are ours: MLflow's own store, its own address, and what the settings name.
+#[tokio::test]
+async fn files_are_asked_for_only_in_our_own_stores() {
+    let f = Fake::start().await;
+    let own = f.url();
+    let mut c = cfg(&f);
+    c.stores = vec!["s3://ours/models/".into()];
+    for (uri, ours) in [
+        ("mlflow-artifacts:/0/a".to_owned(), true),
+        (
+            format!("{own}/api/2.0/mlflow-artifacts/artifacts/0/a"),
+            true,
+        ),
+        ("s3://ours/models".into(), true),
+        ("s3://ours/models/7/a".into(), true),
+        ("s3://ours/models-of-another/7".into(), false),
+        ("s3://ours/models/../theirs".into(), false),
+        ("s3://theirs/7".into(), false),
+        ("mlflow-artifacts://probe.example/0".into(), false),
+        ("http://probe.example/x".into(), false),
+        ("ftp://probe.example/x".into(), false),
+        ("/etc".into(), false),
+        ("file:///etc".into(), false),
+        (String::new(), false),
+    ] {
+        f.set(|s| {
+            s.versions = vec![version("1", &format!("runs:/{RUN}/model"), RUN)];
+            s.artifact_uri = uri.clone();
+        });
+        // a reader of its own for each, as it keeps what it has seen
+        let m = Mlflow::new(c.clone()).unwrap();
+        let before = f.asked().len();
+        let size = m.list().await.unwrap().models[0].facts.size_bytes;
+        assert_eq!(size.is_some(), ours, "{uri}");
+        let asked = f.asked()[before..].join("\n");
+        assert_eq!(asked.contains("artifacts/list"), ours, "{uri}: {asked}");
+    }
+}
+
 #[tokio::test]
 async fn text_from_outside_is_cleaned_and_odd_names_are_left_out() {
     let f = Fake::start().await;

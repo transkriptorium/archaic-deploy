@@ -21,6 +21,10 @@ A changed service no longer has a gap. **Update the control first, then the node
 - To bring a dead container back counts as something done in the last line.
 - An error in a catalogue, a hosts file, a deployments file or our facts of models no longer says the value that it found: a key in the wrong place is not to be on a screen or in a log.
 
+### Models
+
+- **Files in MLflow are asked for only in our own stores.** Such a question makes MLflow connect to the place that stands in the run or logged model, whoever wrote it there, and an older MLflow does not check which. A model whose files lie in a bucket needs that bucket in the settings now (`MlflowCfg::stores`), or its size is not known and it cannot be fetched.
+
 ### API
 
 - `ApplyOpts` has `handover` (`None`: as before), with the trait `Handover`; `Manager::take_over`; `without_value`; `Heartbeat` has `draining`, and `RunCfg` has `drain`. A dead container that is brought back has a step `Started`.

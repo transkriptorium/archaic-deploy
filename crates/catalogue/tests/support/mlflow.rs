@@ -134,6 +134,9 @@ pub struct Shelf {
     /// With which `raw` is answered; 0 is 200.
     pub raw_status: u16,
     pub metrics: Value,
+    /// Where the run says that its files are, and where the logged model does.
+    pub artifact_uri: String,
+    pub logged_uri: String,
     pub redirect_files: Option<String>,
     pub hang: bool,
     /// Every answer of the API is this instead.
@@ -171,6 +174,8 @@ impl Fake {
             (format!("{LOGGED}/sub/config.json"), b"{}".to_vec()),
         ];
         let shelf = Shelf {
+            artifact_uri: format!("mlflow-artifacts:/0/{RUN}/artifacts"),
+            logged_uri: format!("mlflow-artifacts:/0/models/{LOGGED}/artifacts"),
             models: vec![
                 json!({"name": "empty-one", "creation_timestamp": 1}),
                 json!({"name": "lines-htr", "creation_timestamp": 1,
@@ -337,6 +342,19 @@ async fn answer(State(shelf): State<Arc<Mutex<Shelf>>>, req: Request) -> Respons
         }
         return folder(&s, id, &get("artifact_directory_path"));
     }
+    if let Some(id) = api.strip_prefix("logged-models/") {
+        if sick(id) {
+            return say(500, "{}");
+        }
+        let uri = s.logged_uri.clone();
+        return match id == LOGGED {
+            true => say(
+                200,
+                json!({"model": {"info": {"model_id": id, "artifact_uri": uri}}}).to_string(),
+            ),
+            false => gone("Logged Model"),
+        };
+    }
     match api {
         "registered-models/search" => return page(&s, s.models.clone(), &q, "registered_models"),
         "model-versions/search" => {
@@ -381,7 +399,7 @@ async fn answer(State(shelf): State<Arc<Mutex<Shelf>>>, req: Request) -> Respons
             if id != RUN {
                 return gone("Run");
             }
-            let uri = format!("mlflow-artifacts:/0/{RUN}/artifacts");
+            let uri = &s.artifact_uri;
             return say(200, json!({"run": {"info": {"run_id": RUN, "artifact_uri": uri}, "data": {"metrics": s.metrics}}}).to_string());
         }
         "artifacts/list" => {

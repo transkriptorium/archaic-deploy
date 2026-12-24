@@ -12,6 +12,8 @@ A version's size and measures are asked for until its size is known, or its file
 
 A file that is longer or shorter than it was listed ends in an error. A change that keeps the length is seen only by the sum.
 
+**Nothing that stands in an entry of MLflow is ever called:** not its source, not a link, a tag or a description. But MLflow itself connects to the place where a run or a logged model says its files are, when somebody asks for the list of them, whoever wrote that place there. So files are asked for only where they lie in MLflow's own store (`mlflow-artifacts:/`), at its own address, or in a store that the settings name (`MlflowCfg::stores`, as `s3://bucket/folder`). Of any other model the list says all but its size, and its files are refused.
+
 A model is pinned by `sha256:` over the lines `<sha256>  <size>  <path>` of its files, sorted by path.
 
 ## What a model says of itself
