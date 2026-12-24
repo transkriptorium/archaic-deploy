@@ -81,6 +81,9 @@ fn host_err(e: Error) -> HostError {
 
 /// The longest one container, or their list, may take to be read.
 const ONE_WAIT: Duration = Duration::from_secs(3);
+/// The list says what runs without waiting for any container, so this long means that Docker itself is stuck. Shorter than what
+/// callers wait, so that they hear of it.
+const LIST_WAIT: Duration = Duration::from_secs(10);
 /// Containers read at once.
 const AT_ONCE: usize = 8;
 
@@ -246,16 +249,24 @@ impl DockerRuntime {
         Ok((state, made))
     }
 
-    /// The containers of deployments; `all`: also those that don't run.
-    async fn listed(&self, all: bool) -> Result<Vec<ContainerSummary>, HostError> {
-        let filters = HashMap::from([("label".to_string(), vec![LABEL_DEPLOYMENT.to_string()])]);
+    /// The containers of deployments, or only those of `running_of` that run: the ones of other fleets don't come into it then.
+    async fn listed(&self, running_of: Option<&str>) -> Result<Vec<ContainerSummary>, HostError> {
+        let of = running_of.map(|f| format!("{LABEL_FLEET}={f}"));
+        let labels = [LABEL_DEPLOYMENT.to_string()].into_iter().chain(of);
+        let filters = HashMap::from([("label".to_string(), labels.collect::<Vec<_>>())]);
         let opts = ListContainersOptionsBuilder::new()
-            .all(all)
+            .all(running_of.is_none())
             .filters(&filters)
             .build();
-        self.docker
-            .list_containers(Some(opts))
+        let listed = tokio::time::timeout(LIST_WAIT, self.docker.list_containers(Some(opts)));
+        listed
             .await
+            .map_err(|_| {
+                HostError::Unreachable(format!(
+                    "Docker on this machine doesn't answer: no list of its containers within {} s",
+                    LIST_WAIT.as_secs()
+                ))
+            })?
             .map_err(host_err)
     }
 
@@ -584,7 +595,7 @@ impl ContainerRuntime for DockerRuntime {
     }
 
     async fn list_managed(&self) -> Result<Vec<ManagedContainer>, HostError> {
-        let listed = self.listed(true).await?;
+        let listed = self.listed(None).await?;
         let all = futures_util::stream::iter(listed)
             .map(|c| self.managed(c))
             .buffered(AT_ONCE);
@@ -592,13 +603,13 @@ impl ContainerRuntime for DockerRuntime {
         all.into_iter().filter_map(Result::transpose).collect()
     }
 
-    async fn running(&self) -> Result<Vec<ManagedContainer>, HostError> {
+    async fn running(&self, fleet: &str) -> Result<Vec<ManagedContainer>, HostError> {
         let mut out = vec![];
         let runs = |c: &ContainerSummary| {
             c.state
                 .is_none_or(|s| s == ContainerSummaryStateEnum::RUNNING)
         };
-        for c in self.listed(false).await?.into_iter().filter(runs) {
+        for c in self.listed(Some(fleet)).await?.into_iter().filter(runs) {
             out.extend(self.managed(c).await?);
         }
         out.retain(|c| c.state == ContainerState::Running);

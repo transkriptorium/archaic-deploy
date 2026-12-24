@@ -119,7 +119,7 @@ impl ContainerRuntime for FakeHost {
         }
         Ok(self.0.lock().unwrap().containers.clone())
     }
-    async fn running(&self) -> Result<Vec<ManagedContainer>, HostError> {
+    async fn running(&self, _fleet: &str) -> Result<Vec<ManagedContainer>, HostError> {
         let mut all = self.0.lock().unwrap().containers.clone();
         all.retain(|c| c.state == ContainerState::Running);
         Ok(all)

@@ -27,7 +27,7 @@ pub async fn owned_running(
     host: &dyn ContainerRuntime,
     fleet: &str,
 ) -> Result<Vec<ManagedContainer>, HostError> {
-    let mut all = host.running().await?;
+    let mut all = host.running(fleet).await?;
     all.retain(|c| is_owned(c, fleet));
     Ok(all)
 }
