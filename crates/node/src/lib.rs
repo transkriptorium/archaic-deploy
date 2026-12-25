@@ -17,7 +17,7 @@ mod svc;
 #[cfg(test)]
 extern crate self as archaic_deploy_node;
 
-pub use apply::{DESIRED_FILE, Desired, Node, Refusal};
+pub use apply::{DESIRED_FILE, Desired, Kept, Node, Refusal};
 pub use hardware::{OptionalGpus, hardware};
 pub use owned::{owned_containers, stop_owned};
 pub use pair::pair;

@@ -27,7 +27,7 @@ use tokio::sync::{OwnedMutexGuard, broadcast};
 use crate::drain::Drain;
 use crate::owned::{AtItsAddress, is_owned};
 use crate::policy::PolicyHost;
-use crate::state::write_apart;
+use crate::state::{write_apart, write_private};
 
 pub const DESIRED_FILE: &str = "desired.json";
 /// Leases held per deployment at most; only zero or not matters to idle-stop.
@@ -54,7 +54,7 @@ pub enum Refusal {
 /// Why a service was not forgotten; nothing was changed.
 #[derive(Debug)]
 pub enum Kept {
-    /// A phase runs, or the service is just being started.
+    /// A phase runs.
     Busy,
     /// This node was not told to run it.
     Unknown,
@@ -62,6 +62,8 @@ pub enum Kept {
     Has(ContainerId),
     /// The runtime didn't say what there is.
     Host(HostError),
+    /// `desired.json` could not be written.
+    NotWritten(String),
 }
 
 type CheckAll = dyn Fn(&[ContainerSpec]) -> Result<(), String> + Send + Sync;
@@ -318,8 +320,14 @@ impl Node {
     }
 
     /// Forgets a service that has no container here, as when it rested or never got one: no plan can stop it, and until then it keeps its port. The runtime is
-    /// asked now, and nothing here ever stops a container.
-    pub async fn forget(&self, name: &DeploymentName) -> Result<(), Kept> {
+    /// asked now, and nothing here ever stops a container. In a task of its own: a caller who leaves in the middle must not leave it half forgotten.
+    pub async fn forget(self: &Arc<Self>, name: &DeploymentName) -> Result<(), Kept> {
+        let (node, name) = (self.clone(), name.clone());
+        let done = tokio::spawn(async move { node.forget_now(&name).await }).await;
+        done.unwrap_or_else(|e| Err(Kept::NotWritten(e.to_string())))
+    }
+
+    async fn forget_now(&self, name: &DeploymentName) -> Result<(), Kept> {
         let _g = self.hold().await.ok_or(Kept::Busy)?;
         let mut d = lock(&self.desired).clone();
         d.deployments.retain(|d| d.name != *name);
@@ -331,15 +339,17 @@ impl Node {
         if let Some(c) = all.iter().find(its) {
             return Err(Kept::Has(c.id.clone()));
         }
-        // it can have others to complain about; what counts is whether this one is gone
-        if let Err(e) = self.m.adopt(&self.file(d.deployments.clone())).await {
+        // the file first: what it still has comes back with the next start, and its port may have another service by then
+        let bytes = serde_json::to_vec_pretty(&d).expect("desired serialises");
+        let dir = self.dir.clone();
+        let write = move || write_private(&dir, DESIRED_FILE, &bytes);
+        let written = tokio::task::spawn_blocking(write).await;
+        let written = written.unwrap_or_else(|e| Err(e.to_string()));
+        written.map_err(Kept::NotWritten)?;
+        *lock(&self.desired) = d.clone();
+        if let Err(e) = self.m.adopt(&self.file(d.deployments)).await {
             eprintln!("adopt: {e}");
         }
-        if self.m.status(name).is_some() {
-            return Err(Kept::Busy);
-        }
-        self.write(&d).await;
-        *lock(&self.desired) = d;
         Ok(())
     }
 

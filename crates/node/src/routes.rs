@@ -277,6 +277,7 @@ async fn forget(State(ctx): State<Arc<Ctx>>, Path(n): Path<String>) -> Result<St
             format!("{n} has container {}: a plan stops it", id.0),
         )),
         Err(Kept::Host(e)) => Err(ManagerError::Host(e).into()),
+        Err(Kept::NotWritten(e)) => Err(Fail(StatusCode::INTERNAL_SERVER_ERROR, "disk", e)),
     }
 }
 

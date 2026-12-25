@@ -17,7 +17,7 @@ use archaic_deploy_core::{
 };
 use archaic_deploy_fleet::wire::{Heartbeat, NodeApply, NodeEvent, Phase};
 use archaic_deploy_fleet::{Limits, NodeConn, sse_events};
-use archaic_deploy_node::{DESIRED_FILE, Desired, NodeState, PolicyHost, RunCfg, run};
+use archaic_deploy_node::{DESIRED_FILE, Desired, Kept, Node, NodeState, PolicyHost, RunCfg, run};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use futures_util::{Stream, StreamExt};
@@ -876,6 +876,75 @@ async fn a_service_without_a_container_can_be_forgotten() {
     let acts = calls.iter().filter(|c| !c.starts_with("pull "));
     assert_eq!(acts.collect::<Vec<_>>(), ["start archaic-deploy-next"]);
     done(r);
+}
+
+/// A node by itself, with one service that rests.
+async fn resting(name: &str) -> (Arc<Node>, PathBuf) {
+    let dir = temp_dir(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    write_desired(&dir, vec![dep("lazy", 8301, true)]);
+    let policy = AgentPolicy::for_node("reg.test", vec![], vec![]).unwrap();
+    let host = PolicyHost::new(FakeHost::default(), policy, "fleet-a".into()).unwrap();
+    let node = Node::load(
+        Arc::new(host),
+        node1(),
+        "fleet-a".into(),
+        dir.clone(),
+        Arc::new(SwitchProbe::up()),
+        Arc::new(FakeClock::new(1_000)),
+        Timing::default(),
+        Duration::from_millis(10),
+        WAIT,
+        WAIT,
+    )
+    .await;
+    (Arc::new(node), dir)
+}
+
+/// The control hangs up in the middle: the service is there, or it is gone everywhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_caller_that_leaves_does_not_leave_a_service_half_forgotten() {
+    let mut left = 0;
+    for micros in (0..9_000).step_by(150) {
+        let (node, dir) = resting(&format!("forget-left-{micros}")).await;
+        let lazy = n("lazy");
+        let call = tokio::time::timeout(Duration::from_micros(micros), node.forget(&lazy));
+        left += u32::from(call.await.is_err());
+        // long enough for what goes on without the caller
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        eventually("it is whole", || {
+            let (run, kept) = (
+                node.manager().status(&lazy).is_some(),
+                !names(&dir).is_empty(),
+            );
+            run == kept
+        })
+        .await;
+        let gone = node.manager().status(&lazy).is_none();
+        let again = node.forget(&lazy).await;
+        assert_eq!(
+            gone,
+            matches!(again, Err(Kept::Unknown)),
+            "{micros}: {again:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    assert!(left > 0, "nobody left early");
+}
+
+#[tokio::test]
+async fn what_cannot_be_written_is_not_forgotten() {
+    let (node, dir) = resting("forget-disk").await;
+    // the file is written beside its place first
+    std::fs::create_dir_all(dir.join(format!("{DESIRED_FILE}.tmp/in-the-way"))).unwrap();
+    let said = node.forget(&n("lazy")).await;
+    assert!(matches!(said, Err(Kept::NotWritten(_))), "{said:?}");
+    assert!(node.manager().status(&n("lazy")).is_some());
+    assert_eq!(names(&dir), ["lazy"]);
+    std::fs::remove_dir_all(dir.join(format!("{DESIRED_FILE}.tmp"))).unwrap();
+    node.forget(&n("lazy")).await.unwrap();
+    assert!(names(&dir).is_empty());
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]

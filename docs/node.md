@@ -48,9 +48,11 @@ The state directory is a host directory mounted at the same path. Run `pair`, `u
 
 ### A service without a container
 
-A node keeps every service it was told to run, with its port, until a plan stops its container. A service that rests, or that never got a container, has none, so no plan can take it away. For that the control sends `DELETE /node/v1/deployments/{name}` over the tunnel. The node asks its runtime at that moment whether there is a container of that service, in any state. If there is, the answer is 409 `has_container` and nothing changes: this never stops or removes one. While a phase of a plan runs it is 409 `applying`; 404 `unknown_deployment` for a service that this node was not told to run.
+A node keeps every service it was told to run, with its port, until a plan stops its container. A service that rests, or that never got a container, has none, so no plan can take it away. For that the control sends `DELETE /node/v1/deployments/{name}` over the tunnel. The node asks its runtime at that moment whether there is a container of that service, in any state. If there is, the answer is 409 `has_container` and nothing changes: this never stops or removes one. While a phase of a plan runs it is 409 `applying`; 404 `unknown_deployment` for a service that this node was not told to run. When `desired.json` can't be written it is 500 `disk`, and nothing changes. A control that hangs up in the middle leaves nothing half done: the node brings it to its end.
 
-A node before this version knows no such call and answers 404 without a code. A control before this version never makes it.
+A start that broke off while Docker was making the container can leave one behind that was created and never runs, also after the service was forgotten. It holds no port; the heartbeat names it, and a plan removes it.
+
+A node before this version knows no such call and answers 404 without a code. So only 404 with `unknown_deployment` means that it is forgotten. A control before this version never makes it.
 
 ### A change without a gap
 
