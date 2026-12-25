@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.8.0
+
+Starts and stops go through to their end, and a node says how much processor time each container took. **Update the control first, then the nodes**; older controls and nodes work with this version in both directions.
 
 ### Node
 
