@@ -16,9 +16,9 @@ use std::time::Duration;
 use archaic_deploy_catalogue::Store;
 use archaic_deploy_core::{
     Action, ApplyOpts, ApplyStep, BoxFuture, Clock, ContainerId, ContainerSpec, ContainerState,
-    Deployment, DeploymentName, DeploymentsFile, Fail, Handover, Host, HostName, HostSpec,
-    LABEL_SPEC_HASH, Lease, Live, ManagedContainer, Manager, Plan, PlanItem, Probe, Skip, State,
-    StepOutcome, Timing, apply_items, container_spec, hash_of, wait_standing,
+    Deployment, DeploymentName, DeploymentsFile, Fail, Handover, Host, HostError, HostName,
+    HostSpec, LABEL_SPEC_HASH, Lease, Live, ManagedContainer, Manager, Plan, PlanItem, Probe, Skip,
+    State, StepOutcome, Timing, apply_items, container_spec, hash_of, wait_standing,
 };
 use archaic_deploy_fleet::wire::{ApplyEvent, Leases, NodeApply, NodeEvent, Phase};
 use serde::{Deserialize, Serialize};
@@ -49,6 +49,19 @@ pub enum Refusal {
     Busy,
     /// Nothing was changed.
     Refused(String),
+}
+
+/// Why a service was not forgotten; nothing was changed.
+#[derive(Debug)]
+pub enum Kept {
+    /// A phase runs, or the service is just being started.
+    Busy,
+    /// This node was not told to run it.
+    Unknown,
+    /// It has this container.
+    Has(ContainerId),
+    /// The runtime didn't say what there is.
+    Host(HostError),
 }
 
 type CheckAll = dyn Fn(&[ContainerSpec]) -> Result<(), String> + Send + Sync;
@@ -302,6 +315,32 @@ impl Node {
 
     pub fn subscribe(&self) -> broadcast::Receiver<NodeEvent> {
         self.events.subscribe()
+    }
+
+    /// Forgets a service that has no container here, as when it rested or never got one: no plan can stop it, and until then it keeps its port. The runtime is
+    /// asked now, and nothing here ever stops a container.
+    pub async fn forget(&self, name: &DeploymentName) -> Result<(), Kept> {
+        let _g = self.hold().await.ok_or(Kept::Busy)?;
+        let mut d = lock(&self.desired).clone();
+        d.deployments.retain(|d| d.name != *name);
+        if d.deployments.len() == lock(&self.desired).deployments.len() {
+            return Err(Kept::Unknown);
+        }
+        let all = self.host.list_managed().await.map_err(Kept::Host)?;
+        let its = |c: &&ManagedContainer| c.deployment == *name && is_owned(c, &self.fleet);
+        if let Some(c) = all.iter().find(its) {
+            return Err(Kept::Has(c.id.clone()));
+        }
+        // it can have others to complain about; what counts is whether this one is gone
+        if let Err(e) = self.m.adopt(&self.file(d.deployments.clone())).await {
+            eprintln!("adopt: {e}");
+        }
+        if self.m.status(name).is_some() {
+            return Err(Kept::Busy);
+        }
+        self.write(&d).await;
+        *lock(&self.desired) = d;
+        Ok(())
     }
 
     /// One reconcile pass, never during a phase.

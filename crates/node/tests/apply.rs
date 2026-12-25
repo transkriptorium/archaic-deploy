@@ -830,6 +830,98 @@ async fn second_desired_while_one_runs_gets_409() {
     done(r);
 }
 
+fn at(name: &str) -> String {
+    format!("/node/v1/deployments/{name}")
+}
+
+async fn forget(conn: &NodeConn, name: &str) -> StatusCode {
+    send(conn, "DELETE", &at(name), serde_json::json!(null)).await
+}
+
+fn names(dir: &Path) -> Vec<String> {
+    let all = std::fs::read(dir.join(DESIRED_FILE)).unwrap();
+    let all: Desired = serde_json::from_slice(&all).unwrap();
+    all.deployments.iter().map(|d| d.name.to_string()).collect()
+}
+
+/// No plan can take such a service away: a stop names a container, and it has none.
+#[tokio::test]
+async fn a_service_without_a_container_can_be_forgotten() {
+    let (kraken, lazy) = (dep("kraken", 8300, false), dep("lazy", 8301, true));
+    let fake = FakeHost::default();
+    fake.add(running(&kraken, "c-kraken", "fleet-a"));
+    let (r, c, me) = rig("forget", fake, true, |dir| {
+        write_desired(dir, vec![kraken.clone(), lazy])
+    })
+    .await;
+    let (conn, mut evs) = connect(c.as_ref().unwrap(), &me).await;
+    beat_where(&mut evs, |hb| state_of(hb, "lazy").is_some()).await;
+    assert_eq!(forget(&conn, "nobody").await, StatusCode::NOT_FOUND);
+    assert_eq!(forget(&conn, "lazy").await, StatusCode::NO_CONTENT);
+    let hb = beat_where(&mut evs, |hb| state_of(hb, "lazy").is_none()).await;
+    assert!(state_of(&hb, "kraken").is_some());
+    // after a start of the node as well
+    assert_eq!(names(&r.dir), ["kraken"]);
+    assert_eq!(forget(&conn, "lazy").await, StatusCode::NOT_FOUND);
+    // its port is free again
+    let next = dep("next", 8301, false);
+    let a = apply(
+        Phase::Start,
+        vec![item("next", Action::Create, None)],
+        vec![kraken, next],
+    );
+    assert_eq!(put_when_free(&conn, &a).await, StatusCode::ACCEPTED);
+    steps_until(&mut evs, |s| s.outcome == StepOutcome::Ready).await;
+    let calls = r.fake.calls();
+    let acts = calls.iter().filter(|c| !c.starts_with("pull "));
+    assert_eq!(acts.collect::<Vec<_>>(), ["start archaic-deploy-next"]);
+    done(r);
+}
+
+#[tokio::test]
+async fn a_service_with_a_container_is_not_forgotten() {
+    let (kraken, dead) = (dep("kraken", 8300, false), dep("dead", 8301, true));
+    let fake = FakeHost::default();
+    fake.add(running(&kraken, "c-kraken", "fleet-a"));
+    fake.add(ManagedContainer {
+        state: ContainerState::Exited { code: 1 },
+        ..running(&dead, "c-dead", "fleet-a")
+    });
+    let (r, c, me) = rig("forget-not", fake, true, |dir| {
+        write_desired(dir, vec![kraken, dead])
+    })
+    .await;
+    let (conn, _evs) = connect(c.as_ref().unwrap(), &me).await;
+    for name in ["kraken", "dead"] {
+        assert_eq!(forget(&conn, name).await, StatusCode::CONFLICT, "{name}");
+    }
+    assert_eq!(names(&r.dir), ["kraken", "dead"]);
+    assert!(r.fake.calls().is_empty(), "{:?}", r.fake.calls());
+
+    assert_eq!(r.fake.containers().len(), 2);
+    done(r);
+}
+
+#[tokio::test]
+async fn nothing_is_forgotten_while_a_phase_runs() {
+    let lazy = dep("lazy", 8301, true);
+    let (r, c, me) = rig("forget-busy", FakeHost::default(), true, |dir| {
+        write_desired(dir, vec![lazy.clone()])
+    })
+    .await;
+    r.probe.up.store(false, Ordering::SeqCst);
+    let (conn, mut evs) = connect(c.as_ref().unwrap(), &me).await;
+    let a = apply(
+        Phase::Start,
+        vec![item("kraken", Action::Create, None)],
+        vec![lazy, dep("kraken", 8300, false)],
+    );
+    assert_eq!(put_desired(&conn, &a).await, StatusCode::ACCEPTED);
+    steps_until(&mut evs, |s| s.outcome == StepOutcome::Started).await;
+    assert_eq!(forget(&conn, "lazy").await, StatusCode::CONFLICT);
+    done(r);
+}
+
 #[tokio::test]
 async fn an_on_demand_start_during_a_reconcile_succeeds() {
     let (slow, lazy) = (dep("slow", 8300, false), dep("lazy", 8301, true));

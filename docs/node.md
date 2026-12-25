@@ -46,6 +46,12 @@ The image runs as root because it drives the Docker socket, which is root-equiva
 
 The state directory is a host directory mounted at the same path. Run `pair`, `unpair` and `rotate` with the same mounts (`rotate` can also run through `docker exec` in the running node container).
 
+### A service without a container
+
+A node keeps every service it was told to run, with its port, until a plan stops its container. A service that rests, or that never got a container, has none, so no plan can take it away. For that the control sends `DELETE /node/v1/deployments/{name}` over the tunnel. The node asks its runtime at that moment whether there is a container of that service, in any state. If there is, the answer is 409 `has_container` and nothing changes: this never stops or removes one. While a phase of a plan runs it is 409 `applying`; 404 `unknown_deployment` for a service that this node was not told to run.
+
+A node before this version knows no such call and answers 404 without a code. A control before this version never makes it.
+
 ### A change without a gap
 
 When a new container of a service is ready, the calls that go through the node (`/svc`) change over to it at once. The old one gets no new calls, ends those it has, and is stopped after the last one. `--drain-secs` (600) is the longest that takes; then it is stopped, and the calls it still has are cut.

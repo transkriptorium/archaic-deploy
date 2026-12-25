@@ -13,7 +13,7 @@ use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::sse::{KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get, post, put};
+use axum::routing::{any, delete, get, post, put};
 use axum::{Json, Router};
 use futures_util::StreamExt;
 use serde::Deserialize;
@@ -21,7 +21,7 @@ use serde_json::json;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::time::MissedTickBehavior;
 
-use crate::apply::Refusal;
+use crate::apply::{Kept, Refusal};
 use crate::run::Ctx;
 
 /// As the agent: a larger tail is cut to this.
@@ -81,6 +81,7 @@ pub(crate) fn router(ctx: Arc<Ctx>) -> Router {
         .route("/node/v1/figures", get(figures))
         .route("/node/v1/desired", put(desired))
         .route("/node/v1/leases", put(leases))
+        .route("/node/v1/deployments/{name}", delete(forget))
         .route("/node/v1/deployments/{name}/start", post(start))
         .route("/node/v1/deployments/{name}/stop", post(stop))
         .route("/node/v1/deployments/{name}/logs", get(logs))
@@ -261,6 +262,22 @@ async fn part(
 async fn leases(State(ctx): State<Arc<Ctx>>, Json(l): Json<Leases>) -> StatusCode {
     ctx.node.set_leases(&l);
     StatusCode::NO_CONTENT
+}
+
+/// Only for a service without a container: see `Node::forget`.
+async fn forget(State(ctx): State<Arc<Ctx>>, Path(n): Path<String>) -> Result<StatusCode, Fail> {
+    let n = name(n)?;
+    match ctx.node.forget(&n).await {
+        Ok(()) => Ok(StatusCode::NO_CONTENT),
+        Err(Kept::Busy) => Err(busy()),
+        Err(Kept::Unknown) => Err(ManagerError::UnknownDeployment(n).into()),
+        Err(Kept::Has(id)) => Err(Fail(
+            StatusCode::CONFLICT,
+            "has_container",
+            format!("{n} has container {}: a plan stops it", id.0),
+        )),
+        Err(Kept::Host(e)) => Err(ManagerError::Host(e).into()),
+    }
 }
 
 async fn start(State(ctx): State<Arc<Ctx>>, Path(n): Path<String>) -> Result<Json<Status>, Fail> {

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Node
+
+- **A node can forget a service that has no container.** Until now it kept every service, and its port, until a plan stopped its container; one that rested or never got a container stayed for good. `DELETE /node/v1/deployments/{name}`, over the tunnel as every call to a node, forgets it. It never touches a container: when there is one, in any state, it is refused. Older controls and nodes work on with this version, in both directions.
+
 ## 0.7.0
 
 A changed service no longer has a gap. **Update the control first, then the nodes**, as always; from 0.6.0 on each order works, but only both together do what is new.
