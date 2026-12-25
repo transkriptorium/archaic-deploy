@@ -16,9 +16,9 @@ use std::time::Duration;
 use archaic_deploy_catalogue::Store;
 use archaic_deploy_core::{
     Action, ApplyOpts, ApplyStep, BoxFuture, Clock, ContainerId, ContainerSpec, ContainerState,
-    Deployment, DeploymentName, DeploymentsFile, Fail, Handover, Host, HostName, HostSpec,
-    LABEL_SPEC_HASH, Lease, Live, ManagedContainer, Manager, Plan, PlanItem, Probe, Skip, State,
-    StepOutcome, Timing, apply_items, container_spec, hash_of, wait_standing,
+    Deployment, DeploymentName, DeploymentsFile, Fail, Handover, Host, HostError, HostName,
+    HostSpec, LABEL_SPEC_HASH, Lease, Live, ManagedContainer, Manager, Plan, PlanItem, Probe, Skip,
+    State, StepOutcome, Timing, apply_items, container_spec, hash_of, wait_standing,
 };
 use archaic_deploy_fleet::wire::{ApplyEvent, Leases, NodeApply, NodeEvent, Phase};
 use serde::{Deserialize, Serialize};
@@ -27,7 +27,7 @@ use tokio::sync::{OwnedMutexGuard, broadcast};
 use crate::drain::Drain;
 use crate::owned::{AtItsAddress, is_owned};
 use crate::policy::PolicyHost;
-use crate::state::write_apart;
+use crate::state::{write_apart, write_private};
 
 pub const DESIRED_FILE: &str = "desired.json";
 /// Leases held per deployment at most; only zero or not matters to idle-stop.
@@ -49,6 +49,21 @@ pub enum Refusal {
     Busy,
     /// Nothing was changed.
     Refused(String),
+}
+
+/// Why a service was not forgotten; nothing was changed.
+#[derive(Debug)]
+pub enum Kept {
+    /// A phase runs.
+    Busy,
+    /// This node was not told to run it.
+    Unknown,
+    /// It has this container.
+    Has(ContainerId),
+    /// The runtime didn't say what there is.
+    Host(HostError),
+    /// `desired.json` could not be written.
+    NotWritten(String),
 }
 
 type CheckAll = dyn Fn(&[ContainerSpec]) -> Result<(), String> + Send + Sync;
@@ -302,6 +317,40 @@ impl Node {
 
     pub fn subscribe(&self) -> broadcast::Receiver<NodeEvent> {
         self.events.subscribe()
+    }
+
+    /// Forgets a service that has no container here, as when it rested or never got one: no plan can stop it, and until then it keeps its port. The runtime is
+    /// asked now, and nothing here ever stops a container. In a task of its own: a caller who leaves in the middle must not leave it half forgotten.
+    pub async fn forget(self: &Arc<Self>, name: &DeploymentName) -> Result<(), Kept> {
+        let (node, name) = (self.clone(), name.clone());
+        let done = tokio::spawn(async move { node.forget_now(&name).await }).await;
+        done.unwrap_or_else(|e| Err(Kept::NotWritten(e.to_string())))
+    }
+
+    async fn forget_now(&self, name: &DeploymentName) -> Result<(), Kept> {
+        let _g = self.hold().await.ok_or(Kept::Busy)?;
+        let mut d = lock(&self.desired).clone();
+        d.deployments.retain(|d| d.name != *name);
+        if d.deployments.len() == lock(&self.desired).deployments.len() {
+            return Err(Kept::Unknown);
+        }
+        let all = self.host.list_managed().await.map_err(Kept::Host)?;
+        let its = |c: &&ManagedContainer| c.deployment == *name && is_owned(c, &self.fleet);
+        if let Some(c) = all.iter().find(its) {
+            return Err(Kept::Has(c.id.clone()));
+        }
+        // the file first: what it still has comes back with the next start, and its port may have another service by then
+        let bytes = serde_json::to_vec_pretty(&d).expect("desired serialises");
+        let dir = self.dir.clone();
+        let write = move || write_private(&dir, DESIRED_FILE, &bytes);
+        let written = tokio::task::spawn_blocking(write).await;
+        let written = written.unwrap_or_else(|e| Err(e.to_string()));
+        written.map_err(Kept::NotWritten)?;
+        *lock(&self.desired) = d.clone();
+        if let Err(e) = self.m.adopt(&self.file(d.deployments)).await {
+            eprintln!("adopt: {e}");
+        }
+        Ok(())
     }
 
     /// One reconcile pass, never during a phase.

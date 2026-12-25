@@ -4,6 +4,7 @@
 
 ### Node
 
+- **A node can forget a service that has no container.** Until now it kept every service, and its port, until a plan stopped its container; one that rested or never got a container stayed for good. `DELETE /node/v1/deployments/{name}`, over the tunnel as every call to a node, forgets it. It never touches a container: when there is one, in any state, it is refused. Older controls and nodes work on with this version, in both directions.
 - New in `GET /node/v1/figures`: `cpu_total`, the running total of processor time of each container, with the machine's beside it. The heartbeat is as it was. Older controls and nodes work on with this version, in both directions: an older control doesn't read the field, and of an older node it is `null`.
 
 ## 0.7.0
