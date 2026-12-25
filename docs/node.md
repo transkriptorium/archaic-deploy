@@ -173,7 +173,7 @@ The node has these numbers itself and checks every start. An image called `glue-
 
 ## What a node tells about its machine
 
-`GET /node/v1/figures`, which only the paired control can ask, tells what is read every 10 s: the operating system, kernel, uptime, processor (model, cores, use), RAM, the disks of the mount roots, each NVIDIA card (name, use, memory, temperature), and for each running container of this fleet its name, published ports, start, RAM, processor and card memory. What can't be read is `null`, never 0. `cards: []` means that the machine has no card.
+`GET /node/v1/figures`, which only the paired control can ask, tells what is read every 10 s: the operating system, kernel, uptime, processor (model, cores, use), RAM, the disks of the mount roots, each NVIDIA card (name, use, memory, temperature), and for each running container of this fleet its name, published ports, start, RAM, processor (its use since the last reading, and `cpu_total`: the running totals of its processor time, `own`, and of the machine's, `machine`, in nanoseconds of one core) and card memory. What can't be read is `null`, never 0. `cards: []` means that the machine has no card.
 
 Other containers of the machine are not told. A control whose recipes also use services on this machine that the fleet does not run can only show what they use with `--tell-all-containers`; it then learns the names, ports and use of every container there.
 

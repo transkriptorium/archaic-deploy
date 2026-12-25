@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use archaic_deploy_core::{
-    ContainerFigures, ContainerReading, DiskFigures, Figures, HostError, ReadContainers,
+    ContainerFigures, ContainerReading, CpuTotal, DiskFigures, Figures, HostError, ReadContainers,
 };
 use sysinfo::System;
 use tokio::task::JoinHandle;
@@ -306,6 +306,8 @@ impl Sampler {
                 if let Some(now) = r.cpu {
                     f.cpu_percent = cpu_percent(then.get(&r.id), now);
                     last.insert(r.id, now);
+                    let (own, machine) = now;
+                    f.cpu_total = Some(CpuTotal { own, machine });
                 }
                 f.card_mib = match held {
                     // nothing on any card, and there is nothing to match

@@ -63,8 +63,19 @@ pub struct ContainerFigures {
     pub ram_mib: Option<u64>,
     /// Of all the machine's cores together, 0 to 100.
     pub cpu_percent: Option<f32>,
+    /// For whoever adds up over a longer time than between two readings, and may miss some of them.
+    pub cpu_total: Option<CpuTotal>,
     /// The cards' memory its processes hold. `None` too when there is no card, or when one part can't be told.
     pub card_mib: Option<u64>,
+}
+
+/// Running totals of processor time, in nanoseconds of one core. Between two of them, what `own` grew divided by what `machine` grew is the part of the whole
+/// machine that the container used. Both begin anew: `own` with the container, `machine` with the machine.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CpuTotal {
+    pub own: u64,
+    pub machine: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
