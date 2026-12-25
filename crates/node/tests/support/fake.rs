@@ -21,6 +21,7 @@ struct Inner {
     stall_pull: bool,
     stall_stop: bool,
     stall_start: bool,
+    slow: bool,
     stall_list: bool,
     refuse_stop: bool,
     started: Vec<ContainerSpec>,
@@ -60,6 +61,18 @@ impl FakeHost {
         let mut g = self.0.lock().unwrap();
         (g.stall_stop, g.stall_start) = (stop, start);
     }
+    /// Starts and stops wait until this is off again; `calls` says that one waits.
+    pub fn slow(&self, on: bool) {
+        self.0.lock().unwrap().slow = on;
+    }
+    async fn wait(&self) {
+        if self.0.lock().unwrap().slow {
+            self.0.lock().unwrap().calls.push("waits".into());
+        }
+        while self.0.lock().unwrap().slow {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
     pub fn calls(&self) -> Vec<String> {
         self.0.lock().unwrap().calls.clone()
     }
@@ -75,6 +88,7 @@ impl FakeHost {
 #[async_trait]
 impl ContainerRuntime for FakeHost {
     async fn start(&self, spec: &ContainerSpec) -> Result<ContainerId, HostError> {
+        self.wait().await;
         if self.0.lock().unwrap().stall_start {
             self.0.lock().unwrap().calls.push("stalled".into());
             std::future::pending::<()>().await;
@@ -101,6 +115,7 @@ impl ContainerRuntime for FakeHost {
         Ok(id)
     }
     async fn stop(&self, id: &ContainerId) -> Result<(), HostError> {
+        self.wait().await;
         if self.0.lock().unwrap().stall_stop {
             self.0.lock().unwrap().calls.push("stalled".into());
             std::future::pending::<()>().await;

@@ -17,8 +17,9 @@ use archaic_deploy_catalogue::Store;
 use archaic_deploy_core::{
     Action, ApplyOpts, ApplyStep, BoxFuture, Clock, ContainerId, ContainerSpec, ContainerState,
     Deployment, DeploymentName, DeploymentsFile, Fail, Handover, Host, HostError, HostName,
-    HostSpec, LABEL_SPEC_HASH, Lease, Live, ManagedContainer, Manager, Plan, PlanItem, Probe, Skip,
-    State, StepOutcome, Timing, apply_items, container_spec, hash_of, wait_standing,
+    HostSpec, LABEL_SPEC_HASH, Lease, Live, ManagedContainer, Manager, ManagerError, Plan,
+    PlanItem, Probe, Skip, State, Status, StepOutcome, Timing, apply_items, container_spec,
+    hash_of, wait_standing,
 };
 use archaic_deploy_fleet::wire::{ApplyEvent, Leases, NodeApply, NodeEvent, Phase};
 use serde::{Deserialize, Serialize};
@@ -49,6 +50,14 @@ pub enum Refusal {
     Busy,
     /// Nothing was changed.
     Refused(String),
+}
+
+/// Whatever becomes of the caller, this goes on to its end. A panic in it is the caller's.
+async fn through<T: Send + 'static>(work: impl Future<Output = T> + Send + 'static) -> T {
+    match tokio::spawn(work).await {
+        Ok(done) => done,
+        Err(e) => std::panic::resume_unwind(e.into_panic()),
+    }
 }
 
 /// Why a service was not forgotten; nothing was changed.
@@ -319,12 +328,39 @@ impl Node {
         self.events.subscribe()
     }
 
+    /// Starts a service because the control asks. `None` while something else is being changed. Once begun it goes through to its end in a task of its own: a caller who
+    /// hangs up would leave a container that was made and never runs.
+    pub async fn start(
+        self: &Arc<Self>,
+        name: &DeploymentName,
+    ) -> Option<Result<Status, ManagerError>> {
+        let (node, name) = (self.clone(), name.clone());
+        through(async move {
+            let _g = node.hold_one().await?;
+            Some(node.m.start(&name).await)
+        })
+        .await
+    }
+
+    /// Stops it for good, as `start` in a task of its own: else a caller who hangs up would leave a container that runs and is taken for stopped, so that nobody
+    /// starts it again after a crash.
+    pub async fn stop(
+        self: &Arc<Self>,
+        name: &DeploymentName,
+    ) -> Option<Result<Status, ManagerError>> {
+        let (node, name) = (self.clone(), name.clone());
+        through(async move {
+            let _g = node.hold_one().await?;
+            Some(node.m.stop(&name).await)
+        })
+        .await
+    }
+
     /// Forgets a service that has no container here, as when it rested or never got one: no plan can stop it, and until then it keeps its port. The runtime is
     /// asked now, and nothing here ever stops a container. In a task of its own: a caller who leaves in the middle must not leave it half forgotten.
     pub async fn forget(self: &Arc<Self>, name: &DeploymentName) -> Result<(), Kept> {
         let (node, name) = (self.clone(), name.clone());
-        let done = tokio::spawn(async move { node.forget_now(&name).await }).await;
-        done.unwrap_or_else(|e| Err(Kept::NotWritten(e.to_string())))
+        through(async move { node.forget_now(&name).await }).await
     }
 
     async fn forget_now(&self, name: &DeploymentName) -> Result<(), Kept> {

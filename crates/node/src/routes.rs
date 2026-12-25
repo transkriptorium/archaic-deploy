@@ -44,7 +44,7 @@ fn busy() -> Fail {
     Fail(
         StatusCode::CONFLICT,
         "applying",
-        "a plan phase is running".into(),
+        "a plan phase is running, or the start or stop of a service".into(),
     )
 }
 
@@ -283,14 +283,12 @@ async fn forget(State(ctx): State<Arc<Ctx>>, Path(n): Path<String>) -> Result<St
 
 async fn start(State(ctx): State<Arc<Ctx>>, Path(n): Path<String>) -> Result<Json<Status>, Fail> {
     let n = name(n)?;
-    let _g = ctx.node.hold_one().await.ok_or_else(busy)?;
-    Ok(Json(ctx.node.manager().start(&n).await?))
+    Ok(Json(ctx.node.start(&n).await.ok_or_else(busy)??))
 }
 
 async fn stop(State(ctx): State<Arc<Ctx>>, Path(n): Path<String>) -> Result<Json<Status>, Fail> {
     let n = name(n)?;
-    let _g = ctx.node.hold_one().await.ok_or_else(busy)?;
-    Ok(Json(ctx.node.manager().stop(&n).await?))
+    Ok(Json(ctx.node.stop(&n).await.ok_or_else(busy)??))
 }
 
 #[derive(Deserialize)]

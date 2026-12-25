@@ -880,11 +880,15 @@ async fn a_service_without_a_container_can_be_forgotten() {
 
 /// A node by itself, with one service that rests.
 async fn resting(name: &str) -> (Arc<Node>, PathBuf) {
+    alone(name, FakeHost::default()).await
+}
+
+async fn alone(name: &str, fake: FakeHost) -> (Arc<Node>, PathBuf) {
     let dir = temp_dir(name);
     std::fs::create_dir_all(&dir).unwrap();
     write_desired(&dir, vec![dep("lazy", 8301, true)]);
     let policy = AgentPolicy::for_node("reg.test", vec![], vec![]).unwrap();
-    let host = PolicyHost::new(FakeHost::default(), policy, "fleet-a".into()).unwrap();
+    let host = PolicyHost::new(fake, policy, "fleet-a".into()).unwrap();
     let node = Node::load(
         Arc::new(host),
         node1(),
@@ -916,6 +920,50 @@ async fn a_caller_that_leaves_does_not_leave_a_service_half_forgotten() {
     .await;
     let again = node.forget(&lazy).await;
     assert!(matches!(again, Err(Kept::Unknown)), "{again:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The control hangs up while Docker is at work. It goes through all the same, and who asks meanwhile hears that something goes on.
+#[tokio::test]
+async fn a_start_and_a_stop_go_through_without_their_caller() {
+    let (fake, lazy) = (FakeHost::default(), n("lazy"));
+    let (node, dir) = alone("start-left", fake.clone()).await;
+    let waits = |k: usize| {
+        let all = fake.calls();
+        all.iter().filter(|c| *c == "waits").count() == k
+    };
+    fake.slow(true);
+    let call = tokio::spawn({
+        let (node, lazy) = (node.clone(), lazy.clone());
+        async move { node.start(&lazy).await }
+    });
+    eventually("Docker is asked", || waits(1)).await;
+    assert!(node.start(&lazy).await.is_none());
+    // dropped where it waits
+    call.abort();
+    assert!(call.await.is_err());
+    fake.slow(false);
+    let runs = || node.manager().status_of(&lazy).unwrap().1.is_some();
+    eventually("it runs, and the node knows it", || {
+        fake.containers().len() == 1 && runs()
+    })
+    .await;
+
+    fake.slow(true);
+    let call = tokio::spawn({
+        let (node, lazy) = (node.clone(), lazy.clone());
+        async move { node.stop(&lazy).await }
+    });
+    eventually("Docker is asked again", || waits(2)).await;
+    call.abort();
+    assert!(call.await.is_err());
+    fake.slow(false);
+    eventually("it is gone", || fake.containers().is_empty()).await;
+    let stopped = || {
+        let s = node.manager().status(&lazy).unwrap();
+        s.held && s.state == State::Stopped
+    };
+    eventually("it is stopped for good", stopped).await;
     let _ = std::fs::remove_dir_all(dir);
 }
 
