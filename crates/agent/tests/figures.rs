@@ -74,6 +74,9 @@ async fn two_readings_say_what_each_container_uses() {
         first.iter().all(|c| c.cpu_percent.is_none()),
         "one reading says no use, and not 0"
     );
+    // the running total is there from the first one on
+    let total = |own, machine| Some(CpuTotal { own, machine });
+    assert_eq!(first[1].cpu_total, total(250, 1_000));
     s.sample().await;
     let f = s.latest().unwrap();
     let all = f.containers.unwrap();
@@ -86,6 +89,7 @@ async fn two_readings_say_what_each_container_uses() {
         (of("front").cpu_percent, of("front").card_mib),
         (Some(1.0), Some(0))
     );
+    assert_eq!(of("model").cpu_total, total(500, 2_000));
     assert_eq!(f.cards.unwrap()[0].name.as_deref(), Some("Card X"));
     // the machine this test runs on
     assert!(f.ram_total_mib.unwrap() > 0 && f.cpu_cores.unwrap() > 0);
