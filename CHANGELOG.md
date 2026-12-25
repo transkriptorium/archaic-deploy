@@ -4,7 +4,7 @@
 
 ### Node
 
-- New in `GET /node/v1/figures`: `cpu_total` of each container, the running totals of its processor time and of the machine's. Whoever adds up what a service used over a day loses nothing when a reading is missed. The heartbeat is as it was. Older controls and nodes work on with this version, in both directions: an older control doesn't read the field, and of an older node it is `null`.
+- New in `GET /node/v1/figures`: `cpu_total`, the running total of processor time of each container, with the machine's beside it. The heartbeat is as it was. Older controls and nodes work on with this version, in both directions: an older control doesn't read the field, and of an older node it is `null`.
 
 ## 0.7.0
 
