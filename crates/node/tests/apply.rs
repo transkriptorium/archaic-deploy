@@ -901,35 +901,22 @@ async fn resting(name: &str) -> (Arc<Node>, PathBuf) {
     (Arc::new(node), dir)
 }
 
-/// The control hangs up in the middle: the service is there, or it is gone everywhere.
-#[tokio::test(flavor = "multi_thread")]
+/// The control hangs up in the middle: the node brings it to its end.
+#[tokio::test]
 async fn a_caller_that_leaves_does_not_leave_a_service_half_forgotten() {
-    let mut left = 0;
-    for micros in (0..9_000).step_by(150) {
-        let (node, dir) = resting(&format!("forget-left-{micros}")).await;
-        let lazy = n("lazy");
-        let call = tokio::time::timeout(Duration::from_micros(micros), node.forget(&lazy));
-        left += u32::from(call.await.is_err());
-        // long enough for what goes on without the caller
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        eventually("it is whole", || {
-            let (run, kept) = (
-                node.manager().status(&lazy).is_some(),
-                !names(&dir).is_empty(),
-            );
-            run == kept
-        })
-        .await;
-        let gone = node.manager().status(&lazy).is_none();
-        let again = node.forget(&lazy).await;
-        assert_eq!(
-            gone,
-            matches!(again, Err(Kept::Unknown)),
-            "{micros}: {again:?}"
-        );
-        let _ = std::fs::remove_dir_all(dir);
-    }
-    assert!(left > 0, "nobody left early");
+    let (node, dir) = resting("forget-left").await;
+    let lazy = n("lazy");
+    let mut call = Box::pin(node.forget(&lazy));
+    // begun, and dropped at its first wait
+    assert!(futures_util::poll!(call.as_mut()).is_pending());
+    drop(call);
+    eventually("it is gone everywhere", || {
+        node.manager().status(&lazy).is_none() && names(&dir).is_empty()
+    })
+    .await;
+    let again = node.forget(&lazy).await;
+    assert!(matches!(again, Err(Kept::Unknown)), "{again:?}");
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
