@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Node
+
+- New in `GET /node/v1/figures`: `cpu_total`, the running total of processor time of each container, with the machine's beside it. The heartbeat is as it was. Older controls and nodes work on with this version, in both directions: an older control doesn't read the field, and of an older node it is `null`.
+
 ## 0.7.0
 
 A changed service no longer has a gap. **Update the control first, then the nodes**, as always; from 0.6.0 on each order works, but only both together do what is new.
