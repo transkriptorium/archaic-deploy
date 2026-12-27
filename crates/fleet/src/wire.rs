@@ -61,6 +61,17 @@ pub const TOKEN_HEADER: &str = "archaic-deploy-successor-token";
 /// the image as it was asked for, and the id of the attempt. A standby that does not match is given no call.
 pub const IMAGE_HEADER: &str = "archaic-deploy-successor-image";
 pub const ATTEMPT_HEADER: &str = "archaic-deploy-successor-attempt";
+/// The id of the new node's container, as Docker has it.
+pub const CONTAINER_HEADER: &str = "archaic-deploy-successor-container";
+
+/// What the old node reports of the attempt's token instead of the token: the new node's token is hashed the same way and compared.
+pub fn token_hash(token: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(token.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
 
 /// `POST /node/v1/abort`: the new node is sent away.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -111,6 +122,13 @@ pub struct UpdateNow {
     /// The attempt's id, which the new node reads from the state folder and brings back as `ATTEMPT_HEADER`.
     #[serde(default)]
     pub attempt: String,
+    /// The new node's container, once it is made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<String>,
+    /// The hash of the token that opens the handover, until it is used: the control checks the standby's token against it without
+    /// using it up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -218,6 +236,7 @@ pub struct RotateRequest {
 
 /// One SSE event on `GET /node/v1/events`: the SSE name is `event`, the JSON
 /// in `data` is the payload.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(
     tag = "event",

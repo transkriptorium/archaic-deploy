@@ -299,6 +299,7 @@ async fn go(a: Args) -> Result<(), String> {
                     &charge,
                     updater.token(),
                     updater.attempt(),
+                    updater.own_id().unwrap_or_default().to_string(),
                 )
                 .await?;
                 eprintln!("this node took the charge from the one it follows");

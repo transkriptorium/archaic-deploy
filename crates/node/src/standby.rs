@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use archaic_deploy_core::Host;
 use archaic_deploy_fleet::wire::{
-    ATTEMPT_HEADER, Heartbeat, IMAGE_HEADER, NodeEvent, SUCCESSOR_HEADER, TOKEN_HEADER,
+    ATTEMPT_HEADER, CONTAINER_HEADER, Heartbeat, IMAGE_HEADER, NodeEvent, SUCCESSOR_HEADER,
+    TOKEN_HEADER,
 };
 use archaic_deploy_fleet::{ALPN_NODE, Limits, Pins, client_config, dial};
 use axum::Router;
@@ -37,6 +38,7 @@ struct Beat {
     token: String,
     /// The attempt's name and the image that it asked for, from the same place.
     attempt: (String, String),
+    container: String,
 }
 
 /// Dials the control as a standby successor until the charge is free and this node has it.
@@ -48,6 +50,7 @@ pub async fn standby(
     charge: &Charge,
     token: String,
     attempt: (String, String),
+    container: String,
 ) -> Result<(), String> {
     // as the node in charge reads it, and writing nothing
     let state = NodeState::load_with(dir, false)?;
@@ -63,6 +66,7 @@ pub async fn standby(
         seq: AtomicU64::new(0),
         token,
         attempt,
+        container,
     });
     let router = Router::new()
         .route("/node/v1/events", get(events))
@@ -114,6 +118,7 @@ async fn events(State(b): State<Arc<Beat>>) -> Response {
         (TOKEN_HEADER, &b2.token),
         (ATTEMPT_HEADER, &b2.attempt.0),
         (IMAGE_HEADER, &b2.attempt.1),
+        (CONTAINER_HEADER, &b2.container),
     ] {
         if let Ok(v) = HeaderValue::from_str(v) {
             res.headers_mut().insert(name, v);

@@ -399,6 +399,10 @@ impl Updater {
             image: a.image.clone(),
             step: a.step.into(),
             attempt: a.id.clone(),
+            container: a.container.clone(),
+            token_hash: Some(a.token.clone())
+                .filter(|t| !t.is_empty())
+                .map(|t| archaic_deploy_fleet::wire::token_hash(&t)),
         });
         UpdateReport {
             off: self.off.clone(),
