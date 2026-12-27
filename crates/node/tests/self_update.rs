@@ -138,6 +138,24 @@ impl Ctl {
         self.tasks.lock().unwrap().push(t.abort_handle());
     }
 
+    /// The control is away for `secs` and then back on the same address: every tunnel is cut meanwhile.
+    async fn away_for(self: &Arc<Self>, secs: u64) {
+        for t in self.tasks.lock().unwrap().drain(..) {
+            t.abort();
+        }
+        for t in self.tuns.lock().unwrap().drain(..) {
+            t.open.store(false, Ordering::SeqCst);
+        }
+        tokio::time::sleep(Duration::from_secs(secs)).await;
+        let l = loop {
+            match TcpListener::bind(self.addr).await {
+                Ok(l) => break l,
+                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        };
+        self.listen(l);
+    }
+
     /// The control goes down and comes back on the same address: every tunnel is cut.
     async fn restart(self: &Arc<Self>) {
         for t in self.tasks.lock().unwrap().drain(..) {
@@ -1527,6 +1545,76 @@ async fn a_record_that_cannot_be_written_leaves_the_old_node_its_restart_policy(
         .filter(|k| k.2 && k.1 != "standby")
         .collect();
     assert_eq!(open.len(), 1, "{open:?}");
+    assert_eq!(r.service_state(&svc), model);
+    let (st, text) = r
+        .ctl
+        .primary()
+        .unwrap()
+        .call("GET", &format!("/svc/{svc}/health"), None)
+        .await;
+    assert_eq!((st, text.as_str()), (200, "{\"ok\":true}"));
+}
+
+/// The control (or the network) is away for two minutes right after the handover, and the new node is healthy: nobody else takes the
+/// charge, the new node keeps it, the update is proven without the control, and when the control is back one node is the node's.
+#[tokio::test]
+#[ignore = "needs a Docker daemon with registry:2, busybox and gcr.io/distroless/cc-debian13"]
+async fn the_control_away_for_two_minutes_after_the_handover_changes_nothing() {
+    let mut r = Rig::new("away").await;
+    let (a, b) = (r.node_image("a").await, r.node_image("b").await);
+    node_with(&r, &a, 120, 6);
+    r.connected().await;
+    let (svc, _) = r.service().await;
+    let model = r.service_state(&svc);
+    let (st, body) = r.update(json!({"image": b})).await;
+    assert_eq!(st, 202, "{body}");
+    let ctl = r.ctl.clone();
+    until("the new node is in charge", 120, || {
+        let ctl = ctl.clone();
+        async move {
+            ctl.primary()
+                .is_some_and(|p| p.kind == "charge" && p.last.lock().unwrap().is_some())
+        }
+    })
+    .await;
+    let new = r
+        .running_nodes()
+        .into_iter()
+        .find(|n| *n != r.node())
+        .expect("a new node runs");
+    let new_started = docker(&["inspect", "-f", "{{.Id}} {{.State.StartedAt}}", &new]);
+    r.ctl.away_for(120).await;
+    // the control is back: the new node, which held the charge all along, is the node's, and nothing else is
+    let ctl = r.ctl.clone();
+    until("a node dials again", 120, || {
+        let ctl = ctl.clone();
+        async move {
+            ctl.primary()
+                .is_some_and(|p| p.last.lock().unwrap().is_some())
+        }
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let open: Vec<_> = r
+        .ctl
+        .kinds()
+        .into_iter()
+        .filter(|k| k.2 && k.1 != "standby")
+        .collect();
+    assert_eq!(open.len(), 1, "{open:?}");
+    // the new node was never restarted, the old one ended after it was proven without the control, and the update is written down
+    assert_eq!(
+        docker(&["inspect", "-f", "{{.Id}} {{.State.StartedAt}}", &new]),
+        new_started
+    );
+    assert_eq!(
+        r.running_nodes(),
+        [new.clone()],
+        "{:?}",
+        r.node_containers()
+    );
+    let rec = r.record();
+    assert_eq!(rec["last"]["ok"], true, "{rec}");
     assert_eq!(r.service_state(&svc), model);
     let (st, text) = r
         .ctl

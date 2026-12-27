@@ -147,6 +147,13 @@ Compose owns that container: it is updated with the gateway by compose. A node w
 The heartbeat carries `update` (`off`, `now`, `last`), sent only to a control that asks for it. The control shows, for each node, its
 version, the version wanted and the last update with its result.
 
+## Who is in charge when the control is away
+
+The lock is the machine's, not the control's. A node that holds it keeps it for as long as it runs, whatever the control or the network
+does. The old node, idle after the handover, looks at the lock once a second and acts only when it has been free for 30 seconds in a row,
+which a healthy new node never allows; so with the control away for two minutes right after the handover nobody takes the charge from
+the new node, which writes `last: ok` after its 60 seconds without the control, and the old node ends. There is a test for it.
+
 ## What is written about a failed node
 
 The reason of a failed update carries the exit code and the last three lines that the new container wrote, each clipped to 200 characters
