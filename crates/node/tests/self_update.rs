@@ -1609,7 +1609,7 @@ async fn the_control_away_for_two_minutes_after_the_handover_changes_nothing() {
     );
     assert_eq!(
         r.running_nodes(),
-        [new.clone()],
+        std::slice::from_ref(&new),
         "{:?}",
         r.node_containers()
     );
