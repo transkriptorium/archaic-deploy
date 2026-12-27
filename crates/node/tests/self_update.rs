@@ -468,8 +468,8 @@ impl Rig {
             &mounts,
         ];
         let env = format!("ARCHAIC_NODE_STATE_DIR={state}");
-        a.extend(["-e", &env, "-e", "ARCHAIC_NODE_NETWORK=x"]);
-        let _ = &net;
+        let netenv = format!("ARCHAIC_NODE_NETWORK={net}");
+        a.extend(["-e", &env, "-e", &netenv]);
         if let Some(r) = restart {
             a.extend(["--restart", r]);
         }
@@ -673,6 +673,12 @@ impl Drop for Rig {
         let _ = Command::new("docker")
             .args(["rm", "-f", &self.reg_container])
             .output();
+        // the service network that the node made for this rig, and its closed twin
+        for net in [format!("{}-net", self.n), format!("{}-net-closed", self.n)] {
+            let _ = Command::new("docker")
+                .args(["network", "rm", &net])
+                .output();
+        }
         for i in &self.images {
             let _ = Command::new("docker").args(["rmi", i]).output();
         }
