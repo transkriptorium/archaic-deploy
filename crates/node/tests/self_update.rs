@@ -89,6 +89,8 @@ struct Ctl {
     /// The control goes down at the moment it asked for a handover.
     drop_on_handover: Arc<AtomicBool>,
     asked: Arc<AtomicU32>,
+    /// Say go when the node waits for the pause.
+    go: Arc<AtomicBool>,
     tasks: Mutex<Vec<tokio::task::AbortHandle>>,
 }
 
@@ -104,6 +106,7 @@ impl Ctl {
             auto: Arc::new(AtomicBool::new(true)),
             drop_on_handover: Arc::default(),
             asked: Arc::default(),
+            go: Arc::new(AtomicBool::new(true)),
             tasks: Mutex::default(),
         });
         c.listen(l);
@@ -193,7 +196,16 @@ impl Ctl {
             let NodeEvent::Heartbeat(hb) = ev else {
                 continue;
             };
+            let pausing = hb
+                .update
+                .as_ref()
+                .and_then(|u| u.now.as_ref())
+                .is_some_and(|n| n.step == archaic_deploy_fleet::wire::UpdateStep::Pausing);
             *t.last.lock().unwrap() = Some(hb);
+            if pausing && kind != "standby" && self.go.load(Ordering::SeqCst) {
+                let (st, _) = t.call("POST", "/node/v1/go", None).await;
+                eprintln!("control: go: {st}");
+            }
             t.beats.fetch_add(1, Ordering::SeqCst);
             if kind == "standby" && !asked && self.ready_to_hand_over(&t) {
                 asked = true;
@@ -1258,4 +1270,99 @@ async fn a_restart_of_the_machine_in_either_order_leaves_one_in_charge() {
             assert_eq!(rec["last"]["ok"], false, "{rec}");
         }
     }
+}
+
+/// The pause: the node waits for the control's go before it makes the new container, holds itself still while it lasts (an apply, a
+/// start or a stop is a 409 with a plain sentence, reading and the calls through it go on), and without the go it does not begin.
+#[tokio::test]
+#[ignore = "needs a Docker daemon with registry:2, busybox and gcr.io/distroless/cc-debian13"]
+async fn the_node_is_held_still_while_the_pause_lasts_and_waits_for_the_go() {
+    let mut r = Rig::new("pause").await;
+    let (a, b) = (r.node_image("a").await, r.node_image("b").await);
+    node_with(&r, &a, 120, 6);
+    r.connected().await;
+    let (svc, _) = r.service().await;
+    let model = r.service_state(&svc);
+
+    // without the go the pause does not begin: nothing is made, and the failure is nobody's fault
+    r.ctl.go.store(false, Ordering::SeqCst);
+    let (st, body) = r.update(json!({"image": b})).await;
+    assert_eq!(st, 202, "{body}");
+    let ctl = r.ctl.clone();
+    until("it waits for the go", 30, || {
+        let ctl = ctl.clone();
+        async move { ctl.update_report()["now"]["step"] == "pausing" }
+    })
+    .await;
+    assert_eq!(
+        r.node_containers().len(),
+        1,
+        "nothing is made before the go"
+    );
+    let t = r.ctl.primary().unwrap();
+    let (st, _) = t.call("PUT", "/node/v1/desired", Some(json!({}))).await;
+    assert_ne!(
+        st, 409,
+        "not held yet: the pull and the wait disturb nobody"
+    );
+    let ctl = r.ctl.clone();
+    until("it gives up", 120, || {
+        let ctl = ctl.clone();
+        async move { ctl.update_report()["last"]["ok"] == false }
+    })
+    .await;
+    let last = r.ctl.update_report()["last"].clone();
+    assert_eq!(last["transient"], true, "{last}");
+    assert!(
+        last["reason"]
+            .as_str()
+            .unwrap()
+            .contains("did not say that the pause is on")
+    );
+
+    // with the go: held until the new node has the charge
+    r.ctl.go.store(true, Ordering::SeqCst);
+    r.ctl.auto.store(false, Ordering::SeqCst);
+    let (st, body) = r.update(json!({"image": b})).await;
+    assert_eq!(st, 202, "{body}");
+    let ctl = r.ctl.clone();
+    until("the pause is on", 60, || {
+        let ctl = ctl.clone();
+        async move { ctl.update_report()["now"]["step"] == "starting" }
+    })
+    .await;
+    let t = r.ctl.primary().unwrap();
+    for (m, path, body) in [
+        ("PUT", "/node/v1/desired".to_string(), Some(json!({}))),
+        ("POST", format!("/node/v1/deployments/{svc}/stop"), None),
+        ("POST", format!("/node/v1/deployments/{svc}/start"), None),
+        ("DELETE", format!("/node/v1/deployments/{svc}"), None),
+    ] {
+        let (st, text) = t.call(m, &path, body).await;
+        assert_eq!(st, 409, "{m} {path}: {text}");
+        assert!(
+            text.contains("\"updating\"") && text.contains("this works again in about a minute"),
+            "{text}"
+        );
+    }
+    // reading and the calls go on
+    let (st, text) = t.call("GET", &format!("/svc/{svc}/health"), None).await;
+    assert_eq!((st, text.as_str()), (200, "{\"ok\":true}"));
+    assert_eq!(r.service_state(&svc), model, "nothing was changed");
+    // the pause has a limit: not accepted in time, the new one is removed, the old one goes on and is not held any more
+    let ctl = r.ctl.clone();
+    until("the pause ends", 240, || {
+        let ctl = ctl.clone();
+        async move { ctl.update_report()["last"]["ok"] == false && ctl.update_report()["now"].is_null() }
+    })
+    .await;
+    let (st, _) = r
+        .ctl
+        .primary()
+        .unwrap()
+        .call("PUT", "/node/v1/desired", Some(json!({})))
+        .await;
+    assert_ne!(st, 409);
+    assert_eq!(r.node_containers().len(), 1);
+    assert_eq!(r.service_state(&svc), model);
 }

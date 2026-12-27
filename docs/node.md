@@ -99,8 +99,8 @@ A node whose container Docker restarts by itself can replace itself, when the co
 - Run the node container with a restart policy and without `--rm`: `docker run -d --restart unless-stopped --name archaic-deploy-node ...` (the
   `docker run` of the unit below, without `--rm`, with `-d` and `--restart unless-stopped`). A node without one reports `update.off` and is left alone.
 - The settings that are the node's own and that nothing the control sends changes: `--no-self-update` (never), `--self-update-repository`
-  (the one repository on `--allow-registry` it may be replaced from; by default the repository of its own image), `--update-accept-secs` (300:
-  the new node has to be accepted by the control), `--update-take-secs` (60), `--update-calls-secs` (600: the longest the old node waits
+  (the one repository on `--allow-registry` it may be replaced from; by default the repository of its own image), `--update-accept-secs` (120:
+  the longest the pause lasts, from the control's go to the new node having the charge), `--update-take-secs` (60), `--update-calls-secs` (600: the longest the old node waits
   for the calls that run through it) and `--update-prove-secs` (600: how long the new node has to stay up before the old one ends). `--network`
   (`ARCHAIC_NODE_NETWORK`) names the service network, for several nodes on one machine.
 - The state folder holds `charge.lock` (whoever holds it acts on the machine), `update.json` (the record, with the last result) and `format`.

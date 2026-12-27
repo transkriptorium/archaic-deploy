@@ -49,7 +49,7 @@ pub struct UpdateCfg {
     pub registry: String,
     /// The one repository on it that this node may be replaced from.
     pub repository: String,
-    /// How long the new node has to be accepted by the control.
+    /// The longest the pause lasts: from the control's go to the new node having the charge.
     pub accept: Duration,
     /// How long it has to take the charge once the old one gave it up.
     pub take: Duration,
@@ -67,13 +67,24 @@ impl UpdateCfg {
             docker,
             registry,
             repository,
-            accept: secs(300),
+            accept: secs(120),
             take: secs(60),
             calls: secs(600),
             prove: secs(600),
             pull: secs(1800),
         }
     }
+}
+
+/// Whose fault a failed update is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fault {
+    /// The image's: its container was made and did not work. Not tried again unless asked.
+    Image,
+    /// Before the pause began (the pull, the wait for the control): nobody's, and the control may ask again by itself.
+    Before,
+    /// After the pause began, but not the image's (no room to make the container): the control does not begin another pause by itself.
+    Other,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -99,11 +110,16 @@ struct Attempt {
     step: StepOf,
     /// Unix seconds: when this step began.
     since: u64,
+    /// Unix seconds: when the pause began (the control said go); 0 before.
+    #[serde(default)]
+    paused: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum StepOf {
+    Pulling,
+    Pausing,
     Starting,
     HandingOver,
     Proving,
@@ -112,6 +128,8 @@ enum StepOf {
 impl From<StepOf> for UpdateStep {
     fn from(s: StepOf) -> UpdateStep {
         match s {
+            StepOf::Pulling => UpdateStep::Pulling,
+            StepOf::Pausing => UpdateStep::Pausing,
             StepOf::Starting => UpdateStep::Starting,
             StepOf::HandingOver => UpdateStep::HandingOver,
             StepOf::Proving => UpdateStep::Proving,
@@ -222,6 +240,8 @@ pub struct Updater {
     quiet: AtomicBool,
     /// The old node ended its calls: the tunnel closes and the node leaves `run`.
     pub(crate) retire: Notify,
+    /// The control says that the pause is on.
+    go: Notify,
 }
 
 impl Updater {
@@ -250,6 +270,7 @@ impl Updater {
             file: Default::default(),
             quiet: AtomicBool::new(false),
             retire: Notify::new(),
+            go: Notify::new(),
         })
     }
 
@@ -304,6 +325,33 @@ impl Updater {
             .unwrap_or_default()
     }
 
+    /// `POST /node/v1/go`: the control holds new work back, so the pause may begin.
+    pub(crate) fn go(&self) -> bool {
+        let waiting = lock(&self.rec)
+            .attempt
+            .as_ref()
+            .is_some_and(|a| a.step == StepOf::Pausing);
+        if waiting {
+            self.go.notify_one();
+        }
+        waiting
+    }
+
+    /// The pause is on: from the second container being made until the new node has the charge.
+    pub(crate) fn paused(&self) -> bool {
+        let rec = lock(&self.rec);
+        let on = |a: &Attempt| matches!(a.step, StepOf::Starting | StepOf::HandingOver);
+        rec.attempt.as_ref().is_some_and(on) && self.in_charge_or_old(&rec)
+    }
+
+    fn in_charge_or_old(&self, rec: &Record) -> bool {
+        // the old node only: the new one is not the one that is held
+        let own = self.own.as_ref().map(|o| o.id.as_str());
+        rec.attempt
+            .as_ref()
+            .is_some_and(|a| Some(a.previous.as_str()) == own)
+    }
+
     /// This node is the new one of an update that is not proven yet.
     pub(crate) fn proving(&self) -> bool {
         let (rec, own) = (lock(&self.rec), self.own.as_ref());
@@ -341,9 +389,10 @@ impl Updater {
         write_apart(&self.dir, RECORD, bytes).await;
     }
 
-    /// The attempt ended badly: nothing more is going on, and the image is not tried again unless that is asked for.
-    async fn failed(&self, reason: String, remember: bool) {
+    /// The attempt ended badly: nothing more is going on. Whether the image is held against, see `Fault`.
+    async fn failed(&self, reason: String, fault: Fault) {
         eprintln!("update failed: {reason}");
+        let remember = fault == Fault::Image;
         self.save(|r| {
             let Some(a) = r.attempt.take() else { return };
             if remember && !r.failed.contains(&a.image) {
@@ -353,8 +402,7 @@ impl Updater {
                 image: a.image,
                 ok: false,
                 reason: Some(reason),
-                // what was not remembered as the image's fault happened before its container was made
-                transient: !remember,
+                transient: fault == Fault::Before,
                 at: unix_now(),
             });
         })
@@ -442,21 +490,28 @@ impl Updater {
                 container: None,
                 previous: own.id.clone(),
                 token: token(),
-                step: StepOf::Starting,
+                step: StepOf::Pulling,
                 since: unix_now(),
+                paused: 0,
             });
             if cmd.retry {
                 r.failed.retain(|f| *f != image);
             }
         })
         .await;
-        let me = self.clone();
-        tokio::spawn(async move { me.make(cfg, own, cmd).await });
+        let (me, ctx) = (self.clone(), ctx.clone());
+        tokio::spawn(async move { me.make(ctx, cfg, own, cmd).await });
         Ok(())
     }
 
     /// Pulls the image, makes the new node and watches it until it is accepted or given up on.
-    async fn make(self: Arc<Self>, cfg: UpdateCfg, own: OwnContainer, cmd: UpdateCommand) {
+    async fn make(
+        self: Arc<Self>,
+        ctx: Arc<Ctx>,
+        cfg: UpdateCfg,
+        own: OwnContainer,
+        cmd: UpdateCommand,
+    ) {
         let image = cmd.image.clone();
         let docker = cfg.docker.clone();
         let pulled = tokio::time::timeout(cfg.pull, ContainerRuntime::pull(&*docker, &image)).await;
@@ -465,17 +520,46 @@ impl Updater {
                 return self
                     .failed(
                         "the image was not pulled within the time for it".into(),
-                        false,
+                        Fault::Before,
                     )
                     .await;
             }
             Ok(Err(e)) => {
                 return self
-                    .failed(format!("the image was not pulled: {e}"), false)
+                    .failed(format!("the image was not pulled: {e}"), Fault::Before)
                     .await;
             }
             Ok(Ok(())) => {}
         }
+        // The pause begins here, and not before the pull, which can take minutes and disturbs nobody. No plan phase is running (one
+        // that began meanwhile is waited for), and the control holds new work back: it says go.
+        self.save(|r| {
+            if let Some(a) = r.attempt.as_mut() {
+                a.step = StepOf::Pausing;
+            }
+        })
+        .await;
+        let busy_until = Instant::now() + Duration::from_secs(1800);
+        while ctx.node.hold().await.is_none() {
+            if Instant::now() > busy_until {
+                let why = "a plan phase kept the node busy".to_string();
+                return self.failed(why, Fault::Before).await;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        let waited = tokio::time::timeout(Duration::from_secs(60), self.go.notified()).await;
+        if waited.is_err() {
+            let why = "the control did not say that the pause is on".to_string();
+            return self.failed(why, Fault::Before).await;
+        }
+        self.save(|r| {
+            if let Some(a) = r.attempt.as_mut() {
+                a.step = StepOf::Starting;
+                a.since = unix_now();
+                a.paused = a.since;
+            }
+        })
+        .await;
         // the one stopped node of the update before this one goes now
         let old = self.rec_stopped();
         if let Some(old) = old {
@@ -502,13 +586,14 @@ impl Updater {
             Err((e, made)) => {
                 // not made at all (no room, Docker refused): not the image's fault
                 let why = format!("the new node did not start: {e}");
-                return self.failed(why, made).await;
+                return self
+                    .failed(why, if made { Fault::Image } else { Fault::Other })
+                    .await;
             }
         };
         self.save(|r| {
             if let Some(a) = r.attempt.as_mut() {
                 a.container = Some(id.clone());
-                a.since = unix_now();
             }
         })
         .await;
@@ -534,7 +619,7 @@ impl Updater {
             }
             if let Some(why) = self.ended(cfg, id).await {
                 let _ = cfg.docker.remove_container(id).await;
-                return self.failed(why, true).await;
+                return self.failed(why, Fault::Image).await;
             }
             if unix_now() > since + cfg.accept.as_secs() {
                 let _ = cfg.docker.remove_container(id).await;
@@ -542,7 +627,7 @@ impl Updater {
                     "the new node was not accepted by the control within {} s",
                     cfg.accept.as_secs()
                 );
-                return self.failed(why, true).await;
+                return self.failed(why, Fault::Image).await;
             }
         }
     }
@@ -642,7 +727,8 @@ impl Updater {
         self.charge.release();
         let _ = told.send(Ok(()));
         eprintln!("update: the charge is given up to {id}");
-        let end = Instant::now() + cfg.take;
+        let left = self.pause_left(&cfg).max(Duration::from_secs(10));
+        let end = Instant::now() + cfg.take.min(left);
         let taken = loop {
             if self.charge.taken_by_other() {
                 break true;
@@ -660,7 +746,7 @@ impl Updater {
                 "the new node did not take the charge within {} s",
                 cfg.take.as_secs()
             );
-            return self.failed(why, true).await;
+            return self.failed(why, Fault::Image).await;
         }
         let end = Instant::now() + cfg.calls;
         while ctx.node.drain.in_flight() > 0 && Instant::now() < end {
@@ -680,12 +766,21 @@ impl Updater {
         for _ in 0..30 {
             if self.charge.try_take().unwrap_or(false) {
                 let _ = cfg.docker.remove_container(id).await;
-                self.failed(format!("{why}; the old node took the charge back"), true)
-                    .await;
+                self.failed(
+                    format!("{why}; the old node took the charge back"),
+                    Fault::Image,
+                )
+                .await;
                 std::process::exit(EXIT_RESTART);
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
+    }
+
+    /// What is left of the pause.
+    fn pause_left(&self, cfg: &UpdateCfg) -> Duration {
+        let began = lock(&self.rec).attempt.as_ref().map_or(0, |a| a.paused);
+        Duration::from_secs((began + cfg.accept.as_secs()).saturating_sub(unix_now()))
     }
 
     /// The new node, in charge: when it has stayed up long enough, the old one is stopped, and kept.
@@ -786,7 +881,10 @@ impl Updater {
         }
         let Some(id) = a.container.clone() else {
             return self
-                .failed("the node ended while it made the new one".into(), false)
+                .failed(
+                    "the node ended while it made the new one".into(),
+                    Fault::Before,
+                )
                 .await;
         };
         match (a.step, self.ended(&cfg, &id).await) {
@@ -797,7 +895,7 @@ impl Updater {
             (_, why) => {
                 let why = why.unwrap_or_else(|| "the update was left by a restart".into());
                 let _ = cfg.docker.remove_container(&id).await;
-                self.failed(why, true).await;
+                self.failed(why, Fault::Image).await;
             }
         }
     }

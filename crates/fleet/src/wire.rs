@@ -80,7 +80,11 @@ pub struct UpdateReport {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UpdateStep {
-    /// The new node is made and has to be accepted.
+    /// The new image is being pulled; nothing is held up by it.
+    Pulling,
+    /// The image is here and the node waits for the control to hold new work back (`POST /node/v1/go`): the pause begins.
+    Pausing,
+    /// The pause is on: the new node is made and has to be accepted.
     Starting,
     /// The old node gave up its charge; the new one takes it.
     HandingOver,

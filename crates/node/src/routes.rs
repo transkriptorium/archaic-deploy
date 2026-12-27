@@ -99,6 +99,7 @@ pub(crate) fn router(ctx: Arc<Ctx>) -> Router {
         .route("/node/v1/rotate", post(rotate))
         .route("/node/v1/update", post(update))
         .route("/node/v1/handover", post(handover))
+        .route("/node/v1/go", post(go))
         .route("/svc/{deployment}", any(crate::svc::svc))
         .route("/svc/{deployment}/{*path}", any(crate::svc::svc))
         .layer(axum::middleware::from_fn_with_state(ctx.clone(), gate))
@@ -118,6 +119,20 @@ async fn gate(
     let reads = req.method() == axum::http::Method::GET
         || path.starts_with("/svc/")
         || path == "/node/v1/leases";
+    // the update's own calls go through at any time
+    let own = matches!(
+        path,
+        "/node/v1/update" | "/node/v1/handover" | "/node/v1/go"
+    );
+    // while the pause is on nothing changes here but by the update itself
+    if ctx.updater.paused() && !reads && !own {
+        return Fail(
+            StatusCode::CONFLICT,
+            "updating",
+            "this node is being updated; this works again in about a minute".into(),
+        )
+        .into_response();
+    }
     if reads || ctx.updater.in_charge() {
         return next.run(req).await;
     }
@@ -136,6 +151,18 @@ async fn update(
 ) -> Result<StatusCode, Fail> {
     ctx.updater.begin(&ctx, c).await?;
     Ok(StatusCode::ACCEPTED)
+}
+
+/// The control holds new work back: the pause may begin.
+async fn go(State(ctx): State<Arc<Ctx>>) -> Result<StatusCode, Fail> {
+    match ctx.updater.go() {
+        true => Ok(StatusCode::NO_CONTENT),
+        false => Err(Fail(
+            StatusCode::CONFLICT,
+            "no_update",
+            "no update waits for the pause".into(),
+        )),
+    }
 }
 
 /// The control accepted the new node: this one gives up the charge.

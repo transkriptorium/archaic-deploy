@@ -22,6 +22,19 @@ charge for a moment and never two. Both containers mount the same folder, so the
 - A normal start takes the lock first (and waits for it), then reads its state. Nothing else writes the folder.
 - The state folder also holds `update.json` (the record of an attempt, written by whoever is in charge, mode 600) and `format`.
 
+## The pause
+
+The new image is pulled first, which can take minutes and disturbs nobody (step `pulling`). Then the node says `pausing` in its heartbeat and
+waits for the control's `POST /node/v1/go`: the control holds new work back first. Only then the second container is made (step
+`starting`), and the pause lasts until the new node has the charge, or the update has failed and the old node goes on. It has a limit,
+`--update-accept-secs` (120), counted from the go: not in charge by then, the new container is removed and the old node goes on.
+
+During the pause what runs is finished through the old node, streamed answers too (the calls through it are never cut). The node itself
+answers 409 `updating` ("this node is being updated; this works again in about a minute") to a plan phase, a start, a stop or a removal;
+reading and the calls go on. Without the go (60 s) the pause does not begin and nothing is made; that, and a pull that fails, are
+`transient`: before the pause, nobody's fault, and the control may ask again. A failure after the pause began is not asked again by
+itself.
+
 ## 1. The handover
 
 1. The control sends `POST /node/v1/update {image, version?, allow_older?, retry?}` over the node's tunnel. The old node checks it
