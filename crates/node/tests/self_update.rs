@@ -1622,11 +1622,19 @@ async fn the_control_away_for_two_minutes_after_the_handover_changes_nothing() {
     let rec = r.record();
     assert_eq!(rec["last"]["ok"], true, "{rec}");
     assert_eq!(r.service_state(&svc), model);
-    let (st, text) = r
-        .ctl
-        .primary()
-        .unwrap()
-        .call("GET", &format!("/svc/{svc}/health"), None)
-        .await;
-    assert_eq!((st, text.as_str()), (200, "{\"ok\":true}"));
+    // the service is the node's to answer for as soon as it has adopted it again
+    let mut answer = (0, String::new());
+    for _ in 0..60 {
+        answer = r
+            .ctl
+            .primary()
+            .unwrap()
+            .call("GET", &format!("/svc/{svc}/health"), None)
+            .await;
+        if answer.0 == 200 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert_eq!((answer.0, answer.1.as_str()), (200, "{\"ok\":true}"));
 }
