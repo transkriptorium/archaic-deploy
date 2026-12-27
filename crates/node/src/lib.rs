@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod a_slow_disk;
 pub mod apply;
+pub mod charge;
 mod drain;
 pub mod hardware;
 pub mod owned;
@@ -10,20 +11,24 @@ pub mod pair;
 pub mod policy;
 pub mod routes;
 pub mod run;
+pub mod standby;
 pub mod state;
 mod svc;
+pub mod update;
 
 // the helpers of the tests name this crate from outside
 #[cfg(test)]
 extern crate self as archaic_deploy_node;
 
 pub use apply::{DESIRED_FILE, Desired, Kept, Node, Refusal};
+pub use charge::Charge;
 pub use hardware::{OptionalGpus, hardware};
 pub use owned::{owned_containers, stop_owned};
 pub use pair::pair;
 pub use policy::PolicyHost;
-pub use run::{MAX_KEY_AGE_DAYS, RunCfg, rotate, run};
-pub use state::{ControlPin, NodeState, read_registry_auth};
+pub use run::{End, MAX_KEY_AGE_DAYS, RunCfg, rotate, run, run_to_end};
+pub use state::{ControlPin, NodeState, read_pin, read_registry_auth};
+pub use update::{UpdateCfg, Updater};
 
 /// The exit code of `run` after the control unpaired the node. A systemd unit sets
 /// `RestartPreventExitStatus=3` (with `Restart=on-failure`), so it does not restart.
@@ -52,6 +57,7 @@ pub async fn unpair(
         "next.crt",
         DESIRED_FILE,
         crate::drain::FILE,
+        crate::update::RECORD,
     ] {
         match std::fs::remove_file(dir.join(f)) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("{f}: {e}")),

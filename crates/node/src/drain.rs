@@ -102,6 +102,11 @@ impl Drain {
         write_apart(&self.dir, FILE, bytes).await;
     }
 
+    /// The calls that go on, to any container.
+    pub(crate) fn in_flight(&self) -> u32 {
+        self.lock().calls.values().sum()
+    }
+
     /// `None`: that container is being stopped, so look again where calls go now.
     pub(crate) fn enter(self: &Arc<Self>, to: &ContainerId) -> Option<Call> {
         let mut g = self.lock();

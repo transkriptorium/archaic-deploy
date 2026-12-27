@@ -44,6 +44,82 @@ pub struct Heartbeat {
     /// plan leaves them out. Sent only to a control that says its version: an older one refuses a field it does not know.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub draining: Vec<Draining>,
+    /// How the node's own updates stand. Sent only to a control that asked for it (`UPDATES_HEADER`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update: Option<UpdateReport>,
+}
+
+/// The header with which the control says that it reads `Heartbeat::update`.
+pub const UPDATES_HEADER: &str = "archaic-deploy-updates";
+/// The header of a node's `/node/v1/events` answer that says what it is in an update: `standby` (a new node that proves itself
+/// beside the old one) or `charge` (the new node that took over from it).
+pub const SUCCESSOR_HEADER: &str = "archaic-deploy-successor";
+/// The proof the new node of an update brings: what the old node made for this one handover. The control hands it back with the
+/// handover, and only the old node can say whether it is the right one.
+pub const TOKEN_HEADER: &str = "archaic-deploy-successor-token";
+
+/// `POST /node/v1/handover`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HandoverRequest {
+    pub token: String,
+}
+
+/// Where a node stands in an update of itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateReport {
+    /// Why this node does not update itself, when it does not.
+    pub off: Option<String>,
+    /// The update that goes on now.
+    pub now: Option<UpdateNow>,
+    /// The last one that ended.
+    pub last: Option<UpdateDone>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateStep {
+    /// The new node is made and has to be accepted.
+    Starting,
+    /// The old node gave up its charge; the new one takes it.
+    HandingOver,
+    /// The new one is in charge and has to stay up for some minutes.
+    Proving,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateNow {
+    pub image: String,
+    pub step: UpdateStep,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateDone {
+    pub image: String,
+    pub ok: bool,
+    /// What went wrong, or `None`.
+    pub reason: Option<String>,
+    /// Unix seconds.
+    pub at: u64,
+}
+
+/// `POST /node/v1/update`: switch this node to `image`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateCommand {
+    /// `registry/repository@sha256:...`: only by digest.
+    pub image: String,
+    /// The version the control believes it is; the new node checks its own.
+    pub version: Option<String>,
+    /// An older version than the running one is wanted, said by an admin by name.
+    #[serde(default)]
+    pub allow_older: bool,
+    /// Try an image again that failed before.
+    #[serde(default)]
+    pub retry: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

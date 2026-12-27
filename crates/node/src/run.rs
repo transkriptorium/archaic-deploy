@@ -22,6 +22,7 @@ use crate::owned::owned_containers;
 use crate::policy::PolicyHost;
 use crate::routes::Fail;
 use crate::state::{ControlPin, KEY_STEM, NEXT_STEM, NodeState, remove_next, save_pin};
+use crate::update::Updater;
 
 /// A node key this old rotates by itself.
 pub const MAX_KEY_AGE_DAYS: u32 = 365;
@@ -78,12 +79,16 @@ pub struct RunCfg {
     pub drain: Duration,
     /// Where models lie on this machine. Its folder must be one of the policy's read-only roots.
     pub weights: Option<Arc<Store>>,
+    /// The node's own updates: who is in charge and what it may be replaced by.
+    pub updater: Arc<Updater>,
 }
 
 impl RunCfg {
     pub fn new(state: NodeState) -> RunCfg {
         let timing = Timing::default();
+        let updater = Updater::off(&state.dir, "not set up here");
         RunCfg {
+            updater,
             state,
             heartbeat: Duration::from_secs(5),
             backoff_min: Duration::from_secs(1),
@@ -147,6 +152,9 @@ pub(crate) struct Ctx {
     pub(crate) svc_max_body: usize,
     /// The control says its version, so it can read what an older one refuses.
     pub(crate) knows: std::sync::atomic::AtomicBool,
+    /// The control asked for the node's own update report in the heartbeat.
+    pub(crate) updates: std::sync::atomic::AtomicBool,
+    pub(crate) updater: Arc<Updater>,
 }
 
 impl Ctx {
@@ -194,6 +202,10 @@ impl Ctx {
             desired_plan,
             key_age_days: (now.saturating_sub(self.key_created.load(Ordering::Relaxed)) / 86_400)
                 as u32,
+            update: self
+                .updates
+                .load(Ordering::Relaxed)
+                .then(|| self.updater.report()),
         }
     }
 
@@ -201,7 +213,7 @@ impl Ctx {
     /// acknowledgement. A key older than `MAX_KEY_AGE_DAYS` gets a next key here.
     pub(crate) async fn beat(&self) -> Vec<NodeEvent> {
         let hb = self.heartbeat().await;
-        let next = if hb.key_age_days >= MAX_KEY_AGE_DAYS {
+        let next = if hb.key_age_days >= MAX_KEY_AGE_DAYS && self.updater.in_charge() {
             pending_next(&self.dir, &self.node_name)
                 .inspect_err(|e| eprintln!("yearly rotation: {e}"))
                 .ok()
@@ -337,12 +349,32 @@ fn jitter(d: Duration) -> Duration {
 /// the wait starts at `backoff_min`, doubles per failed dial up to
 /// `backoff_max`, and restarts after a tunnel that came up. A tunnel that ends
 /// drops the control's leases.
+/// What ended `run`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum End {
+    /// The control unpaired this node.
+    Unpaired,
+    /// A new node took over and the calls that ran through this one have ended.
+    Retired,
+}
+
 pub async fn run<H: Host + 'static>(
     cfg: RunCfg,
     host: Arc<PolicyHost<H>>,
     probe: Arc<dyn Probe>,
     clock: Arc<dyn Clock>,
 ) {
+    run_to_end(cfg, host, probe, clock).await;
+}
+
+/// As `run`, and says what ended it.
+pub async fn run_to_end<H: Host + 'static>(
+    cfg: RunCfg,
+    host: Arc<PolicyHost<H>>,
+    probe: Arc<dyn Probe>,
+    clock: Arc<dyn Clock>,
+) -> End {
+    let updater = cfg.updater.clone();
     let NodeState { dir, me, control } = cfg.state;
     let node = Arc::new(
         Node::load(
@@ -360,10 +392,19 @@ pub async fn run<H: Host + 'static>(
         .await
         .with_weights(cfg.weights),
     );
+    updater.recover().await;
+    if updater.proving() {
+        updater.prove();
+    }
     let clean = {
         let node = node.clone();
+        let updater = updater.clone();
         async move {
             while let Some(s) = node.weights() {
+                if !updater.in_charge() {
+                    tokio::time::sleep(CLEAN_EVERY).await;
+                    continue;
+                }
                 match s.clean(&node.wanted_models(), node.now()).await {
                     Ok(0) => {}
                     Ok(n) => eprintln!("models: {n} removed that nobody wanted for 14 days"),
@@ -375,18 +416,24 @@ pub async fn run<H: Host + 'static>(
     };
     let reconcile = {
         let node = node.clone();
+        let updater = updater.clone();
         async move {
             loop {
-                node.tick().await;
+                if updater.in_charge() {
+                    node.tick().await;
+                }
                 tokio::time::sleep(cfg.tick).await;
             }
         }
     };
     let drain = {
         let node = node.clone();
+        let updater = updater.clone();
         async move {
             loop {
-                node.end_old_ones().await;
+                if updater.in_charge() {
+                    node.end_old_ones().await;
+                }
                 tokio::time::sleep(cfg.poll).await;
             }
         }
@@ -418,6 +465,8 @@ pub async fn run<H: Host + 'static>(
         svc_timeout: cfg.svc_timeout,
         svc_max_body: cfg.svc_max_body,
         knows: Default::default(),
+        updates: Default::default(),
+        updater: updater.clone(),
     });
     let router = crate::routes::router(ctx.clone());
     let connect = async {
@@ -425,6 +474,12 @@ pub async fn run<H: Host + 'static>(
         // The last dial, on the current key, failed: try the pending next key.
         let mut try_next = false;
         loop {
+            if !updater.in_charge() {
+                // The charge was given up: a tunnel that ended took the calls through it with it, and this node dials no more,
+                // or the control would take it for the node in charge.
+                updater.retire.notify_one();
+                std::future::pending::<()>().await;
+            }
             let acked = lock(&ctx.acked).clone();
             let next = acked.or_else(|| try_next.then(|| ctx.own_next(&me)).flatten());
             let tls = client_config(next.as_ref().unwrap_or(&me), pins.clone(), ALPN_NODE);
@@ -474,12 +529,15 @@ pub async fn run<H: Host + 'static>(
     let mut main =
         std::pin::pin!(async { tokio::join!(reconcile, connect, figures.run(), clean, drain) });
     tokio::select! {
-        _ = &mut main => {}
+        _ = &mut main => End::Unpaired,
         // The control unpaired this node: its pin is gone. Keep the tunnel up a moment
         // so the reply gets out, then end.
         () = ctx.unpaired.notified() => {
             let _ = tokio::time::timeout(Duration::from_millis(200), &mut main).await;
+            End::Unpaired
         }
+        // A new node has the charge and the calls through this one are done: closing `main` closes the tunnel.
+        () = updater.retire.notified() => End::Retired,
     }
 }
 

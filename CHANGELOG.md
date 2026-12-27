@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+A node can replace itself with a newer one when the control asks. **Update the control first**; nodes of 0.8.0 and before cannot do it and are left alone: move them to a restart policy once, by hand (docs/node.md, "Updating the node itself"), and they follow from then on.
+
+### Node
+
+- **A node starts a second node from a new image beside itself.** The new one proves that it works while the old one serves; then the old one gives up its charge, the new one takes it, and the old one ends the calls that run through it, up to `--update-calls-secs`. The services keep their containers. docs/node-self-update.md has the design.
+- **One node in charge.** `charge.lock` in the state folder: whoever holds it acts on the machine and writes the folder. A crash or a reboot never leaves two.
+- **The way back by itself.** A new node that does not start, is not accepted within `--update-accept-secs`, does not take the charge, or ends while it proves itself is removed, the old one goes on, and the reason is written to `update.json` and sent in the heartbeat. The same image is not tried again unless the command says `retry`.
+- **Safe by what the node itself allows.** Only an image by digest, from `--allow-registry`, in `--self-update-repository`; nothing older unless the command says `allow_older`; never when a plan is applied; off with `--no-self-update`, under compose, and without a restart policy. An update cannot change the control the node follows or its pinned keys. The state folder has a `format`; a new node of another format is refused.
+- New: `POST /node/v1/update`, `POST /node/v1/handover`, `update` in the heartbeat (only for a control that sends the header `archaic-deploy-updates`), the headers `archaic-deploy-successor` and `archaic-deploy-successor-token`. A node of 0.8.0 answers 404 to the first.
+- New: `--network` (`ARCHAIC_NODE_NETWORK`), and the settings above. `run` returns what ended it (`run_to_end`); `run` is as it was.
+
 ## 0.8.0
 
 Starts and stops go through to their end, and a node says how much processor time each container took. **Update the control first, then the nodes**; older controls and nodes work with this version in both directions.
