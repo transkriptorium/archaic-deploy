@@ -42,6 +42,7 @@ struct Beat {
 }
 
 /// Dials the control as a standby successor until the charge is free and this node has it.
+#[allow(clippy::too_many_arguments)]
 pub async fn standby(
     dir: &std::path::Path,
     host: Arc<dyn Host>,
