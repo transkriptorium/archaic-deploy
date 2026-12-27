@@ -17,8 +17,8 @@ use bollard::{
     errors::Error,
     models::{
         ContainerCreateBody, ContainerStateStatusEnum, ContainerSummary, ContainerSummaryStateEnum,
-        DeviceRequest, HostConfig, NetworkCreateRequest, PortBinding, RestartPolicy,
-        RestartPolicyNameEnum,
+        ContainerUpdateBody, DeviceRequest, HostConfig, NetworkCreateRequest, PortBinding,
+        RestartPolicy, RestartPolicyNameEnum,
     },
     query_parameters::{
         CreateContainerOptionsBuilder, CreateImageOptionsBuilder, ListContainersOptionsBuilder,
@@ -352,6 +352,220 @@ impl DockerRuntime {
             Err(e) if !is_404(&e) => Err(host_err(e)),
             _ => Ok(()),
         }
+    }
+}
+
+/// The container a node runs in, as Docker has it.
+#[derive(Debug, Clone)]
+pub struct OwnContainer {
+    pub id: String,
+    pub name: String,
+    /// The image as the container was made with it.
+    pub image: String,
+    /// Docker restarts it when it ends (any policy but `no`).
+    pub restarts: bool,
+    /// A compose project owns it: compose, not the node, replaces it.
+    pub compose: bool,
+}
+
+/// How a container stands, for whoever watches one it made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Alive {
+    pub running: bool,
+    pub exit_code: i64,
+    /// How often Docker has restarted it: more than once seen means it keeps ending.
+    pub restarts: i64,
+    pub error: String,
+}
+
+/// The id of the container this process runs in: Docker's own path of it in the mounts, else the hostname, which is its id unless
+/// somebody set it.
+fn own_id() -> Option<String> {
+    let mounts = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    let in_path = |line: &str| {
+        let rest = line.split("/containers/").nth(1)?;
+        let id = rest.split('/').next()?;
+        (id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())).then(|| id.to_string())
+    };
+    mounts.lines().find_map(in_path).or_else(|| {
+        let host = std::fs::read_to_string("/etc/hostname").ok()?;
+        Some(host.trim().to_string()).filter(|h| !h.is_empty())
+    })
+}
+
+impl DockerRuntime {
+    /// The container this process runs in; an error when it runs outside Docker.
+    pub async fn own_container(&self) -> Result<OwnContainer, HostError> {
+        let id = own_id()
+            .ok_or_else(|| HostError::Other("this process is not in a container".into()))?;
+        let r = self
+            .docker
+            .inspect_container(&id, None)
+            .await
+            .map_err(host_err)?;
+        let host = r.host_config.unwrap_or_default();
+        let policy = host.restart_policy.and_then(|p| p.name);
+        let restarts = !matches!(
+            policy,
+            None | Some(RestartPolicyNameEnum::NO | RestartPolicyNameEnum::EMPTY)
+        );
+        let config = r.config.unwrap_or_default();
+        let labels = config.labels.unwrap_or_default();
+        Ok(OwnContainer {
+            id: r.id.unwrap_or(id),
+            name: r
+                .name
+                .unwrap_or_default()
+                .trim_start_matches('/')
+                .to_string(),
+            image: config.image.unwrap_or_default(),
+            restarts: restarts && host.auto_remove != Some(true),
+            compose: labels.contains_key("com.docker.compose.project"),
+        })
+    }
+
+    /// Makes and starts a container beside `of`, with its settings: only the image, the name, `env` and `labels` added differ, and Docker
+    /// restarts it unless somebody stops it. The image's own entrypoint is used. It is removed again when it cannot start. The error says whether the container was made (and so the image is to blame).
+    pub async fn start_beside(
+        &self,
+        of: &str,
+        image: &str,
+        name: &str,
+        env: &[(String, String)],
+        labels: &[(String, String)],
+        forget: &[&str],
+    ) -> Result<String, (HostError, bool)> {
+        let r = self
+            .docker
+            .inspect_container(of, None)
+            .await
+            .map_err(|e| (host_err(e), false))?;
+        let c = r.config.unwrap_or_default();
+        let mut host = r.host_config.unwrap_or_default();
+        host.auto_remove = Some(false);
+        host.restart_policy = Some(RestartPolicy {
+            name: Some(RestartPolicyNameEnum::UNLESS_STOPPED),
+            maximum_retry_count: None,
+        });
+        let mut vars = c.env.unwrap_or_default();
+        // what the one before it was told is no word to this one
+        vars.retain(|v| !forget.iter().any(|k| v.split('=').next() == Some(*k)));
+        vars.retain(|v| {
+            !env.iter()
+                .any(|(k, _)| v.split('=').next() == Some(k.as_str()))
+        });
+        vars.extend(env.iter().map(|(k, v)| format!("{k}={v}")));
+        let mut all = c.labels.unwrap_or_default();
+        all.extend(labels.iter().cloned());
+        let body = ContainerCreateBody {
+            // the hostname of a container is its id unless set; the new one has its own
+            hostname: None,
+            user: c.user,
+            exposed_ports: c.exposed_ports,
+            tty: c.tty,
+            open_stdin: c.open_stdin,
+            env: Some(vars),
+            cmd: c.cmd,
+            image: Some(image.to_string()),
+            working_dir: c.working_dir.filter(|w| !w.is_empty()),
+            labels: Some(all),
+            stop_signal: c.stop_signal,
+            stop_timeout: c.stop_timeout,
+            host_config: Some(host),
+            ..Default::default()
+        };
+        let opts = CreateContainerOptionsBuilder::new().name(name).build();
+        let made = self
+            .docker
+            .create_container(Some(opts), body)
+            .await
+            .map_err(|e| (host_err(e), false))?;
+        if let Err(e) = self.docker.start_container(&made.id, None).await {
+            let _ = self.remove(&made.id).await;
+            return Err((host_err(e), true));
+        }
+        Ok(made.id)
+    }
+
+    /// How `id` stands; `None` when there is no such container.
+    pub async fn alive(&self, id: &str) -> Result<Option<Alive>, HostError> {
+        let r = match self.docker.inspect_container(id, None).await {
+            Err(e) if is_404(&e) => return Ok(None),
+            r => r.map_err(host_err)?,
+        };
+        let s = r.state.unwrap_or_default();
+        Ok(Some(Alive {
+            running: s.running.unwrap_or(false) && !s.restarting.unwrap_or(false),
+            exit_code: s.exit_code.unwrap_or(0),
+            restarts: r.restart_count.unwrap_or(0),
+            error: s.error.unwrap_or_default(),
+        }))
+    }
+
+    /// Docker no longer restarts `id`; with `stop` it is also stopped, and it stays, not removed.
+    pub async fn leave(&self, id: &str, stop: bool) -> Result<(), HostError> {
+        let policy = RestartPolicy {
+            name: Some(RestartPolicyNameEnum::NO),
+            maximum_retry_count: None,
+        };
+        let body = ContainerUpdateBody {
+            restart_policy: Some(policy),
+            ..Default::default()
+        };
+        self.docker
+            .update_container(id, body)
+            .await
+            .map_err(host_err)?;
+        if stop {
+            let opts = StopContainerOptionsBuilder::new().t(30).build();
+            match self.docker.stop_container(id, Some(opts)).await {
+                Err(e) if !is_404(&e) && !is_not_modified(&e) => return Err(host_err(e)),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Docker restarts `id` again when it ends: what `leave` took away.
+    pub async fn keep_restarting(&self, id: &str) -> Result<(), HostError> {
+        let policy = RestartPolicy {
+            name: Some(RestartPolicyNameEnum::UNLESS_STOPPED),
+            maximum_retry_count: None,
+        };
+        let body = ContainerUpdateBody {
+            restart_policy: Some(policy),
+            ..Default::default()
+        };
+        self.docker
+            .update_container(id, body)
+            .await
+            .map_err(host_err)
+    }
+
+    /// The ids of the containers (of any state) that carry `label` with `value`.
+    pub async fn with_label(&self, label: &str, value: &str) -> Result<Vec<String>, HostError> {
+        let filter = HashMap::from([("label".to_string(), vec![format!("{label}={value}")])]);
+        let opts = ListContainersOptionsBuilder::new()
+            .all(true)
+            .filters(&filter)
+            .build();
+        let all = self
+            .docker
+            .list_containers(Some(opts))
+            .await
+            .map_err(host_err)?;
+        Ok(all.into_iter().filter_map(|c| c.id).collect())
+    }
+
+    /// The labels of a pulled image.
+    pub async fn image_labels(&self, image: &str) -> Result<HashMap<String, String>, HostError> {
+        let r = self.docker.inspect_image(image).await.map_err(host_err)?;
+        Ok(r.config.and_then(|c| c.labels).unwrap_or_default())
+    }
+
+    /// Removes `id` whatever its state; no error when it is not there.
+    pub async fn remove_container(&self, id: &str) -> Result<(), HostError> {
+        self.remove(id).await
     }
 }
 

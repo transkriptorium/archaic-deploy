@@ -91,6 +91,29 @@ With `scratch: true` on such a mount each container gets an empty folder of its 
 
 Plan anew after you have changed a node's version in either direction. A node of 0.5.0 always stops the old container before it starts the new one. The control sees the version when it makes a plan, and says so there; it does not look again when the plan is applied.
 
+### Updating the node itself
+
+A node whose container Docker restarts by itself can replace itself, when the control asks it to. The design is in
+[node-self-update.md](node-self-update.md). What an operator does:
+
+- Run the node container with a restart policy and without `--rm`: `docker run -d --restart unless-stopped --name archaic-deploy-node ...` (the
+  `docker run` of the unit below, without `--rm`, with `-d` and `--restart unless-stopped`). A node without one reports `update.off` and is left alone.
+- The settings that are the node's own and that nothing the control sends changes: `--no-self-update` (never), `--self-update-repository`
+  (the one repository on `--allow-registry` it may be replaced from; by default the repository of its own image), `--update-accept-secs` (120:
+  the longest the pause lasts, from the control's go to the new node having the charge), `--update-take-secs` (60), `--update-calls-secs` (600: the longest the old node waits
+  for the calls that run through it) and `--update-prove-secs` (600: how long the new node has to stay up before the old one ends). `--network`
+  (`ARCHAIC_NODE_NETWORK`) names the service network, for several nodes on one machine.
+- The state folder holds `charge.lock` (whoever holds it acts on the machine), `update.json` (the record, with the last result) and `format`.
+  It must be on a file system where `flock` works between containers (a local one, not NFS).
+- The old container is left stopped, not removed, until the next update removes it. It is the way back by hand: `docker start` it after stopping the new one.
+- An image is made into a node only when it says that it can follow another node (labels `archaic-deploy.node.follows=1` and `archaic-deploy.node.version`, which `crates/node/Dockerfile` sets from `--build-arg NODE_VERSION=...`), and its version is the one the control named. An image from before self-updates is refused.
+
+**A firewall script that the unit ran before the node** stays, as a unit of its own. A oneshot, `Before=docker.service` and `RequiredBy=docker.service`, with no `After=` or `Requires=` on Docker (a script that waits for Docker's chains would block the boot): the script makes the `DOCKER-USER` chain itself when it is missing and writes its rules by the network's subnet, not by an interface name, which Docker makes later. Check it with a real reboot on one machine first.
+
+**Moving a node that a systemd unit starts** (once, by hand, with the node of 0.8.0 or any that cannot do this): stop and disable the
+unit (`systemctl disable --now archaic-deploy-node`), start the node as above with the same arguments and the image by digest, and
+remove the unit. The services keep running meanwhile, and the new start adopts them.
+
 ### systemd
 
 ```

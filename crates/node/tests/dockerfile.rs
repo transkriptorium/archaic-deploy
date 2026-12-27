@@ -18,3 +18,10 @@ fn node_dockerfile_pins_every_base_by_digest() {
         );
     }
 }
+
+#[test]
+fn node_image_says_that_it_can_follow_another_node_and_which_version_it_is() {
+    let text = include_str!("../Dockerfile");
+    assert!(text.contains("archaic-deploy.node.follows=\"1\""));
+    assert!(text.contains("archaic-deploy.node.version=\"${NODE_VERSION}\""));
+}

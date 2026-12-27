@@ -36,20 +36,18 @@ pub struct NodeState {
 
 impl NodeState {
     pub fn load(dir: &Path) -> Result<NodeState, String> {
-        let pin = dir.join(PIN_FILE);
-        let text = std::fs::read_to_string(&pin).map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => {
-                "not paired: run archaic-deploy-node pair <bundle>".to_string()
-            }
-            _ => format!("{}: {e}", pin.display()),
-        })?;
-        let control = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", pin.display()))?;
+        Self::load_with(dir, true)
+    }
+
+    /// As `load`; without `repair` it writes nothing, and a folder that needs repair is an error. For a node that is not in charge.
+    pub fn load_with(dir: &Path, repair: bool) -> Result<NodeState, String> {
+        let control = read_pin(dir)?;
         let me = match Identity::load(dir, KEY_STEM) {
             Ok(me) => me,
             // A crash inside the promotion's two renames: `node.key` already is
             // the next key and `node.crt` is not yet. Finish it.
             Err(e) => match Identity::load(dir, NEXT_STEM) {
-                Ok(next) if same_file(dir, "node.key", "next.key") => {
+                Ok(next) if repair && same_file(dir, "node.key", "next.key") => {
                     next.save(dir, KEY_STEM).map_err(|e| e.to_string())?;
                     next
                 }
@@ -57,7 +55,9 @@ impl NodeState {
             },
         };
         // A crash after the promotion, before the next key's files were removed.
-        if Identity::load(dir, NEXT_STEM).is_ok_and(|n| n.fingerprint() == me.fingerprint()) {
+        if repair
+            && Identity::load(dir, NEXT_STEM).is_ok_and(|n| n.fingerprint() == me.fingerprint())
+        {
             remove_next(dir)?;
         }
         Ok(NodeState {
@@ -66,6 +66,18 @@ impl NodeState {
             control,
         })
     }
+}
+
+/// `control.json`, which only a pairing and a control rotation write.
+pub fn read_pin(dir: &Path) -> Result<ControlPin, String> {
+    let pin = dir.join(PIN_FILE);
+    let text = std::fs::read_to_string(&pin).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => {
+            "not paired: run archaic-deploy-node pair <bundle>".to_string()
+        }
+        _ => format!("{}: {e}", pin.display()),
+    })?;
+    serde_json::from_str(&text).map_err(|e| format!("{}: {e}", pin.display()))
 }
 
 fn same_file(dir: &Path, a: &str, b: &str) -> bool {
@@ -94,11 +106,15 @@ pub fn save_pin(dir: &Path, pin: &ControlPin) -> Result<(), String> {
 
 /// `write_private` for a node at work, on a thread of its own. A disk can stand still for many seconds, and on a thread of the runtime
 /// that would hold up more than its own task: the one that serves the tunnel can wait in the same thread's queue.
-pub(crate) async fn write_apart(dir: &Path, name: &'static str, bytes: Vec<u8>) {
+pub(crate) async fn write_apart(dir: &Path, name: &'static str, bytes: Vec<u8>) -> bool {
     let dir = dir.to_owned();
     let write = tokio::task::spawn_blocking(move || write_private(&dir, name, &bytes));
-    if let Err(e) = write.await.unwrap_or_else(|e| Err(format!("{name}: {e}"))) {
-        eprintln!("{e}");
+    match write.await.unwrap_or_else(|e| Err(format!("{name}: {e}"))) {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!("{e}");
+            false
+        }
     }
 }
 

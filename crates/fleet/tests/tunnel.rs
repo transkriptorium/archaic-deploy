@@ -389,6 +389,7 @@ fn heartbeat() -> Heartbeat {
         desired_plan: Some("plan-1".into()),
         key_age_days: 3,
         draining: vec![],
+        update: None,
     }
 }
 
@@ -580,4 +581,34 @@ async fn a_call_over_a_tunnel_that_ended_says_so() {
         "{e:?}"
     );
     assert!(!e.to_string().contains("this side"), "{e}");
+}
+
+#[test]
+fn the_update_bodies_round_trip_and_refuse_unknown_fields() {
+    use archaic_deploy_fleet::wire::{UpdateCommand, UpdateReport};
+    let report = serde_json::json!({
+        "off": null,
+        "now": {"image": "reg.test/archaic/deploy-node@sha256:a", "step": "handing_over"},
+        "last": {"image": "reg.test/archaic/deploy-node@sha256:b", "ok": false, "reason": "it ended", "transient": true, "at": 5}
+    });
+    let r: UpdateReport = serde_json::from_value(report.clone()).unwrap();
+    assert_eq!(round_trips(&r), report);
+    refuses_unknown::<UpdateReport>(report);
+    // a command without the two optional flags is as with both off
+    let c: UpdateCommand =
+        serde_json::from_value(serde_json::json!({"image": "x", "version": null})).unwrap();
+    assert!(!c.allow_older && !c.retry);
+    refuses_unknown::<UpdateCommand>(round_trips(&c));
+    // a heartbeat without the field is as it was before it existed
+    let mut hb = round_trips(&heartbeat());
+    assert!(hb.get("update").is_none());
+    hb.as_object_mut()
+        .unwrap()
+        .insert("update".into(), serde_json::to_value(&r).unwrap());
+    assert!(
+        serde_json::from_value::<Heartbeat>(hb)
+            .unwrap()
+            .update
+            .is_some()
+    );
 }
