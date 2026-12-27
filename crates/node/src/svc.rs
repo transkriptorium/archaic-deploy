@@ -104,7 +104,7 @@ async fn forward(ctx: &Ctx, req: Request<Body>) -> Result<Response, Fail> {
         req,
         ctx.svc_max_body,
         ctx.svc_timeout,
-        Some(call),
+        Some(Box::new(call)),
     )
     .await
 }
@@ -127,7 +127,7 @@ pub(crate) async fn proxy(
     req: Request<Body>,
     max: usize,
     timeout: Duration,
-    call: Option<Call>,
+    call: Option<Box<dyn Send>>,
 ) -> Result<Response, Fail> {
     let (mut parts, body) = req.into_parts();
     let declared = parts
@@ -234,7 +234,7 @@ async fn goes_to(ctx: &Ctx, name: &DeploymentName) -> Result<(SocketAddr, Call),
 /// The call goes on until its answer was read or nobody wants it any more.
 struct Held<B> {
     body: B,
-    _call: Option<Call>,
+    _call: Option<Box<dyn Send>>,
 }
 
 impl<B: HttpBody + Unpin> HttpBody for Held<B> {

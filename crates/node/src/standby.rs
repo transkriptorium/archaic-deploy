@@ -4,7 +4,7 @@
 use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use archaic_deploy_core::Host;
@@ -39,6 +39,8 @@ struct Beat {
     /// The attempt's name and the image that it asked for, from the same place.
     attempt: (String, String),
     container: String,
+    /// The calls that this node is answering now: it keeps its tunnel until they are done.
+    inflight: Arc<AtomicU32>,
 }
 
 /// Dials the control as a standby successor until the charge is free and this node has it.
@@ -68,7 +70,9 @@ pub async fn standby(
         token,
         attempt,
         container,
+        inflight: Arc::default(),
     });
+    let inflight = beat.inflight.clone();
     let router = Router::new()
         .route("/node/v1/events", get(events))
         // the calls that the control shares with this node before it has the charge: only the service's answer, nothing else
@@ -94,8 +98,23 @@ pub async fn standby(
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     };
+    // When the charge is free and taken, the calls that this node is answering are finished first: the control gives it no new ones
+    // once it asked the old node to hand over, and a tunnel that closed now would cut what is on its way.
+    let taken = async {
+        charge
+            .take()
+            .await
+            .map_err(|e| format!("charge.lock: {e}"))?;
+        for _ in 0..2400 {
+            if inflight.load(Ordering::SeqCst) == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Ok(())
+    };
     tokio::select! {
-        r = charge.take() => r.map_err(|e| format!("charge.lock: {e}")),
+        r = taken => r,
         () = connect => unreachable!("the dial loop does not end"),
     }
 }
@@ -174,6 +193,23 @@ async fn svc(State(b): State<Arc<Beat>>, req: axum::extract::Request) -> Respons
         return fail.into_response();
     };
     let max = 1 << 30;
-    let r = crate::svc::proxy(to, target, req, max, Duration::from_secs(600), None).await;
+    let guard: Box<dyn Send> = Box::new(Counted::new(&b.inflight));
+    let r = crate::svc::proxy(to, target, req, max, Duration::from_secs(600), Some(guard)).await;
     r.unwrap_or_else(IntoResponse::into_response)
+}
+
+/// One call that is being answered, until its answer has been read.
+struct Counted(Arc<AtomicU32>);
+
+impl Counted {
+    fn new(n: &Arc<AtomicU32>) -> Counted {
+        n.fetch_add(1, Ordering::SeqCst);
+        Counted(n.clone())
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
