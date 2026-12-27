@@ -425,7 +425,7 @@ impl DockerRuntime {
     }
 
     /// Makes and starts a container beside `of`, with its settings: only the image, the name, `env` and `labels` added differ, and Docker
-    /// restarts it unless somebody stops it. The image's own entrypoint is used. It is removed again when it cannot start.
+    /// restarts it unless somebody stops it. The image's own entrypoint is used. It is removed again when it cannot start. The error says whether the container was made (and so the image is to blame).
     pub async fn start_beside(
         &self,
         of: &str,
@@ -433,12 +433,12 @@ impl DockerRuntime {
         name: &str,
         env: &[(String, String)],
         labels: &[(String, String)],
-    ) -> Result<String, HostError> {
+    ) -> Result<String, (HostError, bool)> {
         let r = self
             .docker
             .inspect_container(of, None)
             .await
-            .map_err(host_err)?;
+            .map_err(|e| (host_err(e), false))?;
         let c = r.config.unwrap_or_default();
         let mut host = r.host_config.unwrap_or_default();
         host.auto_remove = Some(false);
@@ -476,10 +476,10 @@ impl DockerRuntime {
             .docker
             .create_container(Some(opts), body)
             .await
-            .map_err(host_err)?;
+            .map_err(|e| (host_err(e), false))?;
         if let Err(e) = self.docker.start_container(&made.id, None).await {
             let _ = self.remove(&made.id).await;
-            return Err(host_err(e));
+            return Err((host_err(e), true));
         }
         Ok(made.id)
     }

@@ -102,6 +102,10 @@ pub struct UpdateDone {
     pub ok: bool,
     /// What went wrong, or `None`.
     pub reason: Option<String>,
+    /// It failed before the new container was made (the registry did not answer, the pull broke off, no room): that is no fault of
+    /// the image, and the control may ask again by itself.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub transient: bool,
     /// Unix seconds.
     pub at: u64,
 }

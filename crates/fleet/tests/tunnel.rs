@@ -589,7 +589,7 @@ fn the_update_bodies_round_trip_and_refuse_unknown_fields() {
     let report = serde_json::json!({
         "off": null,
         "now": {"image": "reg.test/archaic/deploy-node@sha256:a", "step": "handing_over"},
-        "last": {"image": "reg.test/archaic/deploy-node@sha256:b", "ok": false, "reason": "it ended", "at": 5}
+        "last": {"image": "reg.test/archaic/deploy-node@sha256:b", "ok": false, "reason": "it ended", "transient": true, "at": 5}
     });
     let r: UpdateReport = serde_json::from_value(report.clone()).unwrap();
     assert_eq!(round_trips(&r), report);

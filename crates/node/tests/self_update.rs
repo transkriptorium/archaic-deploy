@@ -1120,6 +1120,19 @@ async fn what_the_node_does_not_allow_is_refused() {
     let (st, v) = r.update(json!({"image": format!("{reg}/archaic/deploy-node@{digest}"), "version": "0.0.1", "allow_older": true})).await;
     assert_eq!(st, 202, "{v}");
 
+    // the image is not in the registry: that is no fault of the image, so it is said to be transient and is not held against it
+    let ctl = r.ctl.clone();
+    until("the pull fails", 120, || {
+        let ctl = ctl.clone();
+        async move { ctl.update_report()["last"]["ok"] == false }
+    })
+    .await;
+    assert_eq!(r.ctl.update_report()["last"]["transient"], true);
+    let (st, v) = r
+        .update(json!({"image": format!("{reg}/archaic/deploy-node@{digest}")}))
+        .await;
+    assert_eq!(st, 202, "asked again at once: {v}");
+
     // switched off in the node's own settings; and without a restart policy; and under compose
     let off = |why: &str, restart: Option<&str>, args: &[&str], extra: &[&str], same: &Rig| {
         same.run_node(&a, restart, args, extra);

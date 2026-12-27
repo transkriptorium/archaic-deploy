@@ -353,6 +353,8 @@ impl Updater {
                 image: a.image,
                 ok: false,
                 reason: Some(reason),
+                // what was not remembered as the image's fault happened before its container was made
+                transient: !remember,
                 at: unix_now(),
             });
         })
@@ -497,10 +499,10 @@ impl Updater {
             .await
         {
             Ok(id) => id,
-            Err(e) => {
-                return self
-                    .failed(format!("the new node did not start: {e}"), true)
-                    .await;
+            Err((e, made)) => {
+                // not made at all (no room, Docker refused): not the image's fault
+                let why = format!("the new node did not start: {e}");
+                return self.failed(why, made).await;
             }
         };
         self.save(|r| {
@@ -715,6 +717,7 @@ impl Updater {
                     image: a.image,
                     ok: true,
                     reason: None,
+                    transient: false,
                     at: unix_now(),
                 });
             })
