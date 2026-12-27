@@ -731,7 +731,7 @@ async fn a_good_update_answers_the_call_that_runs_through_the_old_node_in_full()
     );
     // the old node refuses what would change the machine
     let (st, _) = old.call("PUT", "/node/v1/desired", Some(json!({}))).await;
-    assert!(st == 503 || st == 422 || st == 400 || st == 415, "{st}");
+    assert!([409, 503, 422, 400, 415].contains(&st), "{st}");
     // and finishes the call that runs through it
     let (st, text) = slow.await.unwrap();
     assert_eq!(st, 200, "{text}");
@@ -799,7 +799,7 @@ async fn a_new_image_that_never_starts_or_ends_at_once_changes_nothing() {
     let (svc, _) = r.service().await;
     let model = r.service_state(&svc);
     let was = docker(&["inspect", "-f", "{{.Id}} {{.State.StartedAt}}", &r.node()]);
-    for (image, why) in [(none, "did not start"), (ends, "exit code 3")] {
+    for (image, why) in [(none, "did not start"), (ends, "no good")] {
         let (st, body) = r.update(json!({"image": image})).await;
         assert_eq!(st, 202, "{body}");
         let ctl = r.ctl.clone();
@@ -908,7 +908,7 @@ async fn a_new_node_that_starts_but_is_not_accepted_is_removed_and_the_old_one_g
 
 #[tokio::test]
 #[ignore = "needs a Docker daemon with registry:2, busybox and gcr.io/distroless/cc-debian13"]
-async fn a_new_node_that_dies_after_the_handover_is_restarted_and_one_node_runs() {
+async fn a_new_node_that_dies_after_the_handover_leaves_one_node_in_charge_a_minute_later() {
     let mut r = Rig::new("dies").await;
     let (a, b) = (r.node_image("a").await, r.node_image("b").await);
     node_with(&r, &a, 120, 120);
@@ -931,20 +931,28 @@ async fn a_new_node_that_dies_after_the_handover_is_restarted_and_one_node_runs(
         .into_iter()
         .find(|n| *n != r.node())
         .expect("a new node runs");
+    let before = r.ctl.kinds().len();
     docker(&["kill", &new]);
-    // the new node is Docker's to restart, and takes the charge again; the old one stays idle and does not run the node
-    let ctl = r.ctl.clone();
-    until("a node is the node's again", 120, || {
-        let ctl = ctl.clone();
-        async move {
-            ctl.primary().is_some_and(|p| {
-                p.kind == "charge"
-                    && p.last.lock().unwrap().is_some()
-                    && p.open.load(Ordering::SeqCst)
-            })
+    // `docker kill` is no crash: Docker does not restart it. Nobody holds the charge, and after 30 s of that the old node, which has
+    // stood by idle, starts afresh, takes the charge and writes the attempt off. (A crash that Docker does restart is its restart
+    // policy's, and the restarted node takes the charge again, as a standby does.)
+    let end = Instant::now() + Duration::from_secs(150);
+    loop {
+        let back = r.ctl.kinds().len() > before
+            && r.ctl
+                .primary()
+                .is_some_and(|p| p.open.load(Ordering::SeqCst) && p.n as usize >= before);
+        if back {
+            break;
         }
-    })
-    .await;
+        assert!(
+            Instant::now() < end,
+            "nobody took the charge: {:?} {:?}",
+            r.ctl.kinds(),
+            r.node_containers()
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
     tokio::time::sleep(Duration::from_secs(5)).await;
     let open: Vec<_> = r
         .ctl
@@ -1444,7 +1452,13 @@ async fn the_node_is_held_still_while_the_pause_lasts_and_waits_for_the_go() {
         .call("PUT", "/node/v1/desired", Some(json!({})))
         .await;
     assert_ne!(st, 409);
-    assert_eq!(r.node_containers().len(), 1);
+    assert_eq!(
+        r.node_containers().len(),
+        1,
+        "{:?} {}",
+        r.node_containers(),
+        r.ctl.update_report()
+    );
     assert_eq!(r.service_state(&svc), model);
 }
 

@@ -120,7 +120,7 @@ pub struct UpdateNow {
     pub image: String,
     pub step: UpdateStep,
     /// The attempt's id, which the new node reads from the state folder and brings back as `ATTEMPT_HEADER`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub attempt: String,
     /// The new node's container, once it is made.
     #[serde(default, skip_serializing_if = "Option::is_none")]
