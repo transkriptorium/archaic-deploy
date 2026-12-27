@@ -35,6 +35,22 @@ reading and the calls go on. Without the go (60 s) the pause does not begin and 
 `transient`: before the pause, nobody's fault, and the control may ask again. A failure after the pause began is not asked again by
 itself.
 
+## Calls shared with the new node
+
+The new node, standing by, also answers `/svc/{deployment}` as the node does (it finds the running container of the deployment by its
+label and the published loopback port; it starts and changes nothing), but only for a control that gave it a call, and the control gives
+it none before it has proved, on that one tunnel: its key (the handshake and the pinned control), the token that the old node made (the
+old node reports its hash), its container id, its image as Docker has it, and the attempt's id, all as the old node reports them and
+as the control asked for (the image digest of the control's own update), the same running containers as the old node, and a health
+answer through it for each ready service. Then new calls go to both nodes in turn until it is sure (five real calls, or 30 s on a quiet
+node, without a failure of the tunnel or of the node). A call that fails on its way before a byte of the answer is sent again through the
+old node, once, and ends the sharing: the control tells the old node `POST /node/v1/abort`, which removes the new container. When it
+is sure the old node is asked to hand over; the new node finishes the calls it was given before it closes its standby tunnel, and
+while the charge changes hands the control holds new calls for the new node's tunnel (at most 30 s).
+
+**Everything behind `/svc` is pure computing:** input in, answer out, nothing stored, nothing sent on. That is why a call may be sent
+again. A new kind of service with side effects must not be added without changing this (see `ServiceKind` in `crates/core`).
+
 ## 1. The handover
 
 1. The control sends `POST /node/v1/update {image, version?, allow_older?, retry?}` over the node's tunnel. The old node checks it
