@@ -89,8 +89,8 @@ enum Cmd {
         /// The longest that the old node waits for the calls that run through it.
         #[arg(long, default_value_t = 600)]
         update_calls_secs: u64,
-        /// How long the new node has to stay up in charge before the old one is stopped.
-        #[arg(long, default_value_t = 600)]
+        /// How long the new node has to stay up in charge before the old one is told that it can end.
+        #[arg(long, default_value_t = 60)]
         update_prove_secs: u64,
         /// The bridge network that services join; make one per node when several nodes share a machine.
         #[arg(long, env = "ARCHAIC_NODE_NETWORK", default_value = NETWORK)]
@@ -218,6 +218,15 @@ async fn go(a: Args) -> Result<(), String> {
                 }
                 None => None,
             };
+            // As process 1 of a container a node ignores SIGTERM, and every `docker stop` waits 30 s for it.
+            tokio::spawn(async {
+                if let Ok(mut t) =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                {
+                    t.recv().await;
+                    std::process::exit(0);
+                }
+            });
             let pin = read_pin(&state_dir)?;
             let secs = std::time::Duration::from_secs;
             // what this node may do about itself
@@ -289,6 +298,7 @@ async fn go(a: Args) -> Result<(), String> {
                     heartbeat,
                     &charge,
                     updater.token(),
+                    updater.attempt(),
                 )
                 .await?;
                 eprintln!("this node took the charge from the one it follows");
@@ -320,6 +330,13 @@ async fn go(a: Args) -> Result<(), String> {
             cfg.allow_registries = vec![registry];
             cfg.mount_roots = mount_roots.into_iter().chain(rw_roots).collect();
             match run_to_end(cfg, host, Arc::new(HttpProbe::new()), Arc::new(SystemClock)).await {
+                End::Unpaired if updater.restarts() => {
+                    // an exit would be a restart, for ever: the node stays, doing nothing, and says so
+                    eprintln!(
+                        "unpaired by the control: this node stays idle (an exit would be restarted by Docker). Remove this container; `archaic-deploy-node unpair --stop` ends the services"
+                    );
+                    std::future::pending::<()>().await;
+                }
                 End::Unpaired => {
                     eprintln!("unpaired by the control; exiting");
                     std::process::exit(archaic_deploy_node::EXIT_UNPAIRED);

@@ -433,6 +433,7 @@ impl DockerRuntime {
         name: &str,
         env: &[(String, String)],
         labels: &[(String, String)],
+        forget: &[&str],
     ) -> Result<String, (HostError, bool)> {
         let r = self
             .docker
@@ -447,6 +448,8 @@ impl DockerRuntime {
             maximum_retry_count: None,
         });
         let mut vars = c.env.unwrap_or_default();
+        // what the one before it was told is no word to this one
+        vars.retain(|v| !forget.iter().any(|k| v.split('=').next() == Some(*k)));
         vars.retain(|v| {
             !env.iter()
                 .any(|(k, _)| v.split('=').next() == Some(k.as_str()))
@@ -521,6 +524,43 @@ impl DockerRuntime {
             }
         }
         Ok(())
+    }
+
+    /// Docker restarts `id` again when it ends: what `leave` took away.
+    pub async fn keep_restarting(&self, id: &str) -> Result<(), HostError> {
+        let policy = RestartPolicy {
+            name: Some(RestartPolicyNameEnum::UNLESS_STOPPED),
+            maximum_retry_count: None,
+        };
+        let body = ContainerUpdateBody {
+            restart_policy: Some(policy),
+            ..Default::default()
+        };
+        self.docker
+            .update_container(id, body)
+            .await
+            .map_err(host_err)
+    }
+
+    /// The ids of the containers (of any state) that carry `label` with `value`.
+    pub async fn with_label(&self, label: &str, value: &str) -> Result<Vec<String>, HostError> {
+        let filter = HashMap::from([("label".to_string(), vec![format!("{label}={value}")])]);
+        let opts = ListContainersOptionsBuilder::new()
+            .all(true)
+            .filters(&filter)
+            .build();
+        let all = self
+            .docker
+            .list_containers(Some(opts))
+            .await
+            .map_err(host_err)?;
+        Ok(all.into_iter().filter_map(|c| c.id).collect())
+    }
+
+    /// The labels of a pulled image.
+    pub async fn image_labels(&self, image: &str) -> Result<HashMap<String, String>, HostError> {
+        let r = self.docker.inspect_image(image).await.map_err(host_err)?;
+        Ok(r.config.and_then(|c| c.labels).unwrap_or_default())
     }
 
     /// Removes `id` whatever its state; no error when it is not there.

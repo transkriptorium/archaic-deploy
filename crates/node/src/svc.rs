@@ -96,13 +96,39 @@ pub(crate) async fn svc(Ax(ctx): Ax<Arc<Ctx>>, req: Request<Body>) -> Response {
 }
 
 async fn forward(ctx: &Ctx, req: Request<Body>) -> Result<Response, Fail> {
+    let (name, target) = target_of(&req)?;
+    let (to, call) = goes_to(ctx, &name).await?;
+    proxy(
+        to,
+        target,
+        req,
+        ctx.svc_max_body,
+        ctx.svc_timeout,
+        Some(call),
+    )
+    .await
+}
+
+/// The path and query to forward, and the deployment, of a request to `/svc/...`.
+pub(crate) fn target_of(req: &Request<Body>) -> Result<(DeploymentName, String), Fail> {
     let (name, tail) = split(req.uri().path())?;
     let target = match req.uri().query() {
         Some(q) => format!("{tail}?{q}"),
         None => tail.to_string(),
     };
-    let (to, call) = goes_to(ctx, &name).await?;
-    let max = ctx.svc_max_body;
+    Ok((name, target))
+}
+
+/// Sends `req` to the service at `to` and gives its answer back. Only the method, the path and the query are the request's: the
+/// address is never taken from it.
+pub(crate) async fn proxy(
+    to: SocketAddr,
+    target: String,
+    req: Request<Body>,
+    max: usize,
+    timeout: Duration,
+    call: Option<Call>,
+) -> Result<Response, Fail> {
     let (mut parts, body) = req.into_parts();
     let declared = parts
         .headers
@@ -137,7 +163,7 @@ async fn forward(ctx: &Ctx, req: Request<Body>) -> Result<Response, Fail> {
     };
     // shortcut: the time bound covers connect to response head; a response body that
     // trickles is bounded by size only, upgrade to a per-frame deadline if one stalls.
-    let res = tokio::time::timeout(ctx.svc_timeout, head)
+    let res = tokio::time::timeout(timeout, head)
         .await
         .map_err(|_| {
             fail(
@@ -208,7 +234,7 @@ async fn goes_to(ctx: &Ctx, name: &DeploymentName) -> Result<(SocketAddr, Call),
 /// The call goes on until its answer was read or nobody wants it any more.
 struct Held<B> {
     body: B,
-    _call: Call,
+    _call: Option<Call>,
 }
 
 impl<B: HttpBody + Unpin> HttpBody for Held<B> {

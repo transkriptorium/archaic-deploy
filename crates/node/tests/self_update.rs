@@ -28,6 +28,16 @@ use futures_util::StreamExt;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
+/// What an image of a node says about itself: it follows another node, and which version it is.
+const FOLLOWS: &str = "LABEL archaic-deploy.node.follows=1";
+
+fn version_label() -> String {
+    format!(
+        "LABEL archaic-deploy.node.version={}",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
 fn docker(args: &[&str]) -> String {
     let out = Command::new("docker")
         .args(args)
@@ -404,12 +414,13 @@ impl Rig {
     async fn node_image(&mut self, mark: &str) -> String {
         let bin = PathBuf::from(env!("CARGO_BIN_EXE_archaic-deploy-node"));
         let label = format!("LABEL selfup.mark={mark}");
+        let (follows, version) = (FOLLOWS, version_label());
         let entry = r#"ENTRYPOINT ["/archaic-deploy-node"]"#;
         self.image(
             "archaic/deploy-node",
             "gcr.io/distroless/cc-debian13",
             &[(&bin, "/archaic-deploy-node")],
-            &[&label, entry],
+            &[&label, follows, &version, entry],
         )
         .await
     }
@@ -647,6 +658,13 @@ impl Drop for Rig {
         for i in &self.images {
             let _ = Command::new("docker").args(["rmi", i]).output();
         }
+        // what the node's container wrote there is root's
+        let mount = format!("{}:/d", self.dir.display());
+        let _ = Command::new("docker")
+            .args([
+                "run", "--rm", "-v", &mount, "busybox", "rm", "-rf", "/d/state",
+            ])
+            .output();
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
@@ -761,7 +779,7 @@ async fn a_new_image_that_never_starts_or_ends_at_once_changes_nothing() {
             "archaic/deploy-node",
             "gcr.io/distroless/cc-debian13",
             &[],
-            &[r#"ENTRYPOINT ["/nonexistent"]"#],
+            &[FOLLOWS, &version_label(), r#"ENTRYPOINT ["/nonexistent"]"#],
         )
         .await;
     let ends = r
@@ -769,7 +787,11 @@ async fn a_new_image_that_never_starts_or_ends_at_once_changes_nothing() {
             "archaic/deploy-node",
             "busybox",
             &[],
-            &[r#"ENTRYPOINT ["sh", "-c", "echo no good; exit 3"]"#],
+            &[
+                FOLLOWS,
+                &version_label(),
+                r#"ENTRYPOINT ["sh", "-c", "echo no good; exit 3"]"#,
+            ],
         )
         .await;
     node_with(&r, &a, 60, 6);
@@ -839,7 +861,11 @@ async fn a_new_node_that_starts_but_is_not_accepted_is_removed_and_the_old_one_g
             "archaic/deploy-node",
             "busybox",
             &[],
-            &[r#"ENTRYPOINT ["sh", "-c", "sleep 3600"]"#],
+            &[
+                FOLLOWS,
+                &version_label(),
+                r#"ENTRYPOINT ["sh", "-c", "sleep 3600"]"#,
+            ],
         )
         .await;
     node_with(&r, &a, 8, 6);
@@ -882,7 +908,7 @@ async fn a_new_node_that_starts_but_is_not_accepted_is_removed_and_the_old_one_g
 
 #[tokio::test]
 #[ignore = "needs a Docker daemon with registry:2, busybox and gcr.io/distroless/cc-debian13"]
-async fn a_new_node_that_dies_after_the_handover_gives_the_charge_back() {
+async fn a_new_node_that_dies_after_the_handover_is_restarted_and_one_node_runs() {
     let mut r = Rig::new("dies").await;
     let (a, b) = (r.node_image("a").await, r.node_image("b").await);
     node_with(&r, &a, 120, 120);
@@ -906,23 +932,27 @@ async fn a_new_node_that_dies_after_the_handover_gives_the_charge_back() {
         .find(|n| *n != r.node())
         .expect("a new node runs");
     docker(&["kill", &new]);
-    // the old node takes the charge back, writes down why, and starts afresh; the new container is gone
+    // the new node is Docker's to restart, and takes the charge again; the old one stays idle and does not run the node
     let ctl = r.ctl.clone();
-    until("the old node is the node's again", 120, || {
+    until("a node is the node's again", 120, || {
         let ctl = ctl.clone();
         async move {
-            ctl.primary().is_some_and(|p| p.kind.is_empty())
-                && ctl.update_report()["last"]["ok"] == false
+            ctl.primary().is_some_and(|p| {
+                p.kind == "charge"
+                    && p.last.lock().unwrap().is_some()
+                    && p.open.load(Ordering::SeqCst)
+            })
         }
     })
     .await;
-    let reason = r.ctl.update_report()["last"]["reason"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    assert!(reason.contains("took the charge back"), "{reason}");
-    assert_eq!(r.running_nodes(), [r.node()], "{:?}", r.node_containers());
-    assert_eq!(r.node_containers().len(), 1);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let open: Vec<_> = r
+        .ctl
+        .kinds()
+        .into_iter()
+        .filter(|k| k.2 && k.1 != "standby")
+        .collect();
+    assert_eq!(open.len(), 1, "exactly one node is the node's: {open:?}");
     assert_eq!(r.service_state(&svc), model);
     let (st, text) = r
         .ctl
@@ -1020,6 +1050,13 @@ async fn the_old_node_killed_in_the_middle_leaves_one_in_charge() {
     }
     let sb = r.ctl.standby().unwrap();
     assert_eq!(sb.token.len(), 32);
+    // the standby answers the calls that are given to it, as a node does, and only those of the services it sees running
+    let (st, text) = sb.call("GET", &format!("/svc/{svc}/health"), None).await;
+    assert_eq!((st, text.as_str()), (200, "{\"ok\":true}"), "{text}");
+    let (st, _) = sb.call("GET", "/svc/nothing-here/health", None).await;
+    assert_eq!(st, 503);
+    let (st, _) = sb.call("PUT", "/node/v1/desired", Some(json!({}))).await;
+    assert_eq!(st, 404, "the standby has no other route");
     // the token is in the state folder, mode 600, and not in the new container's environment
     let new = r
         .node_containers()
@@ -1144,6 +1181,50 @@ async fn what_the_node_does_not_allow_is_refused() {
         .update(json!({"image": format!("{reg}/archaic/deploy-node@{digest}")}))
         .await;
     assert_eq!(st, 202, "asked again at once: {v}");
+
+    // an image that does not say it can follow another node, or is not the version the control named, is never made into a node
+    let unlabeled = r
+        .image(
+            "archaic/deploy-node",
+            "busybox",
+            &[],
+            &[r#"ENTRYPOINT ["sleep", "3600"]"#],
+        )
+        .await;
+    let wrong = r
+        .image(
+            "archaic/deploy-node",
+            "busybox",
+            &[],
+            &[
+                FOLLOWS,
+                "LABEL archaic-deploy.node.version=0.0.1",
+                r#"ENTRYPOINT ["sleep", "3600"]"#,
+            ],
+        )
+        .await;
+    for (image, version, why) in [
+        (&unlabeled, None, "does not say that it can follow"),
+        (&wrong, Some("9.9.9"), "and the control named 9.9.9"),
+    ] {
+        let (st, v) = r.update(json!({"image": image, "version": version})).await;
+        assert_eq!(st, 202, "{v}");
+        let ctl = r.ctl.clone();
+        until("it is refused", 60, || {
+            let (ctl, image) = (ctl.clone(), image.clone());
+            async move {
+                let l = ctl.update_report()["last"].clone();
+                l["image"] == image && l["ok"] == false
+            }
+        })
+        .await;
+        let reason = r.ctl.update_report()["last"]["reason"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(reason.contains(why), "{reason}");
+        assert_eq!(r.node_containers().len(), 1, "nothing was made of it");
+    }
 
     // switched off in the node's own settings; and without a restart policy; and under compose
     let off = |why: &str, restart: Option<&str>, args: &[&str], extra: &[&str], same: &Rig| {
@@ -1365,4 +1446,79 @@ async fn the_node_is_held_still_while_the_pause_lasts_and_waits_for_the_go() {
     assert_ne!(st, 409);
     assert_eq!(r.node_containers().len(), 1);
     assert_eq!(r.service_state(&svc), model);
+}
+
+/// The record cannot be written (the disk is full from the handover on): the update is not counted as proven, the old node keeps its
+/// restart policy, and whatever crashes after that, one node is the node a minute later.
+#[tokio::test]
+#[ignore = "needs a Docker daemon with registry:2, busybox and gcr.io/distroless/cc-debian13"]
+async fn a_record_that_cannot_be_written_leaves_the_old_node_its_restart_policy() {
+    let mut r = Rig::new("full").await;
+    let (a, b) = (r.node_image("a").await, r.node_image("b").await);
+    node_with(&r, &a, 120, 6);
+    r.connected().await;
+    let (svc, _) = r.service().await;
+    let model = r.service_state(&svc);
+    r.ctl.auto.store(false, Ordering::SeqCst);
+    let (st, body) = r.update(json!({"image": b})).await;
+    assert_eq!(st, 202, "{body}");
+    let ctl = r.ctl.clone();
+    until("the new node stands by", 60, || {
+        let ctl = ctl.clone();
+        async move {
+            ctl.standby()
+                .is_some_and(|s| s.beats.load(Ordering::SeqCst) >= 2)
+        }
+    })
+    .await;
+    // a folder where the temporary file goes: every write of the record fails from here on
+    let mount = format!("{}:/s", r.state.display());
+    docker(&[
+        "run",
+        "--rm",
+        "-v",
+        &mount,
+        "busybox",
+        "mkdir",
+        "/s/update.json.tmp",
+    ]);
+    r.ctl.auto.store(true, Ordering::SeqCst);
+    let ctl = r.ctl.clone();
+    until("the new node is in charge", 120, || {
+        let ctl = ctl.clone();
+        async move {
+            ctl.primary()
+                .is_some_and(|p| p.kind == "charge" && p.last.lock().unwrap().is_some())
+        }
+    })
+    .await;
+    // not proven: the old node's policy stays, and a crash of the new node leaves one node
+    tokio::time::sleep(Duration::from_secs(15)).await;
+    let old = r.node();
+    assert_eq!(
+        docker(&["inspect", "-f", "{{.HostConfig.RestartPolicy.Name}}", &old]),
+        "unless-stopped"
+    );
+    let new = r
+        .running_nodes()
+        .into_iter()
+        .find(|n| *n != old)
+        .expect("a new node runs");
+    docker(&["kill", &new]);
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    let open: Vec<_> = r
+        .ctl
+        .kinds()
+        .into_iter()
+        .filter(|k| k.2 && k.1 != "standby")
+        .collect();
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert_eq!(r.service_state(&svc), model);
+    let (st, text) = r
+        .ctl
+        .primary()
+        .unwrap()
+        .call("GET", &format!("/svc/{svc}/health"), None)
+        .await;
+    assert_eq!((st, text.as_str()), (200, "{\"ok\":true}"));
 }

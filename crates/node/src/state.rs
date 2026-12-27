@@ -106,11 +106,15 @@ pub fn save_pin(dir: &Path, pin: &ControlPin) -> Result<(), String> {
 
 /// `write_private` for a node at work, on a thread of its own. A disk can stand still for many seconds, and on a thread of the runtime
 /// that would hold up more than its own task: the one that serves the tunnel can wait in the same thread's queue.
-pub(crate) async fn write_apart(dir: &Path, name: &'static str, bytes: Vec<u8>) {
+pub(crate) async fn write_apart(dir: &Path, name: &'static str, bytes: Vec<u8>) -> bool {
     let dir = dir.to_owned();
     let write = tokio::task::spawn_blocking(move || write_private(&dir, name, &bytes));
-    if let Err(e) = write.await.unwrap_or_else(|e| Err(format!("{name}: {e}"))) {
-        eprintln!("{e}");
+    match write.await.unwrap_or_else(|e| Err(format!("{name}: {e}"))) {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!("{e}");
+            false
+        }
     }
 }
 

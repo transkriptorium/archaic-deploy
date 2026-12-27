@@ -70,7 +70,7 @@ impl UpdateCfg {
             accept: secs(120),
             take: secs(60),
             calls: secs(600),
-            prove: secs(600),
+            prove: secs(60),
             pull: secs(1800),
         }
     }
@@ -107,6 +107,9 @@ struct Attempt {
     previous: String,
     /// What the new node shows to prove that this old node made it for this handover.
     token: String,
+    /// The attempt's name, not secret: the old node reports it, the new one brings it back.
+    #[serde(default)]
+    id: String,
     step: StepOf,
     /// Unix seconds: when this step began.
     since: u64,
@@ -242,6 +245,8 @@ pub struct Updater {
     pub(crate) retire: Notify,
     /// The control says that the pause is on.
     go: Notify,
+    /// When, in this run, the pause began: a clock that does not jump.
+    went: Mutex<Option<Instant>>,
 }
 
 impl Updater {
@@ -271,10 +276,16 @@ impl Updater {
             quiet: AtomicBool::new(false),
             retire: Notify::new(),
             go: Notify::new(),
+            went: Mutex::new(None),
         })
     }
 
     /// A node that does not update itself.
+    /// Docker restarts this container whenever it ends.
+    pub fn restarts(&self) -> bool {
+        self.own.as_ref().is_some_and(|o| o.restarts)
+    }
+
     pub fn own_id(&self) -> Option<&str> {
         self.own.as_ref().map(|o| o.id.as_str())
     }
@@ -314,6 +325,22 @@ impl Updater {
             None if a.previous != own.id => Role::Unknown,
             _ => Role::None,
         }
+    }
+
+    /// The attempt's name and the image it asked for, as the new node brings them to the control.
+    pub fn attempt(&self) -> (String, String) {
+        let rec = lock(&self.rec);
+        let id = rec
+            .attempt
+            .as_ref()
+            .map(|a| a.id.clone())
+            .unwrap_or_default();
+        let image = rec
+            .attempt
+            .as_ref()
+            .map(|a| a.image.clone())
+            .unwrap_or_default();
+        (id, image)
     }
 
     /// What the old node made to prove the new one, read from the folder.
@@ -371,6 +398,7 @@ impl Updater {
         let now = rec.attempt.as_ref().map(|a| UpdateNow {
             image: a.image.clone(),
             step: a.step.into(),
+            attempt: a.id.clone(),
         });
         UpdateReport {
             off: self.off.clone(),
@@ -379,14 +407,16 @@ impl Updater {
         }
     }
 
-    async fn save(&self, change: impl FnOnce(&mut Record)) {
+    /// Changes the record and writes it; `false` when it could not be written (a full disk): what is in memory is then not what is
+    /// on disk, and nothing that depends on the record being right is done.
+    async fn save(&self, change: impl FnOnce(&mut Record)) -> bool {
         let _one = self.file.lock().await;
         let bytes = {
             let mut rec = lock(&self.rec);
             change(&mut rec);
             serde_json::to_vec_pretty(&*rec).expect("serialises")
         };
-        write_apart(&self.dir, RECORD, bytes).await;
+        write_apart(&self.dir, RECORD, bytes).await
     }
 
     /// The attempt ended badly: nothing more is going on. Whether the image is held against, see `Fault`.
@@ -490,6 +520,7 @@ impl Updater {
                 container: None,
                 previous: own.id.clone(),
                 token: token(),
+                id: token(),
                 step: StepOf::Pulling,
                 since: unix_now(),
                 paused: 0,
@@ -531,6 +562,11 @@ impl Updater {
             }
             Ok(Ok(())) => {}
         }
+        // an image that cannot follow another node (it is from before this, or it is not the version named) is refused before anything
+        // is made: it would take the charge without lock, token or acceptance
+        if let Err(why) = image_may_follow(&cfg, &image, cmd.version.as_deref()).await {
+            return self.failed(why, Fault::Image).await;
+        }
         // The pause begins here, and not before the pull, which can take minutes and disturbs nobody. No plan phase is running (one
         // that began meanwhile is waited for), and the control holds new work back: it says go.
         self.save(|r| {
@@ -560,6 +596,7 @@ impl Updater {
             }
         })
         .await;
+        *lock(&self.went) = Some(Instant::now());
         // the one stopped node of the update before this one goes now
         let old = self.rec_stopped();
         if let Some(old) = old {
@@ -579,7 +616,7 @@ impl Updater {
         // a container of that name left by an earlier try
         let _ = docker.remove_container(&name).await;
         let id = match docker
-            .start_beside(&own.id, &image, &name, &env, &labels)
+            .start_beside(&own.id, &image, &name, &env, &labels, &FORGET)
             .await
         {
             Ok(id) => id,
@@ -607,7 +644,11 @@ impl Updater {
 
     /// Until the control asked for the handover (the record's step moved on), the new node ended, or the time ran out.
     async fn watch_starting(&self, cfg: &UpdateCfg, id: &str) {
+        // what is left is worked out once from the record (it may have been written before a restart), and counted by a clock that
+        // does not jump
         let since = lock(&self.rec).attempt.as_ref().map_or(0, |a| a.since);
+        let left = (since + cfg.accept.as_secs()).saturating_sub(unix_now());
+        let deadline = Instant::now() + Duration::from_secs(left);
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
             if lock(&self.rec)
@@ -621,7 +662,7 @@ impl Updater {
                 let _ = cfg.docker.remove_container(id).await;
                 return self.failed(why, Fault::Image).await;
             }
-            if unix_now() > since + cfg.accept.as_secs() {
+            if Instant::now() > deadline {
                 let _ = cfg.docker.remove_container(id).await;
                 let why = format!(
                     "the new node was not accepted by the control within {} s",
@@ -655,10 +696,39 @@ impl Updater {
         let tail = ContainerRuntime::logs(&*cfg.docker, &ContainerId(id.into()), 3)
             .await
             .unwrap_or_default();
+        // only what the program wrote, a line at a time, clipped and cleaned
+        let tail: Vec<String> = tail
+            .iter()
+            .map(|l| archaic_deploy_core::clean(l, 200))
+            .collect();
         Some(match tail.is_empty() {
             true => why,
             false => format!("{why}; it said: {}", tail.join(" / ")),
         })
+    }
+
+    /// `POST /node/v1/abort`: the control found the new node wanting while both answer calls: it is removed and the old node goes on.
+    pub(crate) async fn abort(self: &Arc<Self>, why: String) -> Result<(), Fail> {
+        let wrong = || {
+            refuse(
+                StatusCode::CONFLICT,
+                "no_update",
+                "no new node waits to be accepted",
+            )
+        };
+        let (Some(cfg), Some((id, a))) = (self.cfg.clone(), self.successor_of_mine()) else {
+            return Err(wrong());
+        };
+        if a.step != StepOf::Starting {
+            return Err(wrong());
+        }
+        let _ = cfg.docker.remove_container(&id).await;
+        self.failed(
+            format!("the control sent the new node away: {why}"),
+            Fault::Image,
+        )
+        .await;
+        Ok(())
     }
 
     /// `POST /node/v1/handover`: the control accepted the new node. This one stops acting, gives the charge up and goes on with the
@@ -750,37 +820,17 @@ impl Updater {
         }
         let end = Instant::now() + cfg.calls;
         while ctx.node.drain.in_flight() > 0 && Instant::now() < end {
-            if let Some(why) = self.ended(&cfg, &id).await {
-                self.way_back(&cfg, &id, why).await;
-            }
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
         eprintln!("update: the calls through this node have ended; its tunnel closes");
         self.retire.notify_one();
     }
 
-    /// The new node ended after it took the charge: stop it, take the charge back, write down why, and start afresh, as the folder
-    /// was changed by the other node. Returns only when the charge could not be taken back.
-    pub(crate) async fn way_back(&self, cfg: &UpdateCfg, id: &str, why: String) {
-        let _ = cfg.docker.leave(id, true).await;
-        for _ in 0..30 {
-            if self.charge.try_take().unwrap_or(false) {
-                let _ = cfg.docker.remove_container(id).await;
-                self.failed(
-                    format!("{why}; the old node took the charge back"),
-                    Fault::Image,
-                )
-                .await;
-                std::process::exit(EXIT_RESTART);
-            }
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
-    }
-
     /// What is left of the pause.
     fn pause_left(&self, cfg: &UpdateCfg) -> Duration {
-        let began = lock(&self.rec).attempt.as_ref().map_or(0, |a| a.paused);
-        Duration::from_secs((began + cfg.accept.as_secs()).saturating_sub(unix_now()))
+        let began = lock(&self.went).as_ref().map(Instant::elapsed);
+        let spent = began.unwrap_or_default();
+        cfg.accept.saturating_sub(spent)
     }
 
     /// The new node, in charge: when it has stayed up long enough, the old one is stopped, and kept.
@@ -805,18 +855,27 @@ impl Updater {
             let since = lock(&me.rec).attempt.as_ref().map_or(0, |a| a.since);
             let left = (since + cfg.prove.as_secs()).saturating_sub(unix_now());
             tokio::time::sleep(Duration::from_secs(left)).await;
-            me.save(|r| {
-                let Some(a) = r.attempt.take() else { return };
-                r.stopped = Some(a.previous);
-                r.last = Some(UpdateDone {
-                    image: a.image,
-                    ok: true,
-                    reason: None,
-                    transient: false,
-                    at: unix_now(),
-                });
-            })
-            .await;
+            let written = me
+                .save(|r| {
+                    let Some(a) = r.attempt.take() else { return };
+                    r.stopped = Some(a.previous);
+                    r.last = Some(UpdateDone {
+                        image: a.image,
+                        ok: true,
+                        reason: None,
+                        transient: false,
+                        at: unix_now(),
+                    });
+                })
+                .await;
+            // not proven while the record cannot be written: the old node would end on a word that is not there, and a crash of this
+            // one would leave nobody
+            if !written {
+                eprintln!(
+                    "update: the record cannot be written; the update is not counted as proven, and the old node is left as it is"
+                );
+                return;
+            }
             // Not stopped from here: it may still carry calls. It ends itself once it has none, and Docker no longer restarts it.
             let _ = cfg.docker.leave(&a.previous, false).await;
             eprintln!(
@@ -826,12 +885,15 @@ impl Updater {
         });
     }
 
-    /// An old node that gave up its charge, now idle: until the new one is proven and stops it, or ends, in which case this node
-    /// takes the charge back and starts afresh. Never returns when it has no business here.
+    /// An old node that gave up its charge, now idle: until the new one has proved itself and left this node to end, which it does
+    /// (Docker no longer restarts it). If nobody holds the charge for 30 s in a row, the new node is gone or cannot start, and this
+    /// one starts afresh and takes the charge: Docker's restart policy is given back first, so that the exit is a restart. After the
+    /// proof the new node is Docker's to restart.
     pub async fn watch_successor(&self) {
         let Some(cfg) = self.cfg.clone() else { return };
         let mut term =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        let mut free = 0u32;
         loop {
             let sleep = tokio::time::sleep(Duration::from_secs(1));
             tokio::select! {
@@ -843,36 +905,55 @@ impl Updater {
                 .ok()
                 .and_then(|b| serde_json::from_slice::<Record>(&b).ok());
             let stopped = rec.as_ref().and_then(|r| r.stopped.clone());
-            let a = rec.and_then(|r| r.attempt);
-            let own = self.own.as_ref().map(|o| o.id.as_str());
-            let (Some(a), Some(own)) = (a, own) else {
-                // proven: this node is the one the new node left to end; undone: it is not wanted unless the charge is free
-                if stopped.as_deref() == self.own_id() {
-                    let _ = cfg
-                        .docker
-                        .leave(self.own_id().unwrap_or_default(), false)
-                        .await;
-                    eprintln!("update: the new node is proven; this node ends");
-                    std::process::exit(0);
-                }
-                if self.charge.try_take().unwrap_or(false) {
-                    std::process::exit(EXIT_RESTART);
-                }
-                continue;
-            };
-            let Some(id) = a.container.filter(|_| a.previous == own) else {
-                continue;
-            };
-            if let Some(why) = self.ended(&cfg, &id).await {
-                self.way_back(&cfg, &id, why).await;
+            if stopped.is_some() && stopped.as_deref() == self.own_id() {
+                let _ = cfg
+                    .docker
+                    .leave(self.own_id().unwrap_or_default(), false)
+                    .await;
+                eprintln!("update: the new node is proven; this node ends");
+                std::process::exit(0);
+            }
+            // held by the new node: this one idles. Free for long: nobody is in charge.
+            match self.charge.taken_by_other() {
+                true => free = 0,
+                false => free += 1,
+            }
+            if free >= 30 && self.charge.try_take().unwrap_or(false) {
+                self.start_afresh(&cfg).await;
             }
         }
+    }
+
+    /// Ends this process so that Docker starts it again, which takes the charge and writes the attempt off: the restart policy is
+    /// given back first, as the new node may have taken it away.
+    async fn start_afresh(&self, cfg: &UpdateCfg) {
+        if let Some(own) = self.own_id() {
+            let _ = cfg.docker.keep_restarting(own).await;
+        }
+        std::process::exit(EXIT_RESTART);
     }
 
     /// At a start, in charge: an attempt that the record still has. The new node, in charge, goes on proving itself; the old one
     /// goes on supervising a new node that was not accepted yet, and otherwise writes the attempt off.
     pub(crate) async fn recover(self: &Arc<Self>) {
         let Some(cfg) = self.cfg.clone() else { return };
+        // A node that this one made and no record names (it died after making it, before noting its id) is no node at all.
+        if let Some(own) = self.own_id() {
+            let named = lock(&self.rec)
+                .attempt
+                .as_ref()
+                .and_then(|a| a.container.clone());
+            let made = cfg
+                .docker
+                .with_label(LABEL_SUCCESSOR_OF, own)
+                .await
+                .unwrap_or_default();
+            for id in made.into_iter().filter(|id| Some(id) != named.as_ref()) {
+                // this node holds the lock, so none of them is the node in charge
+                eprintln!("update: removing {id}, made by this node and named by no record");
+                let _ = cfg.docker.remove_container(&id).await;
+            }
+        }
         let Some(a) = lock(&self.rec).attempt.clone() else {
             return;
         };
@@ -898,6 +979,43 @@ impl Updater {
                 self.failed(why, Fault::Image).await;
             }
         }
+    }
+}
+
+/// What the node before it was told, which this one is not to inherit.
+const FORGET: [&str; 4] = [
+    ENV_SUCCESSOR_OF,
+    ENV_PREDECESSOR_VERSION,
+    ENV_PREDECESSOR_FORMAT,
+    ENV_ALLOW_OLDER,
+];
+
+/// The labels that say what an image of a node is: its version, and that it knows to follow another node (the charge, the token).
+pub const LABEL_VERSION: &str = "archaic-deploy.node.version";
+pub const LABEL_FOLLOWS: &str = "archaic-deploy.node.follows";
+
+/// An image that is made here only when it says that it can follow another node and, when the control names a version, is that one.
+async fn image_may_follow(
+    cfg: &UpdateCfg,
+    image: &str,
+    version: Option<&str>,
+) -> Result<(), String> {
+    let labels = cfg
+        .docker
+        .image_labels(image)
+        .await
+        .map_err(|e| format!("the image's labels could not be read: {e}"))?;
+    if labels.get(LABEL_FOLLOWS).map(String::as_str) != Some("1") {
+        return Err(format!(
+            "{image} does not say that it can follow another node ({LABEL_FOLLOWS}): it is from before self-updates, and would take the charge without a lock"
+        ));
+    }
+    match (version, labels.get(LABEL_VERSION)) {
+        (_, None) => Err(format!("{image} names no version ({LABEL_VERSION})")),
+        (Some(want), Some(has)) if want != has => Err(format!(
+            "{image} is version {has}, and the control named {want}"
+        )),
+        _ => Ok(()),
     }
 }
 

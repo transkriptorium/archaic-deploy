@@ -57,6 +57,17 @@ pub const SUCCESSOR_HEADER: &str = "archaic-deploy-successor";
 /// The proof the new node of an update brings: what the old node made for this one handover. The control hands it back with the
 /// handover, and only the old node can say whether it is the right one.
 pub const TOKEN_HEADER: &str = "archaic-deploy-successor-token";
+/// What the standby successor says it was made from, for the control to compare with what the old node reported (`UpdateNow`):
+/// the image as it was asked for, and the id of the attempt. A standby that does not match is given no call.
+pub const IMAGE_HEADER: &str = "archaic-deploy-successor-image";
+pub const ATTEMPT_HEADER: &str = "archaic-deploy-successor-attempt";
+
+/// `POST /node/v1/abort`: the new node is sent away.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AbortRequest {
+    pub why: String,
+}
 
 /// `POST /node/v1/handover`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -97,6 +108,9 @@ pub enum UpdateStep {
 pub struct UpdateNow {
     pub image: String,
     pub step: UpdateStep,
+    /// The attempt's id, which the new node reads from the state folder and brings back as `ATTEMPT_HEADER`.
+    #[serde(default)]
+    pub attempt: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

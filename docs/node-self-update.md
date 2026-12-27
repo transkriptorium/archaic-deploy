@@ -72,10 +72,7 @@ Calls of several minutes are finished as long as they end within `--update-calls
 - **It starts but is not accepted** within `--update-accept-secs` (300): removed, same.
 - **It is accepted, the old node gave up the charge, and the new one does not take it** within `--update-take-secs` (60): the old
   node takes the lock back (nobody changed anything), removes the new container and goes on without a restart.
-- **The new node is in charge and ends** (or Docker has to restart it) while the old one still stands by, in the calls period or the
-  proving period: the old node stops the new container for good, takes the lock, writes the failure and ends with exit code 75; Docker's
-  restart policy starts it afresh, so it reads the folder the new node left. The old container is kept (not stopped) for the whole
-  proving period for this reason.
+- **After the new node has the charge** the way back is Docker's: the new container has `unless-stopped` and is restarted if it ends. The new node was proved before the charge changed hands (it answered the calls that were shared with it), so the old node does not take the charge back; it only waits idle for the proof, and when nobody holds the charge for 30 s in a row it gives its own restart policy back and restarts, which takes the charge and writes the attempt off. Not proven while the record cannot be written (a full disk): the old node is then left as it is. The stopped old container stays for a way back by hand.
 - **The same image is not tried again.** A failure after the container was made puts the image in `failed` in `update.json`; the next
   command for it is answered 409 `failed_before` unless it says `retry`. The control stops its round at the first failure.
 
@@ -133,3 +130,16 @@ Compose owns that container: it is updated with the gateway by compose. A node w
 
 The heartbeat carries `update` (`off`, `now`, `last`), sent only to a control that asks for it. The control shows, for each node, its
 version, the version wanted and the last update with its result.
+
+## What is written about a failed node
+
+The reason of a failed update carries the exit code and the last three lines that the new container wrote, each clipped to 200 characters
+and cleaned of control characters. That is what the node program itself writes to its output, never its environment or its settings. An
+image that is not the node program could write anything there; that is why only an image that says (labels) that it can follow another
+node is made, and why the lines are short and shown as text only.
+
+## Image labels
+
+An image is made into a node only when it carries `archaic-deploy.node.follows=1` and `archaic-deploy.node.version`, and the version is the
+one the control named. An image from before this change has neither and is refused before anything is made: it would take the charge
+without lock, token or acceptance.

@@ -100,6 +100,7 @@ pub(crate) fn router(ctx: Arc<Ctx>) -> Router {
         .route("/node/v1/update", post(update))
         .route("/node/v1/handover", post(handover))
         .route("/node/v1/go", post(go))
+        .route("/node/v1/abort", post(abort))
         .route("/svc/{deployment}", any(crate::svc::svc))
         .route("/svc/{deployment}/{*path}", any(crate::svc::svc))
         .layer(axum::middleware::from_fn_with_state(ctx.clone(), gate))
@@ -151,6 +152,15 @@ async fn update(
 ) -> Result<StatusCode, Fail> {
     ctx.updater.begin(&ctx, c).await?;
     Ok(StatusCode::ACCEPTED)
+}
+
+/// The control sends the new node away: it did not do what a node does while both answered calls.
+async fn abort(
+    State(ctx): State<Arc<Ctx>>,
+    Json(a): Json<archaic_deploy_fleet::wire::AbortRequest>,
+) -> Result<StatusCode, Fail> {
+    ctx.updater.abort(a.why).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// The control holds new work back: the pause may begin.

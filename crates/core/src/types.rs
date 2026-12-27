@@ -161,6 +161,12 @@ pub struct ServiceName(String);
 
 /// Which service: one that this program knows by itself, or any other by its name. Written as the plain name everywhere, in files
 /// and on the wire.
+///
+/// **Everything behind `/svc` is pure computing:** input in, answer out, nothing stored, nothing sent on (vLLM, layout, PERO, kraken,
+/// gridsep). Uploads, results and billing are the gateway's own. The control relies on it: while an update of a node lets the old and
+/// the new node share the calls, a call that failed on the new one before any byte of its answer went to the caller is sent again
+/// through the old one, once, also when its whole body was sent. A new kind of service that has side effects must not be added here
+/// without changing that.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub enum ServiceKind {

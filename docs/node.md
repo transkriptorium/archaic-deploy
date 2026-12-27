@@ -105,7 +105,10 @@ A node whose container Docker restarts by itself can replace itself, when the co
   (`ARCHAIC_NODE_NETWORK`) names the service network, for several nodes on one machine.
 - The state folder holds `charge.lock` (whoever holds it acts on the machine), `update.json` (the record, with the last result) and `format`.
   It must be on a file system where `flock` works between containers (a local one, not NFS).
-- The old container is left stopped, not removed, until the next update removes it.
+- The old container is left stopped, not removed, until the next update removes it. It is the way back by hand: `docker start` it after stopping the new one.
+- An image is made into a node only when it says that it can follow another node (labels `archaic-deploy.node.follows=1` and `archaic-deploy.node.version`, which `crates/node/Dockerfile` sets from `--build-arg NODE_VERSION=...`), and its version is the one the control named. An image from before self-updates is refused.
+
+**A firewall script that the unit ran before the node** stays, as a unit of its own. A oneshot, `Before=docker.service` and `RequiredBy=docker.service`, with no `After=` or `Requires=` on Docker (a script that waits for Docker's chains would block the boot): the script makes the `DOCKER-USER` chain itself when it is missing and writes its rules by the network's subnet, not by an interface name, which Docker makes later. Check it with a real reboot on one machine first.
 
 **Moving a node that a systemd unit starts** (once, by hand, with the node of 0.8.0 or any that cannot do this): stop and disable the
 unit (`systemctl disable --now archaic-deploy-node`), start the node as above with the same arguments and the image by digest, and
