@@ -30,6 +30,8 @@ const PAGE: &str = "200";
 const MAX_PAGES: usize = 250;
 /// The most files and folders of one model.
 const MAX_FILES: usize = 10_000;
+/// The most files of a model whose paths are kept with its facts.
+const MAX_PATHS: usize = 500;
 /// The most measures shown of one model.
 const MAX_MEASURES: usize = 50;
 /// The tags in which a model says what it is.
@@ -184,6 +186,8 @@ struct Known {
     /// Its files are not in MLflow at all, so no later reading will know their size.
     outside: bool,
     measures: Vec<Measure>,
+    /// The paths of its files, unless there are many.
+    paths: Option<Vec<String>>,
 }
 
 /// A version, where it says its files are, and when it was made: a name used again after it was deleted is another one.
@@ -511,9 +515,14 @@ impl Mlflow {
             Err(e) => Err(e),
         };
         let elsewhere = matches!(place, Err(SourceError::Unusable(_)));
+        let mut paths = None;
         let size = match place {
             Ok(p) => match self.walk(&p).await {
-                Ok(f) => Some(f.iter().map(|f| f.size).fold(0, u64::saturating_add)),
+                Ok(f) => {
+                    paths =
+                        (f.len() <= MAX_PATHS).then(|| f.iter().map(|f| f.path.clone()).collect());
+                    Some(f.iter().map(|f| f.size).fold(0, u64::saturating_add))
+                }
                 Err(SourceError::Unusable(_) | SourceError::NotThere(_)) => None,
                 Err(e) => {
                     failed.get_or_insert(e);
@@ -543,6 +552,7 @@ impl Mlflow {
                 size,
                 outside,
                 measures,
+                paths,
             },
             failed,
         )
@@ -578,6 +588,7 @@ impl Mlflow {
                 commercial: tag("commercial"),
                 data: tag("data"),
                 size_bytes: k.size,
+                files: k.paths,
                 ..Default::default()
             },
             measures: k.measures,

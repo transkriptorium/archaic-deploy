@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::{
     Catalogue, DeploymentName, FleetFile, ImageRef, ModelId, Policy, PolicyKind, ServiceEntry,
@@ -103,7 +104,22 @@ pub struct Wanted {
     pub weights: Option<String>,
 }
 
-/// `<service>-<slug>-<n>` for vLLM, `<service>-<n>` otherwise; at most 63 chars.
+fn slug_of(id: &str) -> String {
+    let mut slug = String::new();
+    for c in id.to_lowercase().chars() {
+        match c {
+            'a'..='z' | '0'..='9' => slug.push(c),
+            _ if !slug.ends_with('-') => slug.push('-'),
+            _ => {}
+        }
+    }
+    slug
+}
+
+/// `<service>-<slug>-<n>` for vLLM; for another service that runs a model `<service>-<name>-<version>-<n>`, where a name that is too
+/// long is cut but its version never is, and six digits of a hash over service, whole name and version tell it from another;
+/// `<service>-<n>` otherwise. At most 63 chars. The names of vLLM's deployments are what they always were: a changed name restarts
+/// a model.
 pub fn deployment_name(
     service: &ServiceKind,
     model: Option<&ModelId>,
@@ -112,21 +128,41 @@ pub fn deployment_name(
     let svc = service.as_str();
     let tail = format!("-{replica}");
     let name = match model {
-        Some(m) => {
-            let mut slug = String::new();
-            for c in m.as_ref().to_lowercase().chars() {
-                match c {
-                    'a'..='z' | '0'..='9' => slug.push(c),
-                    _ if !slug.ends_with('-') => slug.push('-'),
-                    _ => {}
-                }
-            }
+        Some(m) if *service == ServiceKind::Vllm => {
+            let mut slug = slug_of(m.as_ref());
             let room = 63 - svc.len() - 1 - tail.len();
             slug.truncate(room);
             if !slug.chars().any(|c| c.is_ascii_alphanumeric()) {
                 return Err(DeriveError::BadModelId(m.clone()));
             }
             format!("{svc}-{}{tail}", slug.trim_matches('-'))
+        }
+        Some(m) => {
+            let (name, version) = m.as_ref().rsplit_once('@').unwrap_or((m.as_ref(), ""));
+            let (slug, ver) = (slug_of(name), slug_of(version));
+            let (slug, ver) = (slug.trim_matches('-'), ver.trim_matches('-'));
+            if !slug.chars().any(|c| c.is_ascii_alphanumeric()) {
+                return Err(DeriveError::BadModelId(m.clone()));
+            }
+            let whole = |slug: &str, hash: &str| {
+                let parts = [svc, slug, ver, hash].into_iter().filter(|p| !p.is_empty());
+                format!("{}{tail}", parts.collect::<Vec<_>>().join("-"))
+            };
+            let plain = whole(slug, "");
+            if plain.len() <= 63 {
+                plain
+            } else {
+                let sum = Sha256::digest(format!("{svc}\0{name}\0{version}"));
+                let hash: String = sum.iter().take(3).map(|b| format!("{b:02x}")).collect();
+                let ver = &ver[..ver.len().min(12)];
+                let room =
+                    63usize.saturating_sub(svc.len() + 3 + ver.len() + hash.len() + tail.len());
+                let cut = &slug[..slug.len().min(room)];
+                let cut = cut.trim_end_matches('-');
+                let parts = [svc, cut, ver, hash.as_str()];
+                let parts = parts.into_iter().filter(|p| !p.is_empty());
+                format!("{}{tail}", parts.collect::<Vec<_>>().join("-"))
+            }
         }
         _ => format!("{svc}{tail}"),
     };
@@ -140,6 +176,9 @@ pub struct Refused {
     pub why: String,
     pub models: Vec<ModelId>,
     pub services: Vec<String>,
+    /// The models that services of their own were asked to run: service and `name@version`. A file written before this has none.
+    #[serde(default)]
+    pub service_models: Vec<(String, ModelId)>,
     /// What runs of that now. It is left as it is: nobody can say what this recipe would have of it.
     #[serde(default)]
     pub left_alone: Vec<DeploymentName>,
@@ -170,6 +209,10 @@ impl Refused {
             deployment_name(s, m, n).is_ok_and(|of| of == *name)
         };
         self.models.iter().any(|m| is(&ServiceKind::Vllm, Some(m)))
+            || self
+                .service_models
+                .iter()
+                .any(|(s, m)| s.parse().is_ok_and(|s| is(&s, Some(m))))
             || self
                 .services
                 .iter()
@@ -232,6 +275,11 @@ pub fn derive_each(
             why: e.to_string(),
             models: r.models.values().map(|m| m.model.clone()).collect(),
             services: r.services.keys().cloned().collect(),
+            service_models: r
+                .service_models
+                .values()
+                .map(|m| (m.service.clone(), m.model.clone()))
+                .collect(),
             left_alone: vec![],
         });
     }

@@ -39,7 +39,7 @@ A service entry may also say `model:` (what its image says of itself, as in `ima
 {"recipe": "r", "service_models": {"words": {"service": "splitter", "model": "name@3", "digest": "sha256:..."}}}
 ```
 
-`model` is the name with the exact version; `digest` names the files (`archaic_deploy_catalogue::Pinned`), which the node must hold whole (`archaic_deploy_catalogue::send`). The deployment is called `<service>-<name and version>-<replica>`, mounts `<model_root>/sha256-<hex>` read-only at the entry's `path`, and adds the entry's `args` and `env` with `{path}` filled in. Two needs with the same service, model and digest are one deployment; another version is another deployment; the same version with two digests is refused. A need for that model (`Need.model`) is met by that deployment alone; a need without a model by any.
+`model` is the name with the exact version; `digest` names the files (`archaic_deploy_catalogue::Pinned`), which the node must hold whole (`archaic_deploy_catalogue::send`). The deployment is called `<service>-<name>-<version>-<replica>` (a name that is too long is cut, never the version, and a hash keeps long names apart), mounts `<model_root>/sha256-<hex>` read-only at the entry's `path`, and adds the entry's `args` and `env` with `{path}` filled in. Two needs with the same service, model and digest are one deployment; another version is another deployment; the same version with two digests is refused. A need for that model (`Need.model`) is met by that deployment alone; a need without a model by any.
 
 The shipped `pero`, `layout`, `tatr` and `kraken` images are under `registry.example`, a placeholder: deriving refuses it until a layer sets the real `image` (same digest) of every service you use.
 
