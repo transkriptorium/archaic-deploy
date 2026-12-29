@@ -6,6 +6,7 @@ mod http;
 pub mod huggingface;
 pub mod mlflow;
 pub mod registry;
+pub mod send;
 pub mod source;
 pub mod store;
 
@@ -14,6 +15,7 @@ pub use http::{Account, Token};
 pub use huggingface::{FORMATS, HfCfg, HfModel, HuggingFace};
 pub use mlflow::{Mlflow, MlflowCfg};
 pub use registry::*;
+pub use send::*;
 pub use source::*;
 pub use store::*;
 
