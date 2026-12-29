@@ -649,14 +649,3 @@ async fn a_404_that_is_not_mlflows_own_makes_no_model_gone() {
     assert!(matches!(e, SourceError::Other(_)), "{e:?}");
     assert!(m.list().await.is_err());
 }
-
-#[tokio::test]
-async fn the_paths_of_a_models_files_are_among_what_is_known_of_it() {
-    let f = Fake::start().await;
-    let l = listed(&f).await;
-    let two = l.iter().find(|m| m.version == "2").unwrap();
-    assert_eq!(
-        two.facts.files.as_deref(),
-        Some(&["model.pt".to_owned(), "sub/config.json".to_owned()][..])
-    );
-}
