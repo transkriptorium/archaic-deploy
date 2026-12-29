@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Adding a model's deployment without a plan
+
+- **`place_model(wanted, fleet, told, live, answering, most)`** gives the step and the deployment for one more service that runs a model, as `Publication::place` does for a published function: it only adds, and says nothing of the other services. For a service that needs no card (`gpu_memory_mib` 0), on a node that keeps models (`model_root`), answers, takes new things, has a free port and fewer than `most` deployments of models. Otherwise the error says why for each machine; a service that needs a card is left to an administrator's plan. `Told::on` and `Told::models_on` list what a machine was told.
+
 ### Services that run one exact model
 
 - **A service of its own can be deployed with one exact model.** A catalogue entry may carry `model:` (what the image says: tasks, formats, `path`, `args`, `env`, and now `files`). `RecipeReqs` has `service_models` (service, `name@version`, digest of the files), and the hosts file has `model_root` per host. `derive` makes one deployment for each service, model and digest, called `<service>-<slug>-<replica>`; placement mounts `<model_root>/sha256-<hex>` read-only at the entry's path and fills `{path}` in `args` and `env`. A machine without `model_root` gets none (`PlaceError::NoModelRoot`). `need::matches` lets a need with a model be met by a service deployment that runs exactly that model, where it said "serves no model". All new fields are optional: files written before read as before, and a deployment written now has the same shape as one that was always possible (`ServiceSettings.model`, a mount).

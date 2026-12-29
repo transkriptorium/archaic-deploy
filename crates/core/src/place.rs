@@ -293,7 +293,7 @@ fn weights_at(root: &str, digest: &str) -> Option<String> {
     ok.then(|| format!("{}/sha256-{hex}", root.trim_end_matches('/')))
 }
 
-fn settings(w: &Wanted, total: u64, root: Option<&str>) -> Result<Settings, PlaceError> {
+pub(crate) fn settings(w: &Wanted, total: u64, root: Option<&str>) -> Result<Settings, PlaceError> {
     Ok(match &w.entry {
         WantedEntry::Vllm(e) => {
             let default = e.default_max_model_len.into_inner();
