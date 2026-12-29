@@ -660,3 +660,34 @@ async fn the_paths_of_a_models_files_are_among_what_is_known_of_it() {
         Some(&["model.pt".to_owned(), "sub/config.json".to_owned()][..])
     );
 }
+
+#[tokio::test]
+async fn a_bare_architecture_or_task_tag_is_read_behind_the_prefixed_one() {
+    let f = Fake::start().await;
+    let own = format!("mlflow-artifacts:/0/{RUN}/artifacts/model");
+    let tagged = |v: &str, tags: serde_json::Value| {
+        let mut x = version(v, &own, RUN);
+        x["tags"] = tags;
+        x
+    };
+    f.set(|s| {
+        s.models = vec![json!({"name": "lines-htr", "creation_timestamp": 1})];
+        s.versions = vec![
+            // bare, in any case of the key
+            tagged("1", json!([{"key": "Architecture", "value": "mlp"}, {"key": "task", "value": "hyphenation"}])),
+            // the prefixed one wins
+            tagged("2", json!([{"key": "architecture", "value": "gnn"}, {"key": "archaic.architecture", "value": "mlp"}])),
+            tagged("3", json!([])),
+            // no other bare key counts
+            tagged("4", json!([{"key": "format", "value": "torch"}, {"key": "licence", "value": "MIT"}])),
+        ];
+    });
+    let l = listed(&f).await;
+    let of = |v: &str| l.iter().find(|m| m.version == v).unwrap().facts.clone();
+    let say = |f: &Option<archaic_deploy_core::Fact>| f.as_ref().map(|f| f.value.clone());
+    assert_eq!(say(&of("1").architecture).as_deref(), Some("mlp"));
+    assert_eq!(say(&of("1").task).as_deref(), Some("hyphenation"));
+    assert_eq!(say(&of("2").architecture).as_deref(), Some("mlp"));
+    assert!(of("3").architecture.is_none() && of("3").task.is_none());
+    assert!(of("4").format.is_none() && of("4").licence.is_none());
+}

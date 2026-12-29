@@ -325,8 +325,12 @@ pub fn fits(s: &ServesModels, m: &ModelFacts) -> Result<(), Vec<Misfit>> {
         (Misfits::Architecture, &s.architectures, &m.architecture),
     ] {
         let has = fact.as_ref().map(|f| f.value.clone());
-        // only `architectures` may be empty: any
-        if !wants.is_empty() && !has.as_ref().is_some_and(|h| wants.contains(h)) {
+        // only `architectures` may be empty: any. Case does not count: tags are written by people
+        if !wants.is_empty()
+            && !has
+                .as_ref()
+                .is_some_and(|h| wants.iter().any(|w| w.eq_ignore_ascii_case(h)))
+        {
             let wants = wants.clone();
             no.push(Misfit { code, wants, has });
         }

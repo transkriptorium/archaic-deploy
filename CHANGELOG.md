@@ -11,6 +11,12 @@
 - **Files of a logged model.** A label may say `"files": ["*.ckpt", "config.yaml", "artifacts/*.ckpt", "artifacts/config.yaml"]`, since MLflow's logged models hold the weights under `artifacts/` beside code, an environment and a pickled program. `take_files` gives what is sent, and says "this model holds none of the files that <service> takes" before anything is sent when there are none. When the paths of a model's files are known (`ModelFacts.files`, up to 500 of them, read by the MLflow source), `fits` gives a new reason, `Misfits::Files`, to a model that holds none of what the service takes; a model whose files are not listed is not refused for it.
 - Breaking for programs that build the values themselves: `RecipeReqs`, `Refused` and `Wanted` have a new field, `ServiceEntry` has `model`, `ModelFacts` has `files`, `PlaceError` has `NoModelRoot`, `Misfits` has `Files`, `DeriveError` has three new cases.
 
+### Models
+
+- **A bare `architecture` or `task` tag counts**, behind `archaic.architecture` and `archaic.task`, in any case of the key. Models were tagged that way before the prefix was. Of all other facts only the prefixed tag is read, as before. The prefixed tag, on the version or on the model, wins over the bare one.
+- **What a model says is compared without regard to case** when a service is asked whether it fits (`GATv2` and `gatv2` are one architecture).
+- **A model can be sent to a node by whoever holds its source** (`archaic_deploy_catalogue::send`). `Pinned::read` reads the files that a service takes once, for their sums and the digest, and the result is kept: a version does not change. `send` announces the model to a node, sends only what is missing from where each file stopped, in parts of 8 MiB, and takes a file up again at the byte the node names. Bytes that differ from the kept sums are refused with `SendError::Changed` before the last part of the file goes, and the node checks every file against its sum too. The account of the source stays with the sender; the node and its services never have one. The node's side is as it was (`--model-root`); the way to it is a small trait, `NodeWeights`, which the control's side of the tunnel implements.
+
 ## 0.8.0
 
 Starts and stops go through to their end, and a node says how much processor time each container took. **Update the control first, then the nodes**; older controls and nodes work with this version in both directions.
