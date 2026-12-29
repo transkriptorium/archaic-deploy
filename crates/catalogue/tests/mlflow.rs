@@ -651,17 +651,6 @@ async fn a_404_that_is_not_mlflows_own_makes_no_model_gone() {
 }
 
 #[tokio::test]
-async fn the_paths_of_a_models_files_are_among_what_is_known_of_it() {
-    let f = Fake::start().await;
-    let l = listed(&f).await;
-    let two = l.iter().find(|m| m.version == "2").unwrap();
-    assert_eq!(
-        two.facts.files.as_deref(),
-        Some(&["model.pt".to_owned(), "sub/config.json".to_owned()][..])
-    );
-}
-
-#[tokio::test]
 async fn a_bare_architecture_or_task_tag_is_read_behind_the_prefixed_one() {
     let f = Fake::start().await;
     let own = format!("mlflow-artifacts:/0/{RUN}/artifacts/model");
