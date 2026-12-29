@@ -4,7 +4,7 @@
 
 ### Adding a model's deployment without a plan
 
-- **`place_model(wanted, fleet, told, live, answering, most)`** gives the step and the deployment for one more service that runs a model, as `Publication::place` does for a published function: it only adds, and says nothing of the other services. For a service that needs no card (`gpu_memory_mib` 0), on a node that keeps models (`model_root`), answers, takes new things, has a free port and fewer than `most` deployments of models. Otherwise the error says why for each machine; a service that needs a card is left to an administrator's plan. `Told::on` and `Told::models_on` list what a machine was told.
+- **`place_model(wanted, fleet, told, live, answering, most)`** gives the step and the deployment for one more service that runs a model, as `Publication::place` does for a published function: it only adds, and says nothing of the other services. For a service that needs no card (`gpu_memory_mib` 0), on a node that keeps models (`model_root`), answers, takes new things, has a free port and fewer than `most` deployments of models. Otherwise the error says why for each machine; a service that needs a card is left to an administrator's plan. `Told::on` and `Told::models_on` list what a machine was told. A deployment that is made again from what it was told, with no entry of the catalogue, keeps its model (`ServiceSettings.model`), so that a plan over what runs does not change it.
 
 ### Services that run one exact model
 

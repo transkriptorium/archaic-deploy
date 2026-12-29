@@ -523,7 +523,7 @@ pub fn place_model(
                 gpu: h.gpus.iter().map(|g| g.index).min().unwrap_or(0),
                 port: Port::try_new(port).map_err(|e| GlueError(e.to_string()))?,
                 bind: h.bind,
-                cpu_only: true,
+                cpu_only: h.gpus.is_empty(),
             };
             let settings = crate::place::settings(w, 0, h.model_root.as_deref())
                 .map_err(|e| GlueError(e.to_string()))?;

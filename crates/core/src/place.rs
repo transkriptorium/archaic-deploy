@@ -347,7 +347,8 @@ pub(crate) fn settings(w: &Wanted, total: u64, root: Option<&str>) -> Result<Set
                 args,
                 env,
                 mounts,
-                model: w.model.clone().filter(|_| w.weights.is_some()),
+                // a deployment that is made again from what it was told (no entry of the catalogue) keeps its model
+                model: w.model.clone(),
                 closed: s.closed,
             })
         }
