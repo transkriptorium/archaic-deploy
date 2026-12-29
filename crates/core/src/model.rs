@@ -257,6 +257,25 @@ pub fn digest_of(files: &[ModelFile]) -> Result<String, ModelError> {
     Ok(format!("sha256:{hex}"))
 }
 
+/// Whether `path` is what `pattern` names: the same letters, with one `*` in a name for any letters within it (never across `/`).
+fn is_match(pattern: &str, path: &str) -> bool {
+    let (p, t): (Vec<&str>, Vec<&str>) = (pattern.split('/').collect(), path.split('/').collect());
+    let one = |p: &str, t: &str| match p.split_once('*') {
+        None => p == t,
+        Some((a, b)) => t.len() >= a.len() + b.len() && t.starts_with(a) && t.ends_with(b),
+    };
+    p.len() == t.len() && p.iter().zip(&t).all(|(p, t)| one(p, t))
+}
+
+/// The files of a model that a service takes (`ServesModels::files`), in the order they were listed. No patterns: all of them.
+pub fn select_files(files: &[ModelFile], patterns: &[String]) -> Vec<ModelFile> {
+    files
+        .iter()
+        .filter(|f| patterns.is_empty() || patterns.iter().any(|p| is_match(p, &f.path)))
+        .cloned()
+        .collect()
+}
+
 /// Why a service cannot serve a model: words and figures, no sentence, for a page to say in its reader's language.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Misfit {

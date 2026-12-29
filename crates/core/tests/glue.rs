@@ -643,6 +643,7 @@ fn a_plan_keeps_a_function_that_runs() {
     let need = RecipeReqs {
         recipe: "r".into(),
         models: Default::default(),
+        service_models: Default::default(),
         services: [(service.clone(), ServiceReq { concurrency: 1 })].into(),
     };
     let (_, placed, ..) = derive_placed_each(&[need], &c, &f, &[]).unwrap();
@@ -717,6 +718,7 @@ fn no_place_beside_a_refused_recipe_names_it() {
     let need = |recipe: &str, service: &str| RecipeReqs {
         recipe: recipe.into(),
         models: Default::default(),
+        service_models: Default::default(),
         services: [(service.to_owned(), ServiceReq { concurrency: 1 })].into(),
     };
     let live = Live {

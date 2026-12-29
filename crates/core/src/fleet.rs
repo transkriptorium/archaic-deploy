@@ -41,6 +41,10 @@ pub struct FleetHost {
     pub ports: PortRange,
     #[serde(default)]
     pub mount_roots: Vec<String>,
+    /// Where the node keeps the models it takes (its `--model-root`; `GET /node/v1/weights` says it). Without it no model is placed
+    /// there.
+    #[serde(default)]
+    pub model_root: Option<String>,
     /// Takes nothing new, GPU or CPU; what it runs now plans as Move or Delete.
     #[serde(default)]
     pub draining: bool,

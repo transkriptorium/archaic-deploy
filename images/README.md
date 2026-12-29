@@ -62,7 +62,7 @@ One label, `archaic-deploy.service`, holds JSON (at most 16 KiB) that a catalogu
  "settings": [{"name": "LINES_BATCH", "type": "int", "default": "16", "doc": {"en": "Lines read at once."}}]}
 ```
 
-`schema`, `name`, `version` and `memory` are required. `memory.cpu` or `memory.gpu` left out: it does not run that way. `model` left out: it serves no model of ours; `{path}` in its `args` and `env` is the folder in the container where the model's files are. A setting is an environment variable; its type is `text`, `int`, `float` or `bool`. Fields a reader does not know are ignored. An image that carries one of the deployer's own container labels (`archaic-deploy.deployment`, `.fleet`, `.spec-hash`, `.started-by`) is refused.
+`schema`, `name`, `version` and `memory` are required. `memory.cpu` or `memory.gpu` left out: it does not run that way. `model` left out: it serves no model of ours; `{path}` in its `args` and `env` is the folder in the container where the model's files are. `files` (optional) says which of a model's files it takes, by path, with one `*` allowed in a name (`["*.ckpt", "config.yaml"]`); the others of its folder, such as code, a pickled program and environment files, are never sent. Left out: all of them. A setting is an environment variable; its type is `text`, `int`, `float` or `bool`. Fields a reader does not know are ignored. An image that carries one of the deployer's own container labels (`archaic-deploy.deployment`, `.fleet`, `.spec-hash`, `.started-by`) is refused.
 
 Pass it when building: `docker build --label "archaic-deploy.service=$(cat service.json)" ...`. The images here don't carry one yet.
 

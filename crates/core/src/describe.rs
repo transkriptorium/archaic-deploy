@@ -104,6 +104,10 @@ pub struct ServesModels {
     pub args: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// Which of a model's files it takes, by path, `*` standing for any letters within one name: `*.ckpt`, `config.yaml`. The
+    /// others of a model's folder (code, environment files, a pickled program) are not sent. Empty: all of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
 }
 
 /// An environment variable the service reads.
@@ -181,6 +185,17 @@ fn is_path(s: &str) -> bool {
     s.len() <= 200
         && s.strip_prefix('/')
             .is_some_and(|r| r.split('/').all(|p| is_word(p) && !matches!(p, "." | "..")))
+}
+
+/// `sub/config.yaml`, `*.ckpt`: plain names, one `*` allowed inside each.
+fn is_file_pattern(s: &str) -> bool {
+    s.len() <= 200
+        && s.split('/').all(|p| {
+            !matches!(p, "" | "." | "..")
+                && p.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-*".contains(&b))
+                && p.matches('*').count() <= 1
+        })
 }
 
 fn no_other_brace(s: &str) -> bool {
@@ -265,6 +280,12 @@ impl ServiceDescription {
             }
             if !is_path(&m.path) {
                 return Err(bad("model.path", PATH));
+            }
+            if !m.files.iter().all(|f| is_file_pattern(f)) {
+                return Err(bad(
+                    "model.files",
+                    "paths of plain names, with one `*` in a name for letters within it",
+                ));
             }
             const BRACE: &str = "the only placeholder is `{path}`";
             if !m.args.iter().all(|a| no_other_brace(a)) {

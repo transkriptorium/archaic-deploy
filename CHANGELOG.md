@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Services that run one exact model
+
+- **A service of its own can be deployed with one exact model.** A catalogue entry may carry `model:` (what the image says: tasks, formats, `path`, `args`, `env`, and now `files`). `RecipeReqs` has `service_models` (service, `name@version`, digest of the files), and the hosts file has `model_root` per host. `derive` makes one deployment for each service, model and digest, called `<service>-<slug>-<replica>`; placement mounts `<model_root>/sha256-<hex>` read-only at the entry's path and fills `{path}` in `args` and `env`. A machine without `model_root` gets none (`PlaceError::NoModelRoot`). `need::matches` lets a need with a model be met by a service deployment that runs exactly that model, where it said "serves no model". All new fields are optional: files written before read as before, and a deployment written now has the same shape as one that was always possible (`ServiceSettings.model`, a mount).
+- **`ServesModels.files`**: which of a model's files a service takes (`*.ckpt`, `config.yaml`; one `*` per name, never across `/`). `select_files` picks them from a source's listing, so that code, a pickled program and environment files of a logged model are not sent. Without it, all of a model's files, as before.
+- Breaking for programs that build the values themselves: `RecipeReqs` and `Wanted` have a new field, `ServiceEntry` has `model`, `PlaceError` has `NoModelRoot`, `DeriveError` has three new cases. A recipe that is refused does not yet keep the deployments of its `service_models` in place (`Refused` has no field for them).
+
 ## 0.8.0
 
 Starts and stops go through to their end, and a node says how much processor time each container took. **Update the control first, then the nodes**; older controls and nodes work with this version in both directions.

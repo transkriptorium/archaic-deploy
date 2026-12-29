@@ -17,6 +17,7 @@ hosts:
     bind: 10.0.0.5        # private address only
     ports: {from: 8300, to: 8499}
     mount_roots: [/srv]
+    model_root: /srv/weights   # optional: the node's --model-root; a service that runs a model is placed only where it is set
 pins:                     # optional: fix a service to a host, card, replica or port
   - {service: layout, host: gpu1, gpu: 0, port: 8310}
 policies:                 # optional: override the derived policy for a service (and model)
@@ -31,6 +32,14 @@ Examples: `examples/fleet-hosts.yaml` (one agent host) and `examples/fleet-local
 
 - `vllm`: per model id, the `image` (pinned by digest), `default_max_model_len`, `fractions` (a list of `{min_card_mib, fraction}`; the entry with the largest `min_card_mib` not above the card size wins), optional `model_path` (weights mounted at a path: vLLM gets `--model <path> --served-model-name <model id>`), `max_num_seqs`, `limit_mm_per_prompt`, `env`, `mounts`, `extra_args` and `replicas`. The context length is the larger of the default and the largest context a recipe asks for.
 - `services`: per service (`pero`, `layout`, `tatr`, `kraken`), the `image`, `gpu_memory_mib`, `replicas`, `mounts`, `env` and `args`.
+
+A service entry may also say `model:` (what its image says of itself, as in `images/README.md`: `tasks`, `formats`, `path`, `args`, `env`, `files`). A recipe's requirements then may ask it for one exact model, besides `models` and `services`:
+
+```json
+{"recipe": "r", "service_models": {"words": {"service": "splitter", "model": "name@3", "digest": "sha256:..."}}}
+```
+
+`model` is the name with the exact version; `digest` names the files (`archaic_deploy_catalogue::Pinned`), which the node must hold whole (`archaic_deploy_catalogue::send`). The deployment is called `<service>-<name and version>-<replica>`, mounts `<model_root>/sha256-<hex>` read-only at the entry's `path`, and adds the entry's `args` and `env` with `{path}` filled in. Two needs with the same service, model and digest are one deployment; another version is another deployment; the same version with two digests is refused. A need for that model (`Need.model`) is met by that deployment alone; a need without a model by any.
 
 The shipped `pero`, `layout`, `tatr` and `kraken` images are under `registry.example`, a placeholder: deriving refuses it until a layer sets the real `image` (same digest) of every service you use.
 
