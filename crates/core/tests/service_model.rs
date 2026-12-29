@@ -117,12 +117,14 @@ fn a_need_with_a_model_is_met_by_that_deployment_alone() {
             .contains("model is m@1")
     );
     assert!(matches(&ask("m@2"), &d[1]).is_ok());
-    // a need that names no model takes any of them, as before
-    let any = Need {
+    // a need that names no model is never met by one that runs a model: its step must not reach what another step chose
+    let none = Need {
         model: None,
         ..ask("m@1")
     };
-    assert!(matches(&any, &d[0]).is_ok() && matches(&any, &d[1]).is_ok());
+    for d in &d {
+        assert!(matches(&none, d).unwrap_err().contains("none is asked for"));
+    }
 }
 
 #[test]
