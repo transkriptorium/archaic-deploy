@@ -390,3 +390,17 @@ fn the_reason_belongs_to_the_word_that_counts() {
     ours.fill("folder", "invented", "1", &mut f);
     assert_eq!(f.may_be_hosted(), Commercial::Yes, "{f:?}");
 }
+
+#[test]
+fn what_a_model_says_is_compared_without_regard_to_case() {
+    let mut s = serves();
+    s.architectures = vec!["GATv2".into()];
+    let mut f = facts();
+    f.architecture = tag("gatv2");
+    assert_eq!(fits(&s, &f), Ok(()));
+    f.task = tag("Line-Reading");
+    f.format = tag("TORCH");
+    assert_eq!(fits(&s, &f), Ok(()));
+    f.architecture = tag("gnn");
+    assert_eq!(fits(&s, &f).unwrap_err().len(), 1);
+}

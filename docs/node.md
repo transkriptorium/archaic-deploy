@@ -142,6 +142,8 @@ archaic-deploy-node run ... --model-root /srv/weights --weights-reserve-gb 100
 
 The folder must not lie inside another mount root or hold one. As a container the node needs it at the same path, writable: `-v /srv/weights:/srv/weights`. On the machine of the control the folder may be the control's own: what is there is not sent again, only looked at (each file and its size; a file changed later without changing its size is not noticed).
 
+Who sends: the side that holds the source's account, never the node (`archaic_deploy_catalogue::send`: `Pinned::read` for the sums, kept, then `send` through a `NodeWeights` that speaks to these routes). Only the files that the service takes are announced; the others of a model's folder (code, environment files) stay where they are.
+
 Models in pickle formats (`.pt`, `.bin`, `.pkl`) run code when they are loaded, inside the service's container.
 
 ## Closed services

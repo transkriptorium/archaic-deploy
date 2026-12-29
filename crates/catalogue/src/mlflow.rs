@@ -552,11 +552,18 @@ impl Mlflow {
     fn build(&self, v: &Version, m: Option<&Model>, k: Known, whole: bool) -> ModelVersion {
         let version = word(&v.version);
         let tag = |key: &str| {
-            let of = |tags: &[Value]| {
-                let mut own = those::<Tag>(tags).filter(|t| t.key.strip_prefix(TAGS) == Some(key));
+            let of = |tags: &[Value], bare: bool| {
+                let mut own = those::<Tag>(tags).filter(|t| match bare {
+                    true => t.key.eq_ignore_ascii_case(key),
+                    false => t.key.strip_prefix(TAGS) == Some(key),
+                });
                 own.find_map(|t| Fact::new(&t.value, Said::Tag))
             };
-            of(&v.tags).or_else(|| of(m.map(|m| m.tags.as_slice()).unwrap_or_default()))
+            let model = m.map(|m| m.tags.as_slice()).unwrap_or_default();
+            let prefixed = of(&v.tags, false).or_else(|| of(model, false));
+            // models were tagged `architecture` and `task` before the prefix was; the prefixed tag wins
+            let bare = || of(&v.tags, true).or_else(|| of(model, true));
+            prefixed.or_else(|| matches!(key, "architecture" | "task").then(bare).flatten())
         };
         let aliases = m.iter().flat_map(|m| those::<Alias>(&m.aliases));
         let mut aliases: Vec<String> = aliases
