@@ -98,12 +98,14 @@ pub fn matches(need: &Need, d: &Deployment) -> Result<(), String> {
             return Err(format!("context is {}, need {}", v.max_model_len, c));
         }
     } else if let Settings::Service(s) = &d.settings
-        && let Some(m) = &need.model
-        && s.model.as_ref() != Some(m)
+        && s.model.as_ref() != need.model.as_ref()
     {
-        return Err(match &s.model {
-            Some(has) => format!("model is {has}"),
-            None => "serves no model".into(),
+        // a need that names a model is met by that one alone, and a need that names none never by one that runs a model: a step that
+        // asks for the service as it is must not be sent to the deployment that another step chose a model for
+        return Err(match (&s.model, &need.model) {
+            (Some(has), Some(_)) => format!("model is {has}"),
+            (Some(has), None) => format!("it runs the model {has}, and none is asked for"),
+            (None, _) => "serves no model".into(),
         });
     }
     Ok(())

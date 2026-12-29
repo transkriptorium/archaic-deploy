@@ -117,12 +117,14 @@ fn a_need_with_a_model_is_met_by_that_deployment_alone() {
             .contains("model is m@1")
     );
     assert!(matches(&ask("m@2"), &d[1]).is_ok());
-    // a need that names no model takes any of them, as before
-    let any = Need {
+    // a need that names no model is never met by one that runs a model: its step must not reach what another step chose
+    let none = Need {
         model: None,
         ..ask("m@1")
     };
-    assert!(matches(&any, &d[0]).is_ok() && matches(&any, &d[1]).is_ok());
+    for d in &d {
+        assert!(matches(&none, d).unwrap_err().contains("none is asked for"));
+    }
 }
 
 #[test]
@@ -361,4 +363,38 @@ fn a_refused_recipe_keeps_the_model_that_runs_for_it() {
         .insert("nowhere".into(), ServiceReq { concurrency: 1 });
     let (wanted, _) = derive_each(&[r], &c, &f, &|_| false).unwrap();
     assert!(wanted.is_empty());
+}
+
+/// What a node was told by the version before this one has no `model`: it is still met by a need that names none, and by none that does.
+#[test]
+fn a_deployment_told_before_models_existed_still_serves_a_need_without_a_model() {
+    let told = json!({
+        "name": "layout-0", "service": "layout", "image": IMAGE,
+        "settings": {"gpu_memory_mib": 2000, "args": [], "env": {}, "mounts": []},
+        "placement": {"host": "n1", "gpu": 0, "port": 8300, "bind": "127.0.0.1"},
+        "policy": "always_on"
+    });
+    let d: Deployment = serde_json::from_value(told).unwrap();
+    let Settings::Service(s) = &d.settings else {
+        panic!("{:?}", d.settings)
+    };
+    assert!(s.model.is_none());
+    let plain = Need {
+        service: "layout".parse().unwrap(),
+        model: None,
+        min_context: None,
+    };
+    assert_eq!(matches(&plain, &d), Ok(()));
+    // and a need that names a model is not met by it, as it never was
+    let named = Need {
+        model: Some(ModelId::try_new("m@1").unwrap()),
+        ..plain
+    };
+    assert!(matches(&named, &d).is_err());
+    // written again it is the same, with no `model` in it
+    let again = serde_json::to_value(&d).unwrap();
+    assert!(
+        again["settings"].get("model").is_none_or(|m| m.is_null()),
+        "{again}"
+    );
 }

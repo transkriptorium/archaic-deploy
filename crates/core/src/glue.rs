@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     Action, Catalogue, Closed, Deployment, FleetFile, FleetHost, HostName, HostSpec, ImageRef,
     Live, Placement, PlanItem, Policy, PolicyKind, Port, ServiceEntry, ServiceKind,
-    ServiceSettings, Settings, deployment_name, validate_deployment,
+    ServiceSettings, Settings, Wanted, WantedEntry, deployment_name, validate_deployment,
 };
 
 /// What a recipe has to know of a function. The host of recipes reads it from the catalogue.
@@ -440,6 +440,118 @@ impl Publication<'_> {
             cpu_only: h.gpus.is_empty(),
         })
     }
+}
+
+impl Told {
+    /// What a machine was told to run, as the record has it.
+    pub fn on<'a>(&'a self, host: &'a HostName) -> impl Iterator<Item = &'a Deployment> {
+        self.all.iter().filter(move |d| d.placement.host == *host)
+    }
+
+    /// The deployments of this machine that run a model of a service of their own.
+    pub fn models_on<'a>(&'a self, host: &'a HostName) -> impl Iterator<Item = &'a Deployment> {
+        self.on(host)
+            .filter(|d| matches!(&d.settings, Settings::Service(s) if s.model.is_some()))
+    }
+}
+
+/// Where one more deployment goes that runs a model of a service of its own, without a plan for the machines: the step and the container.
+///
+/// As a published function it only adds: it says nothing of the other services, and the apply sends the machine its record with this one more. It is for a
+/// service that needs no card (`gpu_memory_mib` 0), and for a machine that keeps models (`model_root`), answers, takes new things, and has fewer than `most`
+/// deployments of models already. The machine need not have the model yet: the deployment is refused by the node until it has all of it.
+///
+/// `live`: every container the machines have, of anybody; with the record it says which ports and names are free.
+pub fn place_model(
+    w: &Wanted,
+    fleet: &FleetFile,
+    told: &Told,
+    live: &[Live],
+    answering: &BTreeSet<HostName>,
+    most: usize,
+) -> Result<(PlanItem, Deployment), GlueError> {
+    let WantedEntry::Service(entry) = &w.entry else {
+        return no("only a service of its own runs a model this way");
+    };
+    if entry.model.is_none() || w.weights.is_none() {
+        return no(format!("{} says nothing of the models it takes", w.service));
+    }
+    if entry.gpu_memory_mib != 0 {
+        return no(format!(
+            "{} needs a card: a model for a card is started by an administrator's plan",
+            w.service
+        ));
+    }
+    if told.all.iter().any(|d| d.name == w.name) || live.iter().any(|l| l.deployment == w.name) {
+        return no(format!("{} is there already", w.name));
+    }
+    let mut why = vec![];
+    for (host, h) in &fleet.hosts {
+        let refuse = |why: &mut Vec<String>, e: &str| why.push(format!("{host}: {e}"));
+        if !told.hosts.contains(host) {
+            refuse(&mut why, "there is no record of what it was told");
+        } else if h.draining {
+            refuse(&mut why, "it takes nothing new");
+        } else if h.spec != HostSpec::Node {
+            refuse(&mut why, "only a node runs models");
+        } else if h.model_root.is_none() {
+            refuse(&mut why, "it keeps no models (`model_root`)");
+        } else if !answering.contains(host) {
+            refuse(&mut why, "it does not answer");
+        } else if told.models_on(host).count() >= most {
+            refuse(
+                &mut why,
+                &format!("it runs {most} models already, the most it may"),
+            );
+        } else {
+            let mut taken: BTreeSet<u16> = live
+                .iter()
+                .filter(|l| l.host == *host)
+                .filter_map(|l| l.port)
+                .collect();
+            let pinned = fleet.pins.iter().filter(|p| p.host == *host);
+            taken.extend(told.on(host).map(|d| d.placement.port.into_inner()));
+            taken.extend(pinned.filter_map(|p| p.port).map(Port::into_inner));
+            let free =
+                (h.ports.from.into_inner()..=h.ports.to.into_inner()).find(|p| !taken.contains(p));
+            let Some(port) = free else {
+                refuse(&mut why, "it has no free port");
+                continue;
+            };
+            let placement = Placement {
+                host: host.clone(),
+                gpu: h.gpus.iter().map(|g| g.index).min().unwrap_or(0),
+                port: Port::try_new(port).map_err(|e| GlueError(e.to_string()))?,
+                bind: h.bind,
+                cpu_only: h.gpus.is_empty(),
+            };
+            let settings = crate::place::settings(w, 0, h.model_root.as_deref())
+                .map_err(|e| GlueError(e.to_string()))?;
+            let deployment = Deployment {
+                name: w.name.clone(),
+                service: w.service.clone(),
+                image: w.image.clone(),
+                settings,
+                placement,
+                policy: w.policy.clone(),
+            };
+            validate_deployment(&fleet.hosts_map(), &told.all, &deployment)
+                .map_err(|e| GlueError(e.to_string()))?;
+            let item = PlanItem {
+                name: deployment.name.clone(),
+                action: Action::Create,
+                host: host.clone(),
+                from: None,
+                to: Some(deployment.placement.clone()),
+                container: None,
+                leases: None,
+                reason: "model".into(),
+                interrupts: None,
+            };
+            return Ok((item, deployment));
+        }
+    }
+    no(why.join("; "))
 }
 
 /// A published function starts when a recipe calls it and ends when none does for a while, as `derive` has it for what no live recipe needs.
