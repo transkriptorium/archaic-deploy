@@ -68,6 +68,9 @@ pub struct ModelFacts {
     /// Its authors ask for something before they give it, as that their terms are accepted.
     #[serde(default)]
     pub gated: Option<bool>,
+    /// The paths of its files, when they were listed and there are not many. `None`: not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<Vec<String>>,
 }
 
 /// Code that a model brings and that a program may run when it loads it.
@@ -257,6 +260,41 @@ pub fn digest_of(files: &[ModelFile]) -> Result<String, ModelError> {
     Ok(format!("sha256:{hex}"))
 }
 
+/// Whether `path` is what `pattern` names: the same letters, with one `*` in a name for any letters within it (never across `/`).
+fn is_match(pattern: &str, path: &str) -> bool {
+    let (p, t): (Vec<&str>, Vec<&str>) = (pattern.split('/').collect(), path.split('/').collect());
+    let one = |p: &str, t: &str| match p.split_once('*') {
+        None => p == t,
+        Some((a, b)) => t.len() >= a.len() + b.len() && t.starts_with(a) && t.ends_with(b),
+    };
+    p.len() == t.len() && p.iter().zip(&t).all(|(p, t)| one(p, t))
+}
+
+/// The files of a model that a service takes (`ServesModels::files`), in the order they were listed. No patterns: all of them.
+pub fn select_files(files: &[ModelFile], patterns: &[String]) -> Vec<ModelFile> {
+    files
+        .iter()
+        .filter(|f| patterns.is_empty() || patterns.iter().any(|p| is_match(p, &f.path)))
+        .cloned()
+        .collect()
+}
+
+/// What goes to a node: the files that a service takes. A model that holds none of them is refused with a reason that says so, before
+/// anything is sent.
+pub fn take_files(
+    service: &str,
+    files: &[ModelFile],
+    patterns: &[String],
+) -> Result<Vec<ModelFile>, ModelError> {
+    let taken = select_files(files, patterns);
+    match taken.is_empty() {
+        true => Err(ModelError(format!(
+            "this model holds none of the files that {service} takes"
+        ))),
+        false => Ok(taken),
+    }
+}
+
 /// Why a service cannot serve a model: words and figures, no sentence, for a page to say in its reader's language.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Misfit {
@@ -272,6 +310,8 @@ pub enum Misfits {
     Task,
     Format,
     Architecture,
+    /// `wants` are the paths that the service takes; the model holds none of them.
+    Files,
     /// `wants` is the most.
     SizeMib,
 }
@@ -294,6 +334,16 @@ pub fn fits(s: &ServesModels, m: &ModelFacts) -> Result<(), Vec<Misfit>> {
             let wants = wants.clone();
             no.push(Misfit { code, wants, has });
         }
+    }
+    if let Some(paths) = &m.files
+        && !s.files.is_empty()
+        && !paths.iter().any(|p| s.files.iter().any(|w| is_match(w, p)))
+    {
+        no.push(Misfit {
+            code: Misfits::Files,
+            wants: s.files.clone(),
+            has: None,
+        });
     }
     if let Some(max) = s.max_mib {
         let has = m.size_bytes.map(|b| b.div_ceil(1 << 20));

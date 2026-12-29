@@ -436,6 +436,7 @@ fn what_a_refused_recipe_needs_is_not_taken_for_unneeded() {
         why: "no".into(),
         models: vec![ModelId::try_new("org/a").unwrap()],
         services: vec!["layout".into()],
+        service_models: vec![],
         left_alone: vec![],
     };
     let mut pl = plan(&p, &live);
@@ -486,6 +487,7 @@ fn a_new_one_waits_for_the_place_of_what_stays_for_a_refused_recipe() {
             why: "no".into(),
             models: vec![],
             services: vec!["layout".into()],
+            service_models: vec![],
             left_alone: vec![],
         }]
     };
@@ -548,6 +550,7 @@ fn a_change_of_what_a_refused_recipe_needs_waits() {
             why: "no".into(),
             models: vec![ModelId::try_new("org/a").unwrap()],
             services: vec![],
+            service_models: vec![],
             left_alone: vec![],
         }]
     };

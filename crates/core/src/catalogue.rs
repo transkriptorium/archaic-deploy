@@ -6,7 +6,7 @@ use serde::Deserialize;
 
 use crate::{
     Closed, DEPLOYMENT_PLACEHOLDER, DeploymentName, GlueFunction, GpuFraction, ImageRef,
-    MaxModelLen, ModelId, Mount, ServiceKind, check_function,
+    MaxModelLen, ModelId, Mount, ServesModels, ServiceKind, check_function,
 };
 
 /// The registry host the public catalogue carries; a private overlay sets the real one.
@@ -82,6 +82,9 @@ pub struct ServiceEntry {
     /// Which glue function it is, for whoever checks a recipe that calls it.
     #[serde(default)]
     pub function: Option<GlueFunction>,
+    /// The models it can serve and how it is told which one (what its image says of itself). Without it no model is asked of it.
+    #[serde(default)]
+    pub model: Option<Box<ServesModels>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]

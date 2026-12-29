@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Services that run one exact model
+
+- **A service of its own can be deployed with one exact model.** A catalogue entry may carry `model:` (what the image says: tasks, formats, `path`, `args`, `env`, and now `files`). `RecipeReqs` has `service_models` (service, `name@version`, digest of the files), and the hosts file has `model_root` per host. `derive` makes one deployment for each service, model and digest, called `<service>-<slug>-<replica>`; placement mounts `<model_root>/sha256-<hex>` read-only at the entry's path and fills `{path}` in `args` and `env`. A machine without `model_root` gets none (`PlaceError::NoModelRoot`). `need::matches` lets a need with a model be met by a service deployment that runs exactly that model, where it said "serves no model". All new fields are optional: files written before read as before, and a deployment written now has the same shape as one that was always possible (`ServiceSettings.model`, a mount).
+- **`ServesModels.files`**: which of a model's files a service takes (`*.ckpt`, `config.yaml`; one `*` per name, never across `/`). `select_files` picks them from a source's listing, so that code, a pickled program and environment files of a logged model are not sent. Without it, all of a model's files, as before.
+- **Names.** A service that runs a model is called `<service>-<name>-<version>-<replica>`. When that is over 63 characters the name is cut and the version never is; six digits of a hash over service, whole name and version keep two long names with one beginning apart. The names of vLLM's deployments are exactly what they were.
+- **A refused recipe keeps its models in place.** `Refused.service_models` (service and `name@version`) is known to `Refused::needs` like `models`, so what runs for a refused recipe is left alone. A value written before has none.
+- **Files of a logged model.** A label may say `"files": ["*.ckpt", "config.yaml", "artifacts/*.ckpt", "artifacts/config.yaml"]`, since MLflow's logged models hold the weights under `artifacts/` beside code, an environment and a pickled program. `take_files` gives what is sent, and says "this model holds none of the files that <service> takes" before anything is sent when there are none. When the paths of a model's files are known (`ModelFacts.files`, up to 500 of them, read by the MLflow source), `fits` gives a new reason, `Misfits::Files`, to a model that holds none of what the service takes; a model whose files are not listed is not refused for it.
+- Breaking for programs that build the values themselves: `RecipeReqs`, `Refused` and `Wanted` have a new field, `ServiceEntry` has `model`, `ModelFacts` has `files`, `PlaceError` has `NoModelRoot`, `Misfits` has `Files`, `DeriveError` has three new cases.
+
 ### Models
 
 - **A bare `architecture` or `task` tag counts**, behind `archaic.architecture` and `archaic.task`, in any case of the key. Models were tagged that way before the prefix was. Of all other facts only the prefixed tag is read, as before. The prefixed tag, on the version or on the model, wins over the bare one.

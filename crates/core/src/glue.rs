@@ -153,6 +153,7 @@ pub fn glue_entry(
         return no("the image is not the function's own, by its digest");
     }
     let entry = ServiceEntry {
+        model: None,
         image: image.clone(),
         gpu_memory_mib: 0,
         replicas: 1,

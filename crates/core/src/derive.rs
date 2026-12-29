@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::{
     Catalogue, DeploymentName, FleetFile, ImageRef, ModelId, Policy, PolicyKind, ServiceEntry,
@@ -32,6 +33,12 @@ pub enum DeriveError {
     NameCollision(ModelId, ModelId, DeploymentName),
     #[error("model id {0} has no letters or digits to name a deployment from")]
     BadModelId(ModelId),
+    #[error("service {0} says nothing of the models it takes: its catalogue entry has no `model`")]
+    ServiceTakesNoModel(String),
+    #[error("model {1} for service {0} is asked for as more than one set of files")]
+    TwoDigests(String, ModelId),
+    #[error("model {1} for service {0} has no digest: nothing says which files it is")]
+    NoDigest(String, ModelId),
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -39,6 +46,17 @@ pub struct ModelReq {
     pub model: ModelId,
     #[serde(default)]
     pub min_context: Option<u64>,
+}
+
+/// A model that a service of its own is asked to run: exactly these files, wherever they come from. Two needs with the same service,
+/// model and digest are one deployment; another version, or another digest, is another.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct ServiceModelReq {
+    pub service: String,
+    /// Its name with its exact version, as in `name@3`: only for people and for a deployment's name.
+    pub model: ModelId,
+    /// `sha256:...` over its files (`digest_of`): what the node mounts.
+    pub digest: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -54,6 +72,9 @@ pub struct RecipeReqs {
     pub models: BTreeMap<String, ModelReq>,
     #[serde(default)]
     pub services: BTreeMap<String, ServiceReq>,
+    /// By the recipe's own key. A file written before this existed has none.
+    #[serde(default)]
+    pub service_models: BTreeMap<String, ServiceModelReq>,
 }
 
 impl RecipeReqs {
@@ -79,9 +100,26 @@ pub struct Wanted {
     pub min_context: Option<u64>,
     pub policy: Policy,
     pub entry: WantedEntry,
+    /// The digest of the model's files, for a service that runs one.
+    pub weights: Option<String>,
 }
 
-/// `<service>-<slug>-<n>` for vLLM, `<service>-<n>` otherwise; at most 63 chars.
+fn slug_of(id: &str) -> String {
+    let mut slug = String::new();
+    for c in id.to_lowercase().chars() {
+        match c {
+            'a'..='z' | '0'..='9' => slug.push(c),
+            _ if !slug.ends_with('-') => slug.push('-'),
+            _ => {}
+        }
+    }
+    slug
+}
+
+/// `<service>-<slug>-<n>` for vLLM; for another service that runs a model `<service>-<name>-<version>-<n>`, where a name that is too
+/// long is cut but its version never is, and six digits of a hash over service, whole name and version tell it from another;
+/// `<service>-<n>` otherwise. At most 63 chars. The names of vLLM's deployments are what they always were: a changed name restarts
+/// a model.
 pub fn deployment_name(
     service: &ServiceKind,
     model: Option<&ModelId>,
@@ -91,20 +129,40 @@ pub fn deployment_name(
     let tail = format!("-{replica}");
     let name = match model {
         Some(m) if *service == ServiceKind::Vllm => {
-            let mut slug = String::new();
-            for c in m.as_ref().to_lowercase().chars() {
-                match c {
-                    'a'..='z' | '0'..='9' => slug.push(c),
-                    _ if !slug.ends_with('-') => slug.push('-'),
-                    _ => {}
-                }
-            }
+            let mut slug = slug_of(m.as_ref());
             let room = 63 - svc.len() - 1 - tail.len();
             slug.truncate(room);
             if !slug.chars().any(|c| c.is_ascii_alphanumeric()) {
                 return Err(DeriveError::BadModelId(m.clone()));
             }
             format!("{svc}-{}{tail}", slug.trim_matches('-'))
+        }
+        Some(m) => {
+            let (name, version) = m.as_ref().rsplit_once('@').unwrap_or((m.as_ref(), ""));
+            let (slug, ver) = (slug_of(name), slug_of(version));
+            let (slug, ver) = (slug.trim_matches('-'), ver.trim_matches('-'));
+            if !slug.chars().any(|c| c.is_ascii_alphanumeric()) {
+                return Err(DeriveError::BadModelId(m.clone()));
+            }
+            let whole = |slug: &str, hash: &str| {
+                let parts = [svc, slug, ver, hash].into_iter().filter(|p| !p.is_empty());
+                format!("{}{tail}", parts.collect::<Vec<_>>().join("-"))
+            };
+            let plain = whole(slug, "");
+            if plain.len() <= 63 {
+                plain
+            } else {
+                let sum = Sha256::digest(format!("{svc}\0{name}\0{version}"));
+                let hash: String = sum.iter().take(3).map(|b| format!("{b:02x}")).collect();
+                let ver = &ver[..ver.len().min(12)];
+                let room =
+                    63usize.saturating_sub(svc.len() + 3 + ver.len() + hash.len() + tail.len());
+                let cut = &slug[..slug.len().min(room)];
+                let cut = cut.trim_end_matches('-');
+                let parts = [svc, cut, ver, hash.as_str()];
+                let parts = parts.into_iter().filter(|p| !p.is_empty());
+                format!("{}{tail}", parts.collect::<Vec<_>>().join("-"))
+            }
         }
         _ => format!("{svc}{tail}"),
     };
@@ -118,6 +176,9 @@ pub struct Refused {
     pub why: String,
     pub models: Vec<ModelId>,
     pub services: Vec<String>,
+    /// The models that services of their own were asked to run: service and `name@version`. A file written before this has none.
+    #[serde(default)]
+    pub service_models: Vec<(String, ModelId)>,
     /// What runs of that now. It is left as it is: nobody can say what this recipe would have of it.
     #[serde(default)]
     pub left_alone: Vec<DeploymentName>,
@@ -149,6 +210,10 @@ impl Refused {
         };
         self.models.iter().any(|m| is(&ServiceKind::Vllm, Some(m)))
             || self
+                .service_models
+                .iter()
+                .any(|(s, m)| s.parse().is_ok_and(|s| is(&s, Some(m))))
+            || self
                 .services
                 .iter()
                 .any(|s| s.parse().is_ok_and(|s| is(&s, None)))
@@ -174,26 +239,47 @@ pub fn derive_each(
             good.push(r.clone());
             continue;
         };
-        let one = |models: BTreeMap<_, _>, services: BTreeMap<_, _>| RecipeReqs {
+        let one = |models: BTreeMap<_, _>,
+                   services: BTreeMap<_, _>,
+                   service_models: BTreeMap<_, _>| RecipeReqs {
             recipe: r.recipe.clone(),
             models,
             services,
+            service_models,
         };
-        let models = r
-            .models
-            .iter()
-            .map(|(k, m)| one([(k.clone(), m.clone())].into(), BTreeMap::new()));
-        let services = r
-            .services
-            .iter()
-            .map(|(k, s)| one(BTreeMap::new(), [(k.clone(), s.clone())].into()));
+        let models = r.models.iter().map(|(k, m)| {
+            one(
+                [(k.clone(), m.clone())].into(),
+                BTreeMap::new(),
+                BTreeMap::new(),
+            )
+        });
+        let services = r.services.iter().map(|(k, s)| {
+            one(
+                BTreeMap::new(),
+                [(k.clone(), s.clone())].into(),
+                BTreeMap::new(),
+            )
+        });
+        let service_models = r.service_models.iter().map(|(k, m)| {
+            one(
+                BTreeMap::new(),
+                BTreeMap::new(),
+                [(k.clone(), m.clone())].into(),
+            )
+        });
         let served = |p: &RecipeReqs| derive(std::slice::from_ref(p), cat, fleet).is_ok();
-        parts.extend(models.chain(services).filter(served));
+        parts.extend(models.chain(services).chain(service_models).filter(served));
         refused.push(Refused {
             recipe: r.recipe.clone(),
             why: e.to_string(),
             models: r.models.values().map(|m| m.model.clone()).collect(),
             services: r.services.keys().cloned().collect(),
+            service_models: r
+                .service_models
+                .values()
+                .map(|m| (m.service.clone(), m.model.clone()))
+                .collect(),
             left_alone: vec![],
         });
     }
@@ -231,6 +317,7 @@ pub fn functions_told<'a>(
         recipe: "published functions".into(),
         models: BTreeMap::new(),
         services: BTreeMap::new(),
+        service_models: BTreeMap::new(),
     };
     let mut missing = BTreeSet::new();
     for name in told {
@@ -258,8 +345,8 @@ pub fn derive(
             return Err(DeriveError::UnknownService(s.to_string()));
         }
     }
-    // (service, model) -> (largest min_context, recipes needing it)
-    type Need<'a> = (Option<u64>, BTreeSet<&'a str>);
+    // (service, model) -> (largest min_context, recipes needing it, digests asked for)
+    type Need<'a> = (Option<u64>, BTreeSet<&'a str>, BTreeSet<&'a str>);
     let mut needs: BTreeMap<(ServiceKind, Option<ModelId>), Need> = BTreeMap::new();
     for r in reqs {
         for m in r.models.values() {
@@ -268,6 +355,15 @@ pub fn derive(
                 .or_default();
             n.0 = n.0.max(m.min_context);
             n.1.insert(&r.recipe);
+        }
+        for m in r.service_models.values() {
+            let service: ServiceKind = m
+                .service
+                .parse()
+                .map_err(|_| DeriveError::UnknownService(m.service.clone()))?;
+            let n = needs.entry((service, Some(m.model.clone()))).or_default();
+            n.1.insert(&r.recipe);
+            n.2.insert(&m.digest);
         }
         for s in r.services.keys() {
             needs
@@ -282,8 +378,25 @@ pub fn derive(
         }
     }
     let mut out: Vec<Wanted> = Vec::new();
-    for ((service, model), (min_context, recipes)) in needs {
+    for ((service, model), (min_context, recipes, digests)) in needs {
+        let mut weights = None;
         let (entry, replicas, image) = match &model {
+            Some(m) if service != ServiceKind::Vllm => {
+                let e = cat
+                    .services
+                    .get(&service)
+                    .ok_or_else(|| DeriveError::UnknownService(service.to_string()))?;
+                if e.model.is_none() {
+                    return Err(DeriveError::ServiceTakesNoModel(service.to_string()));
+                }
+                let mut all = digests.iter();
+                match (all.next(), all.next()) {
+                    (Some(d), None) => weights = Some((*d).to_owned()),
+                    (None, _) => return Err(DeriveError::NoDigest(service.to_string(), m.clone())),
+                    _ => return Err(DeriveError::TwoDigests(service.to_string(), m.clone())),
+                }
+                (WantedEntry::Service(e.clone()), e.replicas, e.image.clone())
+            }
             Some(m) => {
                 let e = cat
                     .vllm
@@ -337,6 +450,7 @@ pub fn derive(
                 min_context,
                 policy: policy.clone(),
                 entry: entry.clone(),
+                weights: weights.clone(),
             });
         }
     }

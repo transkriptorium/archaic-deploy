@@ -6,8 +6,9 @@ use std::path::{Component, Path};
 
 use crate::{
     ConfigError, ContainerState, Deployment, DeploymentName, FleetFile, GpuFraction, HostName,
-    Live, MaxModelLen, ModelId, Mount, Placement, PolicyKind, Port, ServiceKind, ServiceSettings,
-    Settings, VllmEntry, VllmSettings, Wanted, WantedEntry, hash_of, validate_deployment,
+    Live, MaxModelLen, ModelId, Mount, PATH_PLACEHOLDER, Placement, PolicyKind, Port, ServiceKind,
+    ServiceSettings, Settings, VllmEntry, VllmSettings, Wanted, WantedEntry, hash_of,
+    validate_deployment,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -36,6 +37,8 @@ pub enum PlaceError {
     },
     #[error("{name}: a vllm deployment without a model, or a service without its entry")]
     BadWanted { name: DeploymentName },
+    #[error("{name}: it runs a model, and its machine has no folder for models (`model_root`)")]
+    NoModelRoot { name: DeploymentName },
     #[error("{name}: mount {path} is outside the mount roots of {host}")]
     MountOutsideRoots {
         name: DeploymentName,
@@ -193,7 +196,15 @@ fn deployment_at(w: &Wanted, fleet: &FleetFile, c: &Card, port: Port) -> Option<
         name: w.name.clone(),
         service: w.service.clone(),
         image: w.image.clone(),
-        settings: settings(w, c.total).ok()?,
+        settings: settings(
+            w,
+            c.total,
+            fleet
+                .hosts
+                .get(&c.host)
+                .and_then(|h| h.model_root.as_deref()),
+        )
+        .ok()?,
         placement: Placement {
             host: c.host.clone(),
             gpu: c.gpu,
@@ -275,7 +286,14 @@ fn expand(w: &Wanted, mounts: &[Mount]) -> Vec<Mount> {
         .collect()
 }
 
-fn settings(w: &Wanted, total: u64) -> Result<Settings, PlaceError> {
+/// The folder of a model on a node, once the node has it whole: `<model root>/sha256-<hex>`.
+fn weights_at(root: &str, digest: &str) -> Option<String> {
+    let hex = digest.strip_prefix("sha256:")?;
+    let ok = hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    ok.then(|| format!("{}/sha256-{hex}", root.trim_end_matches('/')))
+}
+
+fn settings(w: &Wanted, total: u64, root: Option<&str>) -> Result<Settings, PlaceError> {
     Ok(match &w.entry {
         WantedEntry::Vllm(e) => {
             let default = e.default_max_model_len.into_inner();
@@ -304,14 +322,35 @@ fn settings(w: &Wanted, total: u64) -> Result<Settings, PlaceError> {
                 mounts: expand(w, &e.mounts),
             })
         }
-        WantedEntry::Service(s) => Settings::Service(ServiceSettings {
-            gpu_memory_mib: s.gpu_memory_mib,
-            args: s.args.clone(),
-            env: s.env.clone(),
-            mounts: expand(w, &s.mounts),
-            model: None,
-            closed: s.closed,
-        }),
+        WantedEntry::Service(s) => {
+            let (mut args, mut env, mut mounts) =
+                (s.args.clone(), s.env.clone(), expand(w, &s.mounts));
+            if let (Some(serves), Some(digest)) = (&s.model, &w.weights) {
+                let no_root = || PlaceError::NoModelRoot {
+                    name: w.name.clone(),
+                };
+                let from = root
+                    .and_then(|r| weights_at(r, digest))
+                    .ok_or_else(no_root)?;
+                let at = |t: &String| t.replace(PATH_PLACEHOLDER, &serves.path);
+                args.extend(serves.args.iter().map(at));
+                env.extend(serves.env.iter().map(|(k, v)| (k.clone(), at(v))));
+                mounts.push(Mount {
+                    host_path: from,
+                    container_path: serves.path.clone(),
+                    read_only: true,
+                    scratch: false,
+                });
+            }
+            Settings::Service(ServiceSettings {
+                gpu_memory_mib: s.gpu_memory_mib,
+                args,
+                env,
+                mounts,
+                model: w.model.clone().filter(|_| w.weights.is_some()),
+                closed: s.closed,
+            })
+        }
     })
 }
 
@@ -347,7 +386,7 @@ pub fn current_from_live(wanted: &[Wanted], fleet: &FleetFile, live: &[Live]) ->
                     name: w.name.clone(),
                     service: w.service.clone(),
                     image: w.image.clone(),
-                    settings: settings(w, total).ok()?,
+                    settings: settings(w, total, fh.model_root.as_deref()).ok()?,
                     placement: Placement {
                         host: l.host.clone(),
                         gpu,
@@ -635,7 +674,7 @@ pub fn place_beside(
             name: w.name.clone(),
             service: w.service.clone(),
             image: w.image.clone(),
-            settings: settings(w, card.total)?,
+            settings: settings(w, card.total, fh.model_root.as_deref())?,
             placement: Placement {
                 host: card.host.clone(),
                 gpu: card.gpu,

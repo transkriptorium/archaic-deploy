@@ -97,8 +97,14 @@ pub fn matches(need: &Need, d: &Deployment) -> Result<(), String> {
         if let Some(c) = need.min_context.as_ref().filter(|c| v.max_model_len < **c) {
             return Err(format!("context is {}, need {}", v.max_model_len, c));
         }
-    } else if need.model.is_some() {
-        return Err("serves no model".into());
+    } else if let Settings::Service(s) = &d.settings
+        && let Some(m) = &need.model
+        && s.model.as_ref() != Some(m)
+    {
+        return Err(match &s.model {
+            Some(has) => format!("model is {has}"),
+            None => "serves no model".into(),
+        });
     }
     Ok(())
 }
