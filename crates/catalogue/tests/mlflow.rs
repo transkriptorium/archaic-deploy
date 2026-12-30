@@ -731,3 +731,25 @@ async fn a_version_that_names_the_path_of_its_logged_model_is_read_as_that_model
         r => panic!("{r:?}"),
     }
 }
+
+#[tokio::test]
+async fn an_empty_file_has_no_size_in_the_list_and_is_listed_with_none() {
+    let f = Fake::start().await;
+    // MLflow leaves a size of zero out: a logged model's code has such files (`__init__.py`)
+    f.set(|s| {
+        s.files
+            .insert(format!("{LOGGED}/code/pkg/__init__.py"), vec![]);
+    });
+    let v = listed(&f)
+        .await
+        .into_iter()
+        .find(|v| v.version == "2")
+        .unwrap();
+    let files = mlflow(&f).files(&v).await.unwrap();
+    let empty = files
+        .iter()
+        .find(|x| x.path.ends_with("__init__.py"))
+        .unwrap();
+    assert_eq!(empty.size, 0);
+    assert_eq!(files.len(), 3);
+}

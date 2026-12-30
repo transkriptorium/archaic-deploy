@@ -497,7 +497,11 @@ impl Mlflow {
                     continue;
                 }
                 // a number, or a text as some servers write an int64
-                let size = e.file_size.and_then(|s| word(&s).parse().ok());
+                // MLflow leaves out what is zero, as proto3 does: an empty file (`__init__.py`) has no size in its list
+                let size = match &e.file_size {
+                    None | Some(Value::Null) => Some(0),
+                    Some(s) => word(s).parse().ok(),
+                };
                 let size = size.ok_or_else(|| {
                     SourceError::Unusable(format!("{own}: MLflow does not say its size"))
                 })?;
