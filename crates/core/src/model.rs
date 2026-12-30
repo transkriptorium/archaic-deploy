@@ -358,7 +358,28 @@ pub fn fits(s: &ServesModels, m: &ModelFacts) -> Result<(), Vec<Misfit>> {
     if no.is_empty() { Ok(()) } else { Err(no) }
 }
 
-/// Our own facts of models nobody has tagged: a list of entries, each for a model or for one version of it.
+/// Whether `name` is what `pattern` says: `*` stands for any letters, also none, and nothing else is special; the whole name has to match.
+fn like(pattern: &str, name: &str) -> bool {
+    let parts: Vec<&str> = pattern.split('*').collect();
+    let [first, rest @ ..] = parts.as_slice() else {
+        return false;
+    };
+    let Some(mut at) = name.strip_prefix(first) else {
+        return false;
+    };
+    let Some((last, middle)) = rest.split_last() else {
+        return at.is_empty();
+    };
+    for m in middle {
+        match at.find(m) {
+            Some(i) => at = &at[i + m.len()..],
+            None => return false,
+        }
+    }
+    at.ends_with(last)
+}
+
+/// Our own facts of models nobody has tagged: a list of entries, each for a model or for one version of it, by its name or, with `*` in it, by a pattern.
 #[derive(Debug, Clone, Default)]
 pub struct OurFacts(Vec<OurFact>);
 
@@ -424,13 +445,25 @@ impl OurFacts {
     /// Adds what is missing, and wins over a card. A tag in the registry stays, and so does what the files themselves show: they are
     /// what is handed over. Licence and `commercial` are ours to say: there our file wins over a tag too.
     pub fn fill(&self, source: &str, name: &str, version: &str, facts: &mut ModelFacts) {
-        // the entry for this very version first
-        let mine = |v: Option<&str>| {
-            let same = |f: &&OurFact| f.source == source && f.name == name;
+        // an entry by the exact name goes before one by a pattern, and for each the one for this very version before the one for all
+        let mine = |v: Option<&str>, exact: bool| {
+            let same = |f: &&OurFact| {
+                f.source == source
+                    && match exact {
+                        true => f.name == name,
+                        false => f.name.contains('*') && like(&f.name, name),
+                    }
+            };
             let mut all = self.0.iter().filter(same);
             all.find(|f| f.version().as_deref() == v)
         };
-        for o in [mine(Some(version)), mine(None)].into_iter().flatten() {
+        let order = [
+            mine(Some(version), true),
+            mine(None, true),
+            mine(Some(version), false),
+            mine(None, false),
+        ];
+        for o in order.into_iter().flatten() {
             for (to, from) in [
                 (&mut facts.task, &o.task),
                 (&mut facts.format, &o.format),

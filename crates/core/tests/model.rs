@@ -404,3 +404,56 @@ fn what_a_model_says_is_compared_without_regard_to_case() {
     f.architecture = tag("gnn");
     assert_eq!(fits(&s, &f).unwrap_err().len(), 1);
 }
+
+/// A family of names by a pattern: `*` only, the whole name; an exact entry goes before a pattern; a tag goes before both.
+#[test]
+fn a_pattern_in_our_file_says_what_a_whole_family_of_names_is() {
+    let ours = OurFacts::from_yaml(
+        "- {source: mlflow, name: \"*-lines-htr\", format: torch, task: order}\n\
+         - {source: mlflow, name: \"alpha-lines-htr\", task: regions}\n\
+         - {source: mlflow, name: \"*-hyphenation-*\", task: hyphenation, format: torch}\n\
+         - {source: huggingface, name: \"*\", format: onnx}\n",
+    )
+    .unwrap();
+    let of = |f: &Option<Fact>| f.as_ref().map(|f| (f.value.clone(), f.from));
+    let fill = |name: &str, f: &mut ModelFacts| ours.fill("mlflow", name, "1", f);
+    // a name of the family that nobody has named before
+    let mut f = ModelFacts::default();
+    fill("next-lines-htr", &mut f);
+    assert_eq!(of(&f.format), Some(("torch".into(), Said::File)));
+    assert_eq!(of(&f.task), Some(("order".into(), Said::File)));
+    // the exact entry goes before the pattern, field by field: what it does not say is the pattern's
+    let mut f = ModelFacts::default();
+    fill("alpha-lines-htr", &mut f);
+    assert_eq!(of(&f.task), Some(("regions".into(), Said::File)));
+    assert_eq!(of(&f.format), Some(("torch".into(), Said::File)));
+    // a tag of MLflow goes before both
+    let mut f = ModelFacts {
+        format: Fact::new("onnx", Said::Tag),
+        ..Default::default()
+    };
+    fill("x-lines-htr", &mut f);
+    assert_eq!(of(&f.format), Some(("onnx".into(), Said::Tag)));
+    // `*` in the middle, and the whole name has to match
+    for (name, yes) in [
+        ("one-hyphenation-two", true),
+        ("a-hyphenation-", true),
+        ("hyphenation-x", false),
+        ("a-hyphenation", false),
+        ("xlines-htr-", false),
+        ("-lines-htr", true),
+        ("lines-htr", false),
+    ] {
+        let mut f = ModelFacts::default();
+        fill(name, &mut f);
+        let got = f.task.as_ref().map(|t| t.value.as_str());
+        assert_eq!(got.is_some(), yes, "{name}: {got:?}");
+    }
+    // another source's models are none of this source's patterns
+    let mut f = ModelFacts::default();
+    ours.fill("folder", "x-lines-htr", "1", &mut f);
+    assert_eq!(f.format, None);
+    let mut f = ModelFacts::default();
+    ours.fill("huggingface", "org/anything", "abc", &mut f);
+    assert_eq!(of(&f.format), Some(("onnx".into(), Said::File)));
+}

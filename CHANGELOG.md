@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Our facts of models by a pattern of names
+
+- **`name` of an entry of our facts may hold `*`** (any letters, also none; the whole name has to match; nothing else is special): `{source: mlflow, name: "*-lines-htr", format: torch}`. A model that somebody registers next week in such a family needs no new line. The entry with the exact name goes before one with a pattern, fact by fact; a tag in the registry goes before both. Lists written before read as before.
+
 ### A model that MLflow 3 registered from a logged model
 
 - **A version whose `source` is the path of its logged model is read as that model.** MLflow 3 gives a version that was registered from a logged model the address of its files, `<store>/<experiment>/models/m-<id>/artifacts`, and not `models:/m-<id>`; every such version was refused ("its files are neither in its run nor in a logged model"). The id is taken from the path; where the files lie is asked of MLflow and has to be one of ours (`stores`), as for every other logged model. Nothing is called at the address.
