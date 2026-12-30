@@ -398,3 +398,31 @@ fn a_deployment_told_before_models_existed_still_serves_a_need_without_a_model()
         "{again}"
     );
 }
+
+/// A service that was handed a model of a source reports its own name for the files, never the id the catalogue calls it by: it is ready all the same.
+#[test]
+fn a_service_with_a_model_of_a_source_is_ready_though_it_reports_its_files_name() {
+    let f = fleet("    model_root: /srv/weights\n");
+    let health = |name: &str| Observed {
+        health: Some(HealthReport {
+            ok: true,
+            model: Some(name.into()),
+        }),
+        models: None,
+    };
+    let d = run(&[need("r", &[("mlflow:lines-mlp@3", A)])], &cat(SLOT), &f).unwrap();
+    assert_eq!(
+        evaluate(&Expect::of(&d[0]), &health("geom_Mlp-v3.ckpt")),
+        Readiness::Ready
+    );
+    // one named by an id that a service does say, as before, is held to it
+    let d = run(&[need("r", &[("lines-mlp@3", A)])], &cat(SLOT), &f).unwrap();
+    assert!(matches!(
+        evaluate(&Expect::of(&d[0]), &health("geom_Mlp-v3.ckpt")),
+        Readiness::Mismatch(_)
+    ));
+    assert_eq!(
+        evaluate(&Expect::of(&d[0]), &health("lines-mlp@3")),
+        Readiness::Ready
+    );
+}
