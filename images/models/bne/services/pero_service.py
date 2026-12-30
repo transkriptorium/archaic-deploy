@@ -119,7 +119,8 @@ def _lines(self):
             reset(); img = np.ascontiguousarray(np.asarray(im)[:, :, ::-1]); pl = PageLayout(id=pid, page_size=(H, W))
             for lp in pp.layout_parsers: pl = lp.process_page(img, pl)
             N[0] += 1
-        self._send(200, pero_two.page_to_tsdo(pl, pid, W, H, f'PERO{{layout:{BASE_ID}}}'), separators=(',', ':'))
+        doc = pero_two.page_to_tsdo(pl, pid, W, H, f'PERO{{layout:{BASE_ID}}}')
+        self._send(200, dict(tsdo=doc, lines=sum(len(r['text_lines']) for r in doc['text_regions'].values()), engine=pero_two.engine_name(BASE_ID)), separators=(',', ':'))
         del im, data
         if N[0] % TRIM_EVERY == 0 or _rss() > RSS_MAX: gc.collect(); _LIBC.malloc_trim(0)
     except Exception as e:
@@ -131,25 +132,30 @@ def _read(self):
     """POST /read: the lines given are cut and read; no layout parser runs. Headers: X-Reader, X-Logits, X-Logits-K as for /page/v2; X-Heights: contour (default) or image;
     X-Heights-Scale: a factor on the heights (a trial knob)."""
     try:
-        try: k = min(8, max(1, int(self.headers.get('X-Logits-K', '3'))))
-        except ValueError: return self._send(400, dict(error='X-Logits-K must be an integer from 1 to 8'))
-        rid = pero_readers.resolve(self.headers.get('X-Reader'), EXTRA, BASE_ID)
-        if rid is None: return self._send(400, pero_readers.unknown_error(self.headers.get('X-Reader') or '', EXTRA, BASE_ID))
-        mode = self.headers.get('X-Heights', 'contour')
-        try: scale = float(self.headers.get('X-Heights-Scale', '1'))
-        except ValueError: scale = 0
-        if mode not in ('contour', 'image') or not scale > 0: return self._send(400, dict(error='X-Heights is contour or image; X-Heights-Scale a positive number'))
         pid = self.headers.get('X-Page-Id', 'page')
         try:
             parts = pero_two.parse_multipart(self.headers.get('Content-Type'), self.rfile.read(int(self.headers['Content-Length'])))
             if 'image' not in parts or 'tsdo' not in parts: raise pero_two.BadRequest('the parts `image` and `tsdo` are both needed')
             try: doc = json.loads(parts['tsdo'])
             except ValueError as e: raise pero_two.BadRequest(f'`tsdo` is not JSON: {e}')
+            try: params = json.loads(parts['params']) if 'params' in parts else {}
+            except ValueError as e: raise pero_two.BadRequest(f'`params` is not JSON: {e}')
+            if not isinstance(params, dict): raise pero_two.BadRequest('`params` is a JSON object')
+            # the settings: a header when it is sent, else the `params` part (reader, heights, heights_scale, logits, logits_k), else the default
+            ask = lambda header, name, default: self.headers.get(header) if self.headers.get(header) is not None else params.get(name, default)
+            try: k = min(8, max(1, int(ask('X-Logits-K', 'logits_k', 3))))
+            except (TypeError, ValueError): raise pero_two.BadRequest('X-Logits-K (logits_k) must be an integer from 1 to 8')
+            rid = pero_readers.resolve(ask('X-Reader', 'reader', None), EXTRA, BASE_ID)
+            if rid is None: return self._send(400, pero_readers.unknown_error(str(ask('X-Reader', 'reader', '')), EXTRA, BASE_ID))
+            mode = ask('X-Heights', 'heights', 'contour')
+            try: scale = float(ask('X-Heights-Scale', 'heights_scale', 1))
+            except (TypeError, ValueError): scale = 0
+            if mode not in ('contour', 'image') or not scale > 0: raise pero_two.BadRequest('X-Heights (heights) is contour or image; X-Heights-Scale (heights_scale) a positive number')
+            want = str(ask('X-Logits', 'logits', 'false')).lower() == 'true'
             im, fmt, trunc = open_rgb(parts['image'], pid); W, H = im.size
             n = sum(len(r.get('text_lines') or {}) for r in doc['text_regions'].values()) if isinstance(doc, dict) and isinstance(doc.get('text_regions'), dict) else 0
             if n > pero_two.MAX_LINES: raise pero_two.BadRequest(f'this page has {n} lines; at most {pero_two.MAX_LINES} are read')
         except pero_two.BadRequest as e: return self._send(400, dict(error=str(e)))
-        want = self.headers.get('X-Logits', '').lower() == 'true'
         with LOCK:
             pp.ocr.ocr_engine.model = READERS[rid]
             try:

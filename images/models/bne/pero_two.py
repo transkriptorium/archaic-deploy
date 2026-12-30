@@ -206,3 +206,8 @@ def run_read(pp, img, pl, pid, W, H, fmt, trunc, model, want=False, k=3):
     body = compact_page(pl, pid, W, H, fmt, trunc, engine_info(model), detail='words', dense=dense, crop_engine=cropper.crop_engine if cropper else None,
                         k=k, alphabet=pp.ocr.ocr_engine.characters if dense is not None else None, unavailable=unavailable, blob=blob)
     return body, (blob if dense is not None else None)
+
+
+def engine_name(model):
+    """The engine's name as the answers give it."""
+    return dict(creator='Project PERO', name='PERO OCR', model=model)
