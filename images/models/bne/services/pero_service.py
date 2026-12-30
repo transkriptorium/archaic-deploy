@@ -1,6 +1,7 @@
 # edited: private default paths replaced by env
 """Persistent PERO service (venv: pero). One process = one PERO model, loaded once. Usage: pero_service.py <port>
 POST /page/v2  same input; header X-Detail: lines drops per-char data, X-Logits: true (k from X-Logits-K, default 3, max 8) adds the recognition matrix as a binary part (application/x-pero-v2: u32 LE json length, json, blob; docs/PERO_V2.md). Compact JSON otherwise, no ALTO, no temp file.
+POST /lines  body = the page image: the page's lines (contour, baseline, no text) as a page document (pero_two.py). POST /read  multipart `image` + `tsdo` (a page document with lines, PERO's or another finder's): the same page with `text` and `score`, the words, and the lines that could not be cut, named. See docs/PERO_TWO.md.
 POST /page  body = the page image bytes as stored in the parquet; header X-Page-Id. Per request, exactly as run_bne3.py: PIL -> RGB -> BGR array,
 pero_state reset (ParseNet last_downsample + random/np seeding), PageParser.process_page, to_altoxml, add_polygons.
 Returns JSON {alto: str (PERO ALTO with polygons), W, H, format, raw: {line_id: transcription}, ids: [line ids in PERO order with text]}.
@@ -35,9 +36,9 @@ from alto_poly import add_polygons
 from pero_state import make_reset
 from pero_compact import run_v2, binary_body
 Image.MAX_IMAGE_PIXELS = None
-import pero_readers
+import pero_readers, pero_two
 PORT = int(sys.argv[1]); MD = pero_readers.model_dir(os.environ)
-cfg = configparser.ConfigParser(); cfg.read(f'{MD}/config.ini'); pp = PageParser(cfg, config_path=MD, device=torch.device('cuda:0')); reset = make_reset(pp)
+cfg = configparser.ConfigParser(); cfg.read(f'{MD}/config.ini'); pp = PageParser(cfg, config_path=MD, device=torch.device(os.environ.get('PERO_DEVICE', 'cuda:0'))); reset = make_reset(pp)
 # Measured: 30720 (8x pero's 3840) reads 3.1x faster at the same CER/WER on 500 GT pages, peak 1.2 GB.
 pp.ocr.ocr_engine.max_input_horizontal_pixels = int(os.environ.get('PERO_OCR_MAX_PX', '30720'))
 BASE_ID = os.path.basename(MD); READERS = {pero_readers.BASE: pp.ocr.ocr_engine.model}; READERS_SET = bool(os.environ.get('PERO_READERS', '').strip())
@@ -69,6 +70,8 @@ class H(BaseHTTPRequestHandler):
         self._send(200, dict(ok=True, pages=N[0], port=PORT, api=[1, 2], trim_every=TRIM_EVERY, **pero_readers.health_fields(EXTRA, BASE_ID, READERS_SET))) if self.path == '/health' else self._send(404, {})
 
     def do_POST(self):
+        if self.path == '/lines': return self._lines()
+        if self.path == '/read': return self._read()
         if self.path not in ('/page', '/page/v2'): return self._send(404, {})
         v2 = self.path == '/page/v2'
         try: k = min(8, max(1, int(self.headers.get('X-Logits-K', '3')))) if v2 else 3
@@ -107,5 +110,74 @@ class H(BaseHTTPRequestHandler):
             self._send(500, dict(error=repr(e)[:500]))
 
 
+def _lines(self):
+    """POST /lines: the layout parsers alone."""
+    try:
+        data = self.rfile.read(int(self.headers['Content-Length'])); pid = self.headers.get('X-Page-Id', 'page')
+        im, fmt, trunc = open_rgb(data, pid); W, H = im.size
+        with LOCK:
+            reset(); img = np.ascontiguousarray(np.asarray(im)[:, :, ::-1]); pl = PageLayout(id=pid, page_size=(H, W))
+            for lp in pp.layout_parsers: pl = lp.process_page(img, pl)
+            N[0] += 1
+        self._send(200, pero_two.page_to_tsdo(pl, pid, W, H, f'PERO{{layout:{BASE_ID}}}'), separators=(',', ':'))
+        del im, data
+        if N[0] % TRIM_EVERY == 0 or _rss() > RSS_MAX: gc.collect(); _LIBC.malloc_trim(0)
+    except Exception as e:
+        print(time.strftime('%Y-%m-%d %H:%M:%S'), 'PERO_500', PORT, self.headers.get('X-Page-Id', '?'), repr(e)[:500], file=sys.stderr, flush=True)
+        self._send(500, dict(error=repr(e)[:500]))
+
+
+def _read(self):
+    """POST /read: the lines given are cut and read; no layout parser runs. Headers: X-Reader, X-Logits, X-Logits-K as for /page/v2; X-Heights: contour (default) or image;
+    X-Heights-Scale: a factor on the heights (a trial knob)."""
+    try:
+        try: k = min(8, max(1, int(self.headers.get('X-Logits-K', '3'))))
+        except ValueError: return self._send(400, dict(error='X-Logits-K must be an integer from 1 to 8'))
+        rid = pero_readers.resolve(self.headers.get('X-Reader'), EXTRA, BASE_ID)
+        if rid is None: return self._send(400, pero_readers.unknown_error(self.headers.get('X-Reader') or '', EXTRA, BASE_ID))
+        mode = self.headers.get('X-Heights', 'contour')
+        try: scale = float(self.headers.get('X-Heights-Scale', '1'))
+        except ValueError: scale = 0
+        if mode not in ('contour', 'image') or not scale > 0: return self._send(400, dict(error='X-Heights is contour or image; X-Heights-Scale a positive number'))
+        pid = self.headers.get('X-Page-Id', 'page')
+        try:
+            parts = pero_two.parse_multipart(self.headers.get('Content-Type'), self.rfile.read(int(self.headers['Content-Length'])))
+            if 'image' not in parts or 'tsdo' not in parts: raise pero_two.BadRequest('the parts `image` and `tsdo` are both needed')
+            try: doc = json.loads(parts['tsdo'])
+            except ValueError as e: raise pero_two.BadRequest(f'`tsdo` is not JSON: {e}')
+            im, fmt, trunc = open_rgb(parts['image'], pid); W, H = im.size
+            n = sum(len(r.get('text_lines') or {}) for r in doc['text_regions'].values()) if isinstance(doc, dict) and isinstance(doc.get('text_regions'), dict) else 0
+            if n > pero_two.MAX_LINES: raise pero_two.BadRequest(f'this page has {n} lines; at most {pero_two.MAX_LINES} are read')
+        except pero_two.BadRequest as e: return self._send(400, dict(error=str(e)))
+        want = self.headers.get('X-Logits', '').lower() == 'true'
+        with LOCK:
+            pp.ocr.ocr_engine.model = READERS[rid]
+            try:
+                reset(); img = np.ascontiguousarray(np.asarray(im)[:, :, ::-1]); heights = None
+                if mode == 'image':
+                    from pero_ocr.layout_engines import layout_helpers
+                    le = next(lp for lp in pp.layout_parsers if hasattr(getattr(lp, 'engine', None), 'get_heights')); maps, ds = le.engine.parsenet.get_maps_with_optimal_resolution(img)
+                    heights = lambda b: tuple(le.engine.get_heights(maps, ds, layout_helpers.resample_baselines([b], num_points=40)[0]))
+                try: pl, lines, unread = pero_two.layout_from_tsdo(doc, W, H, pid, mode, scale, heights)
+                except pero_two.BadRequest as e: return self._send(400, dict(error=str(e)))
+                pero_two.uncuttable(pl, pp.line_cropper.crop_engine, unread)
+                kept = {id(l) for r in pl.regions for l in r.lines}; lines = [x for x in lines if id(x[2]) in kept]
+                body, blob = pero_two.run_read(pp, img, pl, pid, W, H, fmt, trunc, (BASE_ID if rid == pero_readers.BASE else rid), want, k)
+                N[0] += 1
+            finally:
+                pp.ocr.ocr_engine.model = READERS[pero_readers.BASE]
+        words = pero_two.merge_reading(doc, body, lines, unread)
+        out = pero_two.answer(doc, words, unread, body['engine'])
+        if blob is not None: self._send(200, None, raw=pero_compact_binary({**body, 'tsdo': out['tsdo'], 'words': words, 'unread': unread, 'lines': out['lines']}, blob))
+        else: self._send(200, out, separators=(',', ':'))
+        del im, parts
+        if N[0] % TRIM_EVERY == 0 or _rss() > RSS_MAX: gc.collect(); _LIBC.malloc_trim(0)
+    except Exception as e:
+        print(time.strftime('%Y-%m-%d %H:%M:%S'), 'PERO_500', PORT, self.headers.get('X-Page-Id', '?'), repr(e)[:500], file=sys.stderr, flush=True)
+        self._send(500, dict(error=repr(e)[:500]))
+
+
+H._lines, H._read = _lines, _read
+pero_compact_binary = binary_body
 print('PERO_SERVICE_READY', PORT, flush=True)
 ThreadingHTTPServer(('127.0.0.1', PORT), H).serve_forever()
