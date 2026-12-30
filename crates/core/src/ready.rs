@@ -28,11 +28,20 @@ pub struct Expect {
     pub min_context: Option<MaxModelLen>,
 }
 
+/// Whether the id is one of a catalogue's models, `<source>:<name>@<version>`, which a service cannot say of itself.
+fn from_a_source(id: &ModelId) -> bool {
+    let id: &str = id.as_ref();
+    ["mlflow:", "huggingface:", "folder:"]
+        .iter()
+        .any(|s| id.strip_prefix(s).is_some_and(|r| r.contains('@')))
+}
+
 impl Expect {
     pub fn of(d: &Deployment) -> Self {
         let (model, min_context) = match &d.settings {
             Settings::Vllm(v) => (Some(v.model.clone()), Some(v.max_model_len)),
-            Settings::Service(s) => (s.model.clone(), None),
+            // a model of a source of ours (`mlflow:name@3`) has an id that no service knows: it reports the name of its files, and is not asked to say that id
+            Settings::Service(s) => (s.model.clone().filter(|m| !from_a_source(m)), None),
         };
         Self {
             kind: d.service.clone(),

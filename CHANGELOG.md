@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### A service with a model of a source is ready
+
+- **A service that was handed `mlflow:name@3` (or `huggingface:`, `folder:`) is not asked to report that id.** It reports its own name for the files (`geom_Mlp-v3.ckpt`), as no service can know the id that a catalogue gives its model, and the deployment stayed "starting" until the apply took it away again. The id of a source is no longer compared with what `/health` says; one without a source (`lines-mlp@3`) is held to it as before.
+
 ### Adding a model's deployment without a plan
 
 - **`place_model(wanted, fleet, told, live, answering, most)`** gives the step and the deployment for one more service that runs a model, as `Publication::place` does for a published function: it only adds, and says nothing of the other services. For a service that needs no card (`gpu_memory_mib` 0), on a node that keeps models (`model_root`), answers, takes new things, has a free port and fewer than `most` deployments of models. Otherwise the error says why for each machine; a service that needs a card is left to an administrator's plan. `Told::on` and `Told::models_on` list what a machine was told. A need that names no model is never met by a service deployment that runs a model (`need::matches`), so a step that asks for the service as it is does not reach the deployment that another step chose a model for; a need that names a model is met by that one alone. A deployment that is made again from what it was told, with no entry of the catalogue, keeps its model (`ServiceSettings.model`), so that a plan over what runs does not change it.
