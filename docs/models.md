@@ -37,7 +37,10 @@ Only the files that one format needs are handed over: its weights, and settings,
 
 A list of ours adds facts and corrects what a card says. A tag wins over the list, fact by fact, but for the licence and `commercial`, and so does the format that the files themselves show, as they are what is handed over (`HfModel.format` picks another one):
 
+A name may hold `*`, which stands for any letters (also none) and nothing else; the whole name has to match. Write it in quotes, as YAML takes a `*` at the start for something else. So a family, and what colleagues register next week, needs no new line: `name: "*-lines-htr"`. For each fact the entry with the exact name goes before one with a pattern, and (as for every entry) the one for the version before the one for all; a tag in MLflow goes before both.
+
 ```yaml
+- {source: mlflow, name: "*-lines-htr", format: torch}
 - {source: mlflow, name: lines-htr, task: line-reading, licence: Apache-2.0}
 - {source: mlflow, name: lines-htr, version: 3, format: torch}
 ```
