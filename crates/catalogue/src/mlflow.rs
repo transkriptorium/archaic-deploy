@@ -229,6 +229,15 @@ fn unusable<T>(w: &str) -> R<T> {
     Err(SourceError::Unusable(w.into()))
 }
 
+/// The id of the logged model whose files `source` says it is, when it ends in `/models/m-<id>/artifacts`. Only the id is taken from it: where the files
+/// lie is asked of MLflow, and has to be one of ours (`in_our_stores`), as for every other logged model.
+fn logged_at(source: &str) -> Option<&str> {
+    let rest = source.trim_end_matches('/').strip_suffix("/artifacts")?;
+    let (head, id) = rest.rsplit_once('/')?;
+    let ok = head.ends_with("/models") && id.starts_with("m-") && is_id(id);
+    (ok && !source.split('/').any(|p| p == "..")).then_some(id)
+}
+
 impl Mlflow {
     pub fn new(cfg: MlflowCfg) -> R<Self> {
         let no = |w: &str| Err(SourceError::Settings(w.into()));
@@ -421,10 +430,18 @@ impl Mlflow {
             }
             return of(id, folder);
         }
+        // MLflow 3 gives a version that was registered from a logged model the path of that model's files: `<store>/<experiment>/models/m-<id>/artifacts`
+        if let Some(id) = logged_at(&v.source) {
+            return Ok(Place::Logged { id: id.into() });
+        }
         let root = run.map(|r| r.info.artifact_uri.trim_end_matches('/'));
         match root.and_then(|root| v.source.strip_prefix(root)) {
             Some(rest) if rest.is_empty() || rest.starts_with('/') => of(&v.run_id, rest),
-            _ => unusable(NOT_OURS),
+            _ => unusable(&format!(
+                "{NOT_OURS}: its source is {} and its run's store is {}",
+                shape(&v.source),
+                root.map_or("none".to_owned(), shape)
+            )),
         }
     }
 
@@ -878,4 +895,29 @@ impl ModelSource for Mlflow {
             .await?;
         rest_of(r, f, from)
     }
+}
+
+/// How an address looks, with no name or number in it: `s3://<host>/<name>/<id>/artifacts/<name>`. For a message that says why a source is not read.
+fn shape(uri: &str) -> String {
+    let (scheme, rest) = uri.split_once("://").map_or(("", uri), |(s, r)| (s, r));
+    let keep = |w: &str| {
+        matches!(
+            w,
+            "artifacts" | "models" | "runs" | "mlflow-artifacts" | "model"
+        )
+    };
+    let word = |w: &str| match w {
+        w if keep(w) => w.to_owned(),
+        w if w.starts_with("m-") => "m-<id>".to_owned(),
+        w if w.len() >= 16 && w.bytes().all(|b| b.is_ascii_hexdigit()) => "<id>".to_owned(),
+        w if !w.is_empty() && w.bytes().all(|b| b.is_ascii_digit()) => "<number>".to_owned(),
+        _ => "<name>".to_owned(),
+    };
+    let parts: Vec<String> = rest.split('/').take(12).map(word).collect();
+    let scheme: String = scheme
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .take(20)
+        .collect();
+    format!("`{scheme}:/{}`", parts.join("/"))
 }
