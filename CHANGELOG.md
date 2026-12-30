@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### A model that MLflow 3 registered from a logged model
+
+- **A version whose `source` is the path of its logged model is read as that model.** MLflow 3 gives a version that was registered from a logged model the address of its files, `<store>/<experiment>/models/m-<id>/artifacts`, and not `models:/m-<id>`; every such version was refused ("its files are neither in its run nor in a logged model"). The id is taken from the path; where the files lie is asked of MLflow and has to be one of ours (`stores`), as for every other logged model. Nothing is called at the address.
+- The refusal now says what the address looks like (`its source is `s3:/<name>/<number>/models/m-<id>/artifacts``), with no name or number of it, so that whoever reads it can tell which form MLflow gave.
+
 ### Adding a model's deployment without a plan
 
 - **`place_model(wanted, fleet, told, live, answering, most)`** gives the step and the deployment for one more service that runs a model, as `Publication::place` does for a published function: it only adds, and says nothing of the other services. For a service that needs no card (`gpu_memory_mib` 0), on a node that keeps models (`model_root`), answers, takes new things, has a free port and fewer than `most` deployments of models. Otherwise the error says why for each machine; a service that needs a card is left to an administrator's plan. `Told::on` and `Told::models_on` list what a machine was told. A need that names no model is never met by a service deployment that runs a model (`need::matches`), so a step that asks for the service as it is does not reach the deployment that another step chose a model for; a need that names a model is met by that one alone. A deployment that is made again from what it was told, with no entry of the catalogue, keeps its model (`ServiceSettings.model`), so that a plan over what runs does not change it.
