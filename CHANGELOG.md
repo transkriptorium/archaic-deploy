@@ -5,6 +5,7 @@
 ### A model that MLflow 3 registered from a logged model
 
 - **A version whose `source` is the path of its logged model is read as that model.** MLflow 3 gives a version that was registered from a logged model the address of its files, `<store>/<experiment>/models/m-<id>/artifacts`, and not `models:/m-<id>`; every such version was refused ("its files are neither in its run nor in a logged model"). The id is taken from the path; where the files lie is asked of MLflow and has to be one of ours (`stores`), as for every other logged model. Nothing is called at the address.
+- **An empty file has no size in MLflow's list** (it leaves out a zero, as proto3 does), and every logged model of the pyfunc kind has one (`code/<package>/__init__.py`): the whole model was refused with "MLflow does not say its size". A file with no size is now one of 0 bytes; a size that is no number is still refused.
 - The refusal now says what the address looks like (`its source is `s3:/<name>/<number>/models/m-<id>/artifacts``), with no name or number of it, so that whoever reads it can tell which form MLflow gave.
 
 ### Adding a model's deployment without a plan
