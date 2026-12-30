@@ -680,3 +680,76 @@ async fn a_bare_architecture_or_task_tag_is_read_behind_the_prefixed_one() {
     assert!(of("3").architecture.is_none() && of("3").task.is_none());
     assert!(of("4").format.is_none() && of("4").licence.is_none());
 }
+
+#[tokio::test]
+async fn a_version_that_names_the_path_of_its_logged_model_is_read_as_that_model() {
+    let f = Fake::start().await;
+    let at = |rest: &str| format!("s3://bucket.example/0/models/{LOGGED}/artifacts{rest}");
+    f.set(|s| {
+        s.versions = vec![
+            version("1", &at(""), RUN),
+            version("2", &at("/"), RUN),
+            // not a logged model's path
+            version(
+                "3",
+                &format!("s3://bucket.example/0/modelz/{LOGGED}/artifacts"),
+                RUN,
+            ),
+            version("4", &format!("s3://bucket.example/0/models/{LOGGED}"), RUN),
+            version("5", "s3://bucket.example/0/models/m-../../x/artifacts", RUN),
+            version(
+                "6",
+                &format!("s3://bucket.example/0/../models/{LOGGED}/artifacts"),
+                RUN,
+            ),
+        ];
+    });
+    let m = mlflow(&f);
+    for v in listed(&f).await {
+        let r = m.files(&v).await;
+        match v.version.as_str() {
+            "1" | "2" => assert_eq!(r.unwrap().len(), 2, "{}", v.version),
+            _ => match r {
+                Err(SourceError::Unusable(w)) => {
+                    assert!(w.contains("neither"), "{}: {w}", v.version)
+                }
+                r => panic!("{}: {r:?}", v.version),
+            },
+        }
+    }
+    // its files are asked of MLflow by the id, and the address is never called
+    assert!(!f.asked().iter().any(|a| a.contains("bucket.example")));
+    // and where MLflow says the model lies is still one of our places
+    f.set(|s| s.logged_uri = format!("s3://elsewhere.example/0/models/{LOGGED}/artifacts"));
+    let v = listed(&f)
+        .await
+        .into_iter()
+        .find(|v| v.version == "1")
+        .unwrap();
+    match mlflow(&f).files(&v).await {
+        Err(SourceError::Unusable(w)) => assert!(w.contains("outside"), "{w}"),
+        r => panic!("{r:?}"),
+    }
+}
+
+#[tokio::test]
+async fn an_empty_file_has_no_size_in_the_list_and_is_listed_with_none() {
+    let f = Fake::start().await;
+    // MLflow leaves a size of zero out: a logged model's code has such files (`__init__.py`)
+    f.set(|s| {
+        s.files
+            .insert(format!("{LOGGED}/code/pkg/__init__.py"), vec![]);
+    });
+    let v = listed(&f)
+        .await
+        .into_iter()
+        .find(|v| v.version == "2")
+        .unwrap();
+    let files = mlflow(&f).files(&v).await.unwrap();
+    let empty = files
+        .iter()
+        .find(|x| x.path.ends_with("__init__.py"))
+        .unwrap();
+    assert_eq!(empty.size, 0);
+    assert_eq!(files.len(), 3);
+}

@@ -266,6 +266,8 @@ fn folder(s: &Shelf, id: &str, dir: &str) -> Response<Body> {
         let path = p[id.len() + 1..p.len() - rest.len() + name.len()].to_string();
         let v = match rest.contains('/') {
             true => json!({"path": path, "is_dir": true}),
+            // as MLflow lists it: a size of zero is left out
+            false if b.is_empty() => json!({"path": path, "is_dir": false}),
             false => json!({"path": path, "is_dir": false, "file_size": b.len()}),
         };
         seen.insert(path, v);
