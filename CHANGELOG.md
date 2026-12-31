@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### On-demand services are put where they fit together
+
+- A service that runs on demand is put on a card where it fits beside the largest other on-demand service of that card (so that both can be awake), when there is such a card; where there is none it is placed as before, on the card with the most room, and the budget reports each as fitting alone.
+
 ### Our facts of models by a pattern of names
 
 - **`name` of an entry of our facts may hold `*`** (any letters, also none; the whole name has to match; nothing else is special): `{source: mlflow, name: "*-lines-htr", format: torch}`. A model that somebody registers next week in such a family needs no new line. The entry with the exact name goes before one with a pattern, fact by fact; a tag in the registry goes before both. Lists written before read as before.

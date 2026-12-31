@@ -135,14 +135,25 @@ fn is_always(w: &Wanted) -> bool {
 /// before any card. Ties go to the first card (host name, then GPU index).
 fn pick(cards: &[Card], w: &Wanted, ok: &dyn Fn(&Card) -> bool) -> Option<usize> {
     let pack = is_always(w) || (w.service != ServiceKind::Vllm && want(w, 0) == Some(0));
-    cards
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| ok(c) && usable(c, w))
-        .map(|(i, c)| (i, c.room(w.service == ServiceKind::Vllm), c))
-        .filter(|(_, room, c)| want(w, c.total).is_some_and(|r| r <= *room))
-        .min_by_key(|&(i, room, _)| (if pack { room } else { u64::MAX - room }, i))
-        .map(|(i, _, _)| i)
+    let best = |together: bool| {
+        cards
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| ok(c) && usable(c, w))
+            .map(|(i, c)| (i, c.room(w.service == ServiceKind::Vllm), c))
+            .filter(|(_, room, c)| want(w, c.total).is_some_and(|r| r <= *room))
+            // an on-demand service may be asked for while another of the card is awake: it is put where both fit, when there is such a card
+            .filter(|(_, room, c)| {
+                !together
+                    || is_always(w)
+                    || want(w, c.total).is_some_and(|r| {
+                        r + c.on_demand.iter().map(|(_, m)| *m).max().unwrap_or(0) <= *room
+                    })
+            })
+            .min_by_key(|&(i, room, _)| (if pack { room } else { u64::MAX - room }, i))
+            .map(|(i, _, _)| i)
+    };
+    best(true).or_else(|| best(false))
 }
 
 /// (need, room) of the eligible card with the smallest positive shortfall.
