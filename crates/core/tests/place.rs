@@ -862,3 +862,36 @@ fn a_dead_wanted_one_keeps_its_port_from_a_new_name() {
     };
     assert_eq!((at("gridsep-0"), at("kraken-0")), (8301, 8300));
 }
+
+/// Two services that run on demand are not put on one card when another card takes them apart: both can be awake then. Where no card does, they share one, as before.
+#[test]
+fn on_demand_services_are_put_on_cards_where_they_fit_together() {
+    let od = "policies:\n  - {service: kraken, policy: {kind: on_demand, idle_stop_minutes: 30}}\n  - {service: pero, policy: {kind: on_demand, idle_stop_minutes: 30}}\n";
+    let c = Catalogue::from_layers(&[format!(
+        "services:\n  kraken:\n    image: \"reg.test/k@{Z}\"\n    gpu_memory_mib: 600\n    replicas: 1\n    mounts: []\n  pero:\n    image: \"reg.test/p@{Z}\"\n    gpu_memory_mib: 600\n    replicas: 1\n    mounts: []\n"
+    )])
+    .unwrap();
+    let r = RecipeReqs::from_json(
+        r#"{"recipe":"a","models":{},"services":{"kraken":{"concurrency":1},"pero":{"concurrency":1}}}"#,
+    )
+    .unwrap();
+    // two cards: apart
+    let f = fleet(
+        "{index: 0, total_mib: 1000}, {index: 1, total_mib: 1000}",
+        od,
+    );
+    let p = place(&derive(std::slice::from_ref(&r), &c, &f).unwrap(), &f, &[]).unwrap();
+    assert_eq!(p.deployments.len(), 2);
+    assert_ne!(
+        p.deployments[0].placement.gpu,
+        p.deployments[1].placement.gpu
+    );
+    // one card: together, each fits alone, as before
+    let f = fleet("{index: 0, total_mib: 1000}", od);
+    let p = place(&derive(&[r], &c, &f).unwrap(), &f, &[]).unwrap();
+    assert_eq!(
+        p.deployments[0].placement.gpu,
+        p.deployments[1].placement.gpu
+    );
+    assert_eq!(p.budgets[0].on_demand.len(), 2);
+}
